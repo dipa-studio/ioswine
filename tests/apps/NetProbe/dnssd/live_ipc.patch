@@ -1,0 +1,78 @@
+--- libsystem_kernel/src/ipc.c
++++ libsystem_kernel/src/ipc.c
+@@ -229,6 +229,7 @@
+ struct ipc_port {
+     uint32_t in_use;
+     uint32_t has_receive_right;
++    uint32_t dns_peer_gen; /* private DNS endpoint destruction tracking */
+     uint32_t gen;            /* liveness epoch (M6): bumped on alloc and on receive-right destroy */
+     uint32_t kobject_kind;
+     mach_port_name_t svc_alias; /* SVCHOST connection port: name of the service port it belongs to */
+@@ -403,8 +404,11 @@
+     return k;
+ }
+
++#include "live_handoff.h"
++
+ static void kmsg_free(struct ipc_kmsg *kmsg) {
+     if (!kmsg) return;
++    dns_finish_handoff(kmsg, NULL);
+     if (kmsg->reply_port && kmsg->reply_port->gen == kmsg->reply_gen)
+         ipc_iokit_release_locked(kmsg->reply_port);
+     for (uint32_t off = sizeof(mach_msg_base_t); off < kmsg->iokit_desc_end;) {
+@@ -711,6 +715,7 @@
+             p->gen++; /* new liveness epoch (M6) */
+             p->has_receive_right = 1;
+             p->kobject_kind = kobject_kind;
++            p->dns_peer_gen = 0;
+             p->svc_alias = MACH_PORT_NULL;
+             ipc_desc_store_port((uint8_t *)p->listener_token, NULL);
+             p->queue_head = NULL;
+@@ -798,6 +803,7 @@
+     e->dead_urefs = 0;
+     e->generation += 4;
+     if ((e->generation & 0xff) > 0xfb || (e->generation & 3) != 3) e->generation = 3;
++    dns_reap_port(released);
+     /* Only the original listener's destruction epoch can release its slot.
+      * Reallocating the slot advances gen again, even if its new owner has
+      * no visible name (for example a receive right in transit). */
+@@ -2442,6 +2448,7 @@
+     /* Validate destination rights in table */
+     struct ipc_entry *dest_e = NULL;
+     struct ipc_port *dest_p = NULL;
++    struct pending_dns *pending = NULL;
+     int dest_is_dead = (dest_name == 0 || dest_name == MACH_PORT_DEAD);
+
+     if (!dest_is_dead) {
+@@ -2453,7 +2460,8 @@
+         } else {
+             dest_p = dest_e->port;
+             if (!dest_p || (!dest_p->has_receive_right && dest_p->kobject_kind == PORT_KOBJECT_NONE)) {
+-                dest_is_dead = 1;
++                if (dest_p) pending = dns_find_handoff(dest_p, hdr, send_size);
++                dest_is_dead = !pending;
+             }
+         }
+     }
+@@ -3104,6 +3112,12 @@
+         }
+     }
+
++    if (pending) {
++        if (pending->last) pending->last->next = kmsg; else pending->first = kmsg;
++        pending->last = kmsg; pending->count++;
++        return MACH_MSG_SUCCESS;
++    }
++
+     /* Enqueue to dest_p */
+     if (dest_p->queue_tail) {
+         dest_p->queue_tail->next = kmsg;
+@@ -3438,6 +3452,8 @@
+                 ipc_print_str("\n");
+             }
+
++            dns_note_rights(kmsg, (const mach_msg_base_t *)msg);
++            dns_finish_handoff(kmsg, (const mach_msg_base_t *)msg);
+             kmsg_free(kmsg);
+             return MACH_MSG_SUCCESS;
+         }

@@ -57,7 +57,7 @@ static int buf_equal(const uint8_t *a, const uint8_t *b, uint32_t n) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Golden byte vectors.       */
+/* Golden XPC wire byte vectors. */
 /* ------------------------------------------------------------------ */
 
 /* {error: int64 0} reply, 40 bytes (launchd.c xpc_serialize_error_reply). */
@@ -78,8 +78,8 @@ static const uint8_t kGoldenEmptyReply[20] = {
 };
 
 /* Bootstrap look_up reply, 96 bytes: {error:0, req_pid:1234,
- * rec_execcnt:1, port:mach_send}. Shape from bootstrap-register.md
- * section 1d/3 and launchd.c xpc_serialize_lookup_dict (req_pid is
+ * rec_execcnt:1, port:mach_send}. Shape from the bootstrap register trace
+ * and launchd.c xpc_serialize_lookup_dict (req_pid is
  * getpid() on a real reply; 1234 is the test stand-in).
  */
 static const uint8_t kGoldenLookupReply[96] = {

@@ -1,21 +1,23 @@
 /*
- * device_log_replay_021_test.c - Replay device-round logs.
+ * device_log_replay_021_test.c - Replay the 021 device-round logs
+ * (task 021, device round 2 of 019/020).
  *
  * Part 1 pins the exact failure signatures from the two device logs
- * (verbatim excerpts).
+ * (verbatim excerpts from the launcher crash and live taps).
  * Part 2 replays the logged tap inputs through the REAL touch.c
- * pipeline, route C (IOSWINE_TOUCH_DIRECT=1, the route run on
- * device), with the device-faithful async mock (mock_uikit_async.h).
- * It asserts the shared invariants (normalized coords within the
- * presenter wobble, context id, sendEvent: + window sendEvent: reached,
- * no drops) and branches on whether the interim TouchUpInside hack fired:
+ * pipeline, route C (IOSWINE_TOUCH_DIRECT=1), with the device-faithful
+ * async mock (mock_uikit_async.h,
+ * KIF branch modelled by 021 lane 10). It asserts the shared
+ * invariants (normalized coords within the presenter wobble,
+ * context id, sendEvent: + window sendEvent: reached, no drops)
+ * and branches on whether the interim TouchUpInside hack fired:
  * on the unpatched tree it asserts the device outcome (hack fires
- * for tab/button taps, never for SwiftUI cell taps); on a
+ * for tab/button taps, never for SwiftUI cell taps); on a lane 04
  * fixed tree it asserts the same deliveries with no hack.
  * Part 3 is the gate: a logged tab tap must deliver through
  * sendEvent: + window sendEvent: with NO TouchUpInside hack
  * firing. It FAILS on the unpatched tree (hack fires) and PASSES
- * once the hack is removed and UIControl tracking completes.
+ * once lane 04 removes the hack and UIControl tracking completes.
  * Part 4 is crash-sequence liveness: after replaying the exact tap
  * sequence that crashed the device (crash B), the cadisplay vsync
  * clock (cadisplay_on_vsync, the feed that drives CADisplayLink)
@@ -25,10 +27,10 @@
  * UIKit's displayLinkWithDisplay: itself no longer faults, because
  * the SIGSEGV is inside UIKit (nil CADisplay), not in our code.
  *
- * Dependency: UIControl tracking. If the "[touch] direct fire TouchUpInside"
- * log line is kept for diagnostics while removing the sendActions call,
- * part 3 stays red: retarget the gate at g_touchupinside_count, not at
- * the log line.
+ * Dependency: lane 04 (UIControl tracking). If lane 04 keeps the
+ * "[touch] direct fire TouchUpInside" log line for diagnostics
+ * while removing the sendActions call, part 3 stays red: retarget
+ * the gate at g_touchupinside_count, not at the log line.
  *
  * The mock cannot know the real view class names
  * (object_getClassName is not modelled), so the "[touch] direct
@@ -103,7 +105,10 @@ static int count_occurrences(const char *hay, const char *needle) {
 /* Part 1: verbatim device-log excerpts + failure signatures          */
 /* ------------------------------------------------------------------ */
 
-/* Verbatim excerpts from crash log: 36 pump frames at 720x1600,
+/* launcher-run-cadisplaylink-crash.txt, verbatim excerpts (devq
+ * aidoku-fast run, 019 build: note the banner is ioswine-019, NOT
+ * 020, even though the tree already contained 020; see
+ * the 021 device trace). 36 pump frames at 720x1600,
  * then two taps, then crash (B). */
 static const char kCrashLog[] =
     "[lsk] ioswine-019 2026-11-17\n"
@@ -194,7 +199,7 @@ static int first_hid_built(const char *phase, int *nx_out, int *ny_out) {
 }
 
 static void test_log_signatures(void) {
-    /* Crash log: banner check. */
+    /* Crash log: 019 banner, not 020. */
     CHECK(strstr(kCrashLog, "[lsk] ioswine-019 2026-11-17\n") != NULL);
     CHECK(strstr(kCrashLog, "[lsk] ioswine-020") == NULL);
     CHECK(strstr(kCrashLog, "[snapshot] pump armed (thread, 1000 ms)\n") != NULL);
@@ -222,7 +227,7 @@ static void test_log_signatures(void) {
     /* Crash (C): SIGSEGV (sig=0xb) at AG::Graph::UpdateStack::update,
      * pc 0x1b6cecb70, x8=0. */
     CHECK(strstr(kLiveTaps, "[lsk CRASH] sig=0x000000000000000b pc=0x00000001b6cecb70") != NULL);
-    /* WebKit evidence in the crash log: the
+    /* WebKit evidence in the crash log (lane 08 territory): the
      * WebContent GPU sandbox dir could not be created (read-only
      * volume), the first hint the out-of-process WebContent path
      * cannot work as-is. */
@@ -298,7 +303,7 @@ static void replay_setup(void) {
     touch_test_configure(&mock_async_ops_base);
     g_env_touch = "1";
     g_env_trace = "1";
-    g_env_direct = "1"; /* route C, the route used on device */
+    g_env_direct = "1"; /* route C used in the device trace */
     g_env_selftest = NULL;
     touch_init();
     touch_set_window_size(360.0, 800.0);
@@ -357,7 +362,7 @@ static void test_replay_crash_sequence(void) {
         CHECK(strstr(g_log_buf, "[touch] direct fire TouchUpInside\n") != NULL);
         CHECK(count_occurrences(g_log_buf, "[touch] direct fire TouchUpInside\n") == 1);
     } else {
-        /* Fixed tree: same deliveries, no hack. */
+        /* Lane 04 fixed tree: same deliveries, no hack. */
         CHECK(strstr(g_log_buf, "[touch] direct fire TouchUpInside\n") == NULL);
     }
 }
@@ -397,7 +402,7 @@ static void test_replay_live_taps(void) {
          * line in the log undercounts (12 of 13 survive). */
         CHECK(g_touchupinside_count == 13);
     } else {
-        /* Fixed tree: same deliveries, no hack. */
+        /* Lane 04 fixed tree: same deliveries, no hack. */
         CHECK(strstr(g_log_buf, "[touch] direct fire TouchUpInside\n") == NULL);
     }
 }
@@ -417,7 +422,7 @@ static void test_tracking_gate(void) {
     CHECK(touch_test_sendevent_count() >= 2);
     CHECK(g_window_send_event_count == 2);
     /* GATE: fails on the unpatched tree (hack fires, count 1),
-     * passes once the hack is removed. */
+     * passes once lane 04 removes the hack. */
     CHECK(g_touchupinside_count == 0);
     CHECK(strstr(g_log_buf, "[touch] direct fire TouchUpInside\n") == NULL);
 }

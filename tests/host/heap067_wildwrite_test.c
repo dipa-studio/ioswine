@@ -1,13 +1,16 @@
 /* heap067_wildwrite_test: ipc.c descriptor walks, OOL ranges, trailer
- * size, and the write-watch harness.
+ * size, and the write-watch harness (task 067 lane 09).
  *
- * Tests for main-thread wild writes where dictionary storage changes
- * underneath during execution. The audit ruled out the signal
+ * The dictionary crashes happen on the main thread, with the dictionary's
+ * raw storage changing underneath, not a freed object and not two
+ * threads racing. This lane owns only the main-thread wild-write
+ * question. The audit (see FINDINGS.md) ruled out the signal
  * handlers, the 50th/200th-send hooks, the snapshot solarium
  * prepare/restore, the kevent keventlist copy, and the vm_copy path,
  * and found three real latent ipc.c defects. This test reproduces
- * them. It drives ipc.c + kevent.c + vm.c through the public path.
- * It fails on the unpatched base and passes on the patched tree.
+ * them. It drives the REAL ipc.c + kevent.c + vm.c (host build, see
+ * the build command below) through the public path. It FAILS on the
+ * unpatched base and PASSES on the patched tree.
  *
  * W1 descriptor count, send path, forked child: a complex message
  * with msgh_descriptor_count = 10000 and only 2048 bytes of body.
@@ -58,12 +61,19 @@
  * expected (negative) result for the modeled paths: none of them
  * writes into the guarded storage.
  *
- * Build example:
+ * Build: overlay the deliverable src/ onto a copy of the tree's
+ * libsystem_kernel/src, then compile the test against that copy.
+ * From the heap-067 base tree root, with this delivery applied:
+ *   B=build/hosttests-067; mkdir -p $B/src
+ *   cp libsystem_kernel/src/*.[ch] $B/src/
+ *   cp deliver/src/* $B/src/            # patched ipc.c, ipc.h
+ *   cp deliver/tests/host/host-shim/linux.h $B/src/linux.h
  *   cc -std=gnu11 -O1 -g -w -fsanitize=address,undefined \
  *      -fno-sanitize-recover=all -DKEVENT_HOST_TEST=1 \
- *      -iquote libsystem_kernel/src -iquote tests/host \
- *      -o heap067_wildwrite_test tests/host/heap067_wildwrite_test.c \
- *      libsystem_kernel/src/ipc.c libsystem_kernel/src/kevent.c libsystem_kernel/src/vm.c -lpthread
+ *      -iquote $B/src -iquote tests/host \
+ *      -o $B/heap067_wildwrite_test deliver/tests/host/heap067_wildwrite_test.c \
+ *      $B/src/ipc.c $B/src/kevent.c $B/src/vm.c -lpthread
+ *   $B/heap067_wildwrite_test
  * The same command without -fsanitize builds the plain variant.
  * KEVENT_HOST_TEST compiles out the aarch64 poller-clone trampoline
  * in kevent.c. The host-shim linux.h maps the aarch64 syscall
@@ -355,7 +365,7 @@ static void test_w3r_good_ool(void) {
      * an unaligned access (UBSan flags it). */
     mach_msg_ool_descriptor_t ool;
     memset(&ool, 0, sizeof ool);
-    ool.address = (void *)(uintptr_t)src;
+    ool.address = src;
     ool.deallocate = 1;
     ool.copy = 0;
     ool.pad1 = 0;
@@ -397,7 +407,7 @@ static void build_ool_msg(uint8_t *msgb, uint64_t addr, uint8_t deallocate, uint
     /* Aligned local, memcpy in: the wire offset 28 is 4-aligned. */
     mach_msg_ool_descriptor_t ool;
     memset(&ool, 0, sizeof ool);
-    ool.address = (void *)(uintptr_t)addr;
+    ool.address = addr;
     ool.deallocate = deallocate;
     ool.copy = 0;
     ool.pad1 = 0;
@@ -576,7 +586,7 @@ static void watch_path_complex_ool(void) {
     /* Aligned local, memcpy in: the wire offset 52 is 4-aligned. */
     mach_msg_ool_descriptor_t ool;
     memset(&ool, 0, sizeof ool);
-    ool.address = (void *)(uintptr_t)src;
+    ool.address = src;
     ool.deallocate = 1;
     ool.copy = 0;
     ool.pad1 = 0;

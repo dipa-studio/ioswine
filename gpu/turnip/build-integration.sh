@@ -1,5 +1,5 @@
 #!/bin/sh
-# build-integration.sh: build the turnip vkshim integration
+# build-integration.sh: build the turnip vkshim integration (task 013, Lane C)
 # and run the host test.
 #
 #   1. turnip.c + vkshim.c freestanding, NDK r28c aarch64 clang,

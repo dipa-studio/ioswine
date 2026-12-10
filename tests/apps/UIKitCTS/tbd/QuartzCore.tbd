@@ -1,0 +1,9 @@
+--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-ios ]
+install-name: '/System/Library/Frameworks/QuartzCore.framework/QuartzCore'
+exports:
+  - targets: [ arm64-ios ]
+    objc-classes: [ CABasicAnimation, CAEmitterCell, CAEmitterLayer, CAGradientLayer, CALayer, CAReplicatorLayer, CAShapeLayer ]
+    symbols: [ _CATransform3DIdentity, _CATransform3DMakeRotation, _CATransform3DRotate, _kCACornerCurveContinuous, _kCAEmitterLayerAdditive, _kCAEmitterLayerLine, _kCAFillRuleEvenOdd, _kCAGradientLayerConic, _kCAGradientLayerRadial, _kCALineCapRound, _kCALineJoinRound ]
+...

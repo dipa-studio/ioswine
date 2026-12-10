@@ -138,7 +138,7 @@ uint32_t present_stride(void);
 uint32_t present_height(void);
 
 /* The memfd backing buffer `index` (0 or 1), for the cadisplay
- * zero-copy memfd-match check. present.c uses ONE memfd
+ * zero-copy memfd-match check (task 012). present.c uses ONE memfd
  * for both buffers (buffer 1 at offset stride*height), so both
  * indices return the same fd; the match picks the lowest matching
  * index that is not in flight. Returns -1 if not initialised or
@@ -204,9 +204,124 @@ int present_poll_event(present_event_t *out);
  * keyboard, show == 0 asks it to hide it. traits is the
  * KB_TRAIT_* bitfield, frame_h_pts the keyboard height in window
  * points (0 = unknown, v1). Returns 0 on success, -1 if not
- * connected or the send failed. */
+ * connected or the send failed. Added by 019 lane 06. */
 int present_send_keyboard_request(uint32_t show, uint32_t traits,
                                   float frame_h_pts);
+
+/* Status bar appearance (ISWS_MSG_STATUS_BAR): style is
+ * ISWS_STATUS_BAR_DARK_CONTENT or _LIGHT_CONTENT, flags
+ * ISWS_STATUS_BAR_FLAG_*. Returns 0 on success, -2 if the connected peer
+ * does not advertise ISWS_READY_FLAG_STATUS_BAR (session kept alive), or
+ * -1 on an invalid report, disconnect or send error. */
+int present_send_status_bar(uint32_t style, uint32_t flags);
+
+/* Haptic transport and capability negotiation (076).
+ * present_peer_supports_haptics() returns 1 when connected to a presenter
+ * that advertised ISWS_READY_FLAG_HAPTICS in READY.flags, else 0 (older
+ * peers send flags=0 and never receive ISWS_MSG_HAPTIC).
+ * present_peer_haptic_caps() returns the negotiated effect bitmask
+ * (ISWS_READY_HAPTIC_CAPS_MASK bits) when supported, else 0.
+ * present_send_haptic() validates the 32-byte payload and sends it
+ * atomically under the presenter lock so stream writes cannot interleave.
+ * Returns 0 on success, -2 if the connected peer does not advertise
+ * haptics (session kept alive), or -1 on invalid payload / disconnect /
+ * send error. */
+int present_peer_supports_haptics(void);
+uint32_t present_peer_haptic_caps(void);
+int present_send_haptic(const uint8_t *payload, size_t len);
+
+/* Guest document picker transport (081).
+ * present_peer_supports_docpicker() returns 1 when connected to a presenter
+ * that advertised ISWS_READY_FLAG_DOCPICKER in READY.flags, else 0.
+ * present_session_gen() returns a nonzero monotonic session generation while
+ * connected, or 0 while disconnected (detects disconnect/reconnect mid-pick).
+ * present_send_docpicker_req() validates and sends ISWS_MSG_DOCPICKER_REQ
+ * atomically under the presenter lock. Returns 0 on success, -2 if the peer
+ * does not advertise docpicker (session kept alive), or -1 on invalid request /
+ * disconnect / send error.
+ * present_poll_docpicker_reply() dequeues one ISWS_MSG_DOCPICKER_REPLY from a
+ * dedicated non-lossy queue (never evicted by TOUCH floods). Returns 1 if a
+ * reply was written to *out, 0 if empty. */
+int present_peer_supports_docpicker(void);
+uint64_t present_session_gen(void);
+int present_send_docpicker_req(const isws_docpicker_req_t *req);
+int present_poll_docpicker_reply(isws_docpicker_reply_t *out);
+
+/* Guest Safari Custom Tabs URL bridge transport (081).
+ * present_peer_supports_safari() returns 1 when connected to a presenter
+ * that advertised ISWS_READY_FLAG_SAFARI in READY.flags, else 0.
+ * present_send_safari_open() validates (http/https only, <= 2048 bytes) and
+ * sends ISWS_MSG_SAFARI_OPEN atomically under the presenter lock. Returns 0
+ * on success, -2 if the peer does not advertise safari (session kept alive),
+ * or -1 on invalid request / disconnect / send error.
+ * present_poll_safari_closed() dequeues one ISWS_MSG_SAFARI_CLOSED from a
+ * dedicated non-lossy queue (never evicted by TOUCH floods). Returns 1 if a
+ * message was written to *out, 0 if empty. */
+int present_peer_supports_safari(void);
+int present_send_safari_open(const isws_safari_open_t *req);
+int present_poll_safari_closed(isws_safari_closed_t *out);
+
+/* Guest Web Authentication (Android Auth Tab) bridge transport (083).
+ * present_peer_supports_auth() returns 1 when connected to a presenter that
+ * advertised ISWS_READY_FLAG_AUTH_TAB in READY.flags, else 0.
+ * present_send_auth_open() validates and sends ISWS_MSG_AUTH_OPEN atomically
+ * under the presenter lock. Returns 0 on success, -2 if the peer does not
+ * advertise Auth Tab (session kept alive), or -1 on invalid request /
+ * disconnect / send error.
+ * present_poll_auth_done() dequeues one ISWS_MSG_AUTH_DONE from a dedicated
+ * non-lossy queue (never evicted by TOUCH floods). Returns 1 if a message was
+ * written to *out, 0 if empty. */
+int present_peer_supports_auth(void);
+int present_send_auth_open(const isws_auth_open_t *req);
+int present_poll_auth_done(isws_auth_done_t *out);
+
+/* File export / share and gallery pick / media save transport (082).
+ * Bodies are the exact wire payloads of export_share_bridge.h
+ * (esb_encode_* / esb_decode_*) and photos_bridge.h (photos_encode /
+ * photos_decode); present.c checks only the envelope so it links without
+ * either module.
+ *
+ * present_peer_ready_flags() returns READY.flags while connected, else 0.
+ * present_peer_supports_*() return 1 when connected to a presenter that
+ * advertised the matching ISWS_READY_FLAG_* (FILE_EXPORT, SHARE, PHOTO_PICK,
+ * MEDIA_SAVE), else 0.
+ *
+ * present_send_*() check the payload length against
+ * isws_bridge_payload_bounds() and a nonzero little-endian u64 request_id in
+ * bytes 0..7, then send the message atomically under the presenter lock.
+ * Returns 0 on success, -2 if the peer does not advertise the flag (session
+ * kept alive, nothing sent), -1 on invalid body / disconnect / send error.
+ *
+ * Results (0x8c..0x8f) land in four dedicated mailboxes of
+ * PRESENT_BRIDGE_QUEUE_LEN entries each, never in the lossy touch queue.
+ * A full mailbox drops its oldest entry. A result for a capability the
+ * presenter did not advertise is dropped; a bad length, nonzero header flags
+ * or a zero request_id is a protocol error. Mailboxes are cleared on connect,
+ * shutdown and failed init. present_poll_*() dequeue one entry: 1 when *out
+ * was written, 0 when empty. out->session_gen is present_session_gen() at
+ * arrival; consumers drop entries whose generation is no longer current. */
+#define PRESENT_BRIDGE_QUEUE_LEN   4u
+#define PRESENT_BRIDGE_RESULT_MAX  ISWS_PHOTO_PICK_RESULT_MAX_SIZE
+
+typedef struct {
+    uint64_t session_gen;
+    uint32_t len;
+    uint8_t  body[PRESENT_BRIDGE_RESULT_MAX];
+} present_bridge_result_t;
+
+uint32_t present_peer_ready_flags(void);
+int present_peer_supports_file_export(void);
+int present_peer_supports_share(void);
+int present_peer_supports_photo_pick(void);
+int present_peer_supports_media_save(void);
+int present_send_file_export_open(const uint8_t *body, size_t len);
+int present_send_share_open(const uint8_t *body, size_t len);
+int present_send_photo_pick_open(const uint8_t *body, size_t len);
+int present_send_media_save(const uint8_t *body, size_t len);
+int present_poll_file_export_result(present_bridge_result_t *out);
+int present_poll_share_result(present_bridge_result_t *out);
+int present_poll_photo_pick_result(present_bridge_result_t *out);
+int present_poll_media_save_result(present_bridge_result_t *out);
 
 /* Number of events dropped because the queue was full (see above). */
 uint64_t present_dropped_events(void);
@@ -220,3 +335,12 @@ uint64_t present_touch_invalid_dropped(void);
  * or 0-filled if no INFO has arrived yet. The server already maps
  * touches into client pixels, so this is for the client's own layout. */
 isws_info_t present_last_info(void);
+/* A newly published target can have exactly the previous target's geometry. */
+uint64_t present_info_revision(void);
+
+/* Latest received Activity START/STOP, independent of focus and the event
+ * queue. Returns 1 and copies the retained snapshot, or 0 (zero snapshot
+ * before the first observation, or NULL output). This does not pump the
+ * socket. A disconnect leaves the last observation available for comparison
+ * with the next presenter's replay; it is not an observation of STOP. */
+int present_get_visibility(isws_visibility_t *out);

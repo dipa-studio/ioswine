@@ -14,5 +14,7 @@ exports:
                    _sqlite3_finalize,
                    _sqlite3_column_text,
                    _sqlite3_column_int,
-                   _sqlite3_errmsg ]
+                   _sqlite3_errmsg,
+                   _sqlite3_extended_errcode,
+                   _sqlite3_system_errno ]
 ...

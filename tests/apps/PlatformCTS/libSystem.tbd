@@ -1,0 +1,17 @@
+--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-ios ]
+install-name: '/usr/lib/libSystem.B.dylib'
+exports:
+  - targets: [ arm64-ios ]
+    symbols: [ _uname, _printf, _fflush, _snprintf, _exit, _getenv, _strcmp, _memcmp, _memset,
+               _dyld_get_program_sdk_version, _dyld_program_sdk_at_least, _pthread_create, _pthread_join,
+               _pthread_main_np, _mach_task_self_, _mach_thread_self, _mach_port_deallocate, _thread_info,
+               _dispatch_queue_create, _dispatch_sync, _dispatch_release, _dispatch_time, _dispatch_after,
+               __dispatch_main_q, _dispatch_semaphore_create, _dispatch_semaphore_wait, _dispatch_semaphore_signal,
+               _notify_register_check, _notify_register_dispatch, _notify_cancel, _kqueue, _kevent, _pipe, _clock_gettime_nsec_np,
+               _read, _write, _close, _mkstemp, _unlink, _fsetxattr, _fgetxattr, _flistxattr, _fremovexattr,
+               ___error, _getpid, _proc_pid_rusage, _sysctl, _signal, _vm_deallocate, _mach_vm_read,
+               _fileport_makeport, _fileport_makefd, _dispatch_async, __NSConcreteStackBlock, __NSConcreteGlobalBlock,
+               __Block_object_assign, __Block_object_dispose, _bzero, _usleep, __Unwind_Resume ]
+...

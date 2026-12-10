@@ -1,12 +1,12 @@
-/* bsxpc_test.c: host unit test for BSXPC.
+/* bsxpc_test.c: host unit test for the task 014 BSXPC rework (Lane B).
  *
- * Focused on the envelope API: bsxpc_message_parse and
+ * Focused on the new envelope API: bsxpc_message_parse and
  * bsxpc_reply_build, plus a smoke test that the kept functions
  * (BSSettings, BSAction, process handle, audit token, trace logger)
  * still behave. The old envelope API (bsxpc_message_begin /
  * bsxpc_message_begin_arguments / bsxpc_message_end, built on the
- * wrong "message" / "arguments" / "reply" keys) is removed and
- * is NOT tested here.
+ * wrong "message" / "arguments" / "reply" keys) is removed by task
+ * 014 and is NOT tested here.
  *
  * Plain cc, libc only in this harness. Builds the patched bsxpc.c
  * from ../../src and the unchanged xpcwire.c from the reference
@@ -90,13 +90,14 @@ static const bsxpc_envelope_keys g_env_keys = {
 /* Builders for the device-shaped messages.                            */
 /* ------------------------------------------------------------------ */
 
-/* The device request, as measured: bsxpc
+/* The device request, as measured (contract section 0): bsxpc
  * "connect", bsxpc_context with parameters, bsxpc_CID 1,
  * bsxpc_CIDr false, bsxpc_SEL
  * "initializeClientWithParameters:completion:". The context
  * parameters here are simple stand-ins (identifier / foreground /
- * count) so the test can prove the context reader works.
- * Returns the length written, or 0 on builder failure. */
+ * count) so the test can prove the context reader works; the real
+ * initialize parameters are Lane A's domain. Returns the length
+ * written, or 0 on builder failure. */
 static uint32_t build_device_request(uint8_t *buf, uint32_t cap) {
     xw_builder b;
     if (xw_builder_init(&b, buf, cap) != XW_OK) return 0;
@@ -140,9 +141,9 @@ static uint32_t build_device_request_empty_ctx(uint8_t *buf, uint32_t cap) {
 
 /* ------------------------------------------------------------------ */
 /* Golden byte vector. The device request with an empty context,      */
-/* hand-computed from the wire layout: magic "CPX@", version 5,       */
-/* dict size/count words, 4-byte key padding, string length           */
-/* including the NUL. 180 bytes total.                                */
+/* hand-computed from the XPC wire layout: */
+/* magic "CPX@", version 5, dict size/count words, 4-byte key         */
+/* padding, string length including the NUL). 180 bytes total.         */
 /* ------------------------------------------------------------------ */
 
 static const uint8_t g_golden_request[] = {
@@ -289,8 +290,10 @@ static void test_reply(void) {
 
     printf("reply build...\n");
     /* A completion reply for CID 1, with result fields at the TOP
-     * LEVEL [guess]: bsxpc_context is the handshake dict, not a general
-     * result container. One xw_dict_end closes the reply dict. */
+     * LEVEL (canonical task 014 shape [guess]: the exact reply dict
+     * is unobserved; bsxpc_context
+     * is the handshake dict, not a general result container). One
+     * xw_dict_end closes the reply dict. */
     CHECK_RC(xw_builder_init(&b, buf, sizeof(buf)));
     CHECK_RC(bsxpc_reply_build(&b, &g_env_keys, 1));
     CHECK_RC(bs_settings_set_flag(&b, "success", 1));
@@ -474,7 +477,8 @@ static void test_parse_errors(void) {
     CHECK(m.has_cid == 1 && m.cid == 1);
     CHECK(m.has_ctx == 1);
     /* Missing bsxpc_context: lenient parse succeeds, ctx flag
-     * clear; a one-way message without a CID/CIDr is accepted. */
+     * clear; a one-way message without a CID/CIDr is the shape
+     * Lane B's strict parse would have refused. */
     CHECK_RC(xw_builder_init(&b, buf, sizeof(buf)));
     CHECK_RC(xw_dict_begin(&b));
     CHECK_RC(xw_dict_add_string(&b, "bsxpc", "connect"));
@@ -510,8 +514,8 @@ static void test_parse_errors(void) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Smoke test: the kept functions still behave.                       */
-/*                                                                     */
+/* Smoke test: the kept functions still behave (they are unchanged     */
+/* by task 014, but the file was edited around them).                  */
 /* ------------------------------------------------------------------ */
 
 static void test_kept_smoke(void) {
@@ -597,7 +601,7 @@ static uint32_t build_corpus(corpus_t *c) {
     c[1].len = build_device_request_empty_ctx(c[1].buf, sizeof(c[1].buf));
     if (c[1].len > 0) n++;
     /* 2: a completion reply for CID 1 with a result field at the
-     * top level (one xw_dict_end). */
+     * top level (canonical task 014 shape: one xw_dict_end). */
     if (xw_builder_init(&b, c[2].buf, sizeof(c[2].buf)) == XW_OK) {
         (void)bsxpc_reply_build(&b, &g_env_keys, 1);
         (void)bs_settings_set_flag(&b, "success", 1);

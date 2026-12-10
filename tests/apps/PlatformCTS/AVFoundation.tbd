@@ -1,0 +1,9 @@
+--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-ios ]
+install-name: '/System/Library/Frameworks/AVFoundation.framework/AVFoundation'
+exports:
+  - targets: [ arm64-ios ]
+    objc-classes: [ AVAudioSession, AVCaptureDevice ]
+    symbols: [ _AVMediaTypeVideo ]
+...

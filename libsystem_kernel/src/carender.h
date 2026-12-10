@@ -1,7 +1,7 @@
 /*
  * carender.h - CA-commit / display-link driven render engine.
  *
- * Self-clocked vsync loop: the engine keeps its own
+ * Self-clocked vsync loop (021 lane 06): the engine keeps its own
  * tick boundary at the configured rate and ticks when the boundary
  * arrives, whether or not a presenter FRAME_DONE ack came. An ack
  * is an early wakeup, never the tick itself: FRAME_DONE is only
@@ -26,7 +26,7 @@
  * The effective rate adapts to the measured render duration:
  * 60 Hz while renders are fast, 30 Hz, then 20 Hz as they slow.
  * One on_vsync call per acted tick drives the CADisplayLink clock
- * (lsk_cadisplay_vsync_tick, once per tick).
+ * (lane 02 contract: lsk_cadisplay_vsync_tick, once per tick).
  *
  * Damage: the engine tracks damage rects from -[CALayer
  * setNeedsDisplayInRect:] (see cadamage.h). PRESENT damage is
@@ -96,7 +96,7 @@ typedef struct {
  * -1 on failure. damage rects use isws_rect_t layout
  * (x, y, w, h as int32/uint32); the engine passes cadamage rects
  * converted to that layout.
- * Coalesced snapshot fallback: when snapshot_request,
+ * Coalesced snapshot fallback (020 lane 09): when snapshot_request,
  * snapshot_frame_no and sleep_ms are all present, the engine
  * renders the snapshot fallback by requesting one coalesced tick
  * and waiting (bounded, 100 ms) for the frame counter to advance,
@@ -105,8 +105,8 @@ typedef struct {
  * snapshot tick is ever queued or running no matter how long the
  * main thread stalls: a stalled main queue can never accumulate a
  * burst of redundant full renders. When any of the three is NULL
- * the engine falls back to render_snapshot() (the legacy fallback
- * path). On device the three are the
+ * the engine falls back to render_snapshot() (the legacy path the
+ * host test used before this lane). On device the three are the
  * snapshot_request_frame_ca / snapshot_frame_no / nanosleep
  * backends in carender.c. */
 typedef struct {

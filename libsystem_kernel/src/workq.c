@@ -1,6 +1,8 @@
 #include "workq.h"
+#include "lsk_klock.h"
 #include "linux.h"
 #include "errno.h"
+#include "thread_suspend.h"
 
 enum wq_slot_state {
     WQ_SLOT_FREE = 0,
@@ -16,6 +18,9 @@ struct wq_slot {
     void *self;
     void *stackbottom;
     int has_entered;
+    /* Opt-in QoS boost (IOSWINE_WQ_QOS_BOOST); touched only by this worker. */
+    int nice_known;
+    int nice_cur;
 
     /* Current / next task */
     uint64_t bound_wlh;
@@ -23,6 +28,10 @@ struct wq_slot {
     int nevents;
     struct kevent_qos_s events[16]; /* M3: was 14; kevent can return up to 16 deferred events */
 };
+
+#define WQ_GUARD_SIZE 0x4000
+#define WQ_STACK_SIZE 0x100000
+#define WQ_MAP_SIZE (WQ_GUARD_SIZE + WQ_STACK_SIZE + 0x4000)
 
 static struct wq_slot g_wq_slots[MAX_WQ_THREADS];
 
@@ -44,20 +53,38 @@ static int g_pending_workq_head = 0;
 static int g_pending_workq_tail = 0;
 static int g_pending_workq_count = 0;
 
+/* SIGQUIT workqueue accounting per QoS index (1..6): threads requested by
+ * QUEUE_REQTHREADS, and how each request was met: an idle worker woken, a
+ * new worker spawned, or queued as pending (served later by a returning
+ * worker). requested - woken - spawned - served = still owed. */
+struct wq_qos_stats { uint32_t requested, woken, spawned, pended, served; };
+static struct wq_qos_stats g_wq_stats[8];
+static uint32_t g_wq_kevent_dispatched;
+
 struct wq_lock {
     int val;
 };
 static struct wq_lock g_wq_lock = {0};
 
+/* 0 = unlocked, 1 = locked, 2 = locked with possible sleepers; same
+ * algorithm as ipc_lock, so an uncontended release makes no syscall. */
 static inline void wq_lock_acquire(struct wq_lock *l) {
-    while (__atomic_exchange_n(&l->val, 1, __ATOMIC_ACQUIRE)) {
-        sys4(SYS_futex, (long)&l->val, FUTEX_WAIT_PRIVATE, 1, 0);
+    int expected = 0;
+    lsk_kenter();
+    if (__atomic_compare_exchange_n(&l->val, &expected, 1, 0,
+                                    __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+        return;
+    }
+    while (__atomic_exchange_n(&l->val, 2, __ATOMIC_ACQUIRE) != 0) {
+        sys4(SYS_futex, (long)&l->val, FUTEX_WAIT_PRIVATE, 2, 0);
     }
 }
 
 static inline void wq_lock_release(struct wq_lock *l) {
-    __atomic_store_n(&l->val, 0, __ATOMIC_RELEASE);
-    sys3(SYS_futex, (long)&l->val, FUTEX_WAKE_PRIVATE, 1);
+    if (__atomic_exchange_n(&l->val, 0, __ATOMIC_RELEASE) == 2) {
+        sys3(SYS_futex, (long)&l->val, FUTEX_WAKE_PRIVATE, 1);
+    }
+    lsk_kexit();
 }
 
 void workq_lock(void) {
@@ -128,6 +155,7 @@ __asm__(
 "    // Child running on clone stack\n"
 "    ldr  x0, [sp, #0]\n"
 "    bl   _wq_thread_entry\n"
+"    bl   _lsk_thread_exiting\n"
 "    mov  x8, #93\n" // SYS_exit
 "    mov  x0, #0\n"
 "    svc  #0\n"
@@ -147,6 +175,55 @@ extern void __iosw_wq_trampoline(void *self, uint32_t kport, void *stackbottom, 
                                  uint32_t flags, int nevents, void *g_wqthread, void *new_sp);
 
 void wq_thread_entry(struct wq_slot *slot);
+
+#ifndef SYS_setpriority
+#define SYS_setpriority 140
+#endif
+#ifndef SYS_getpriority
+#define SYS_getpriority 141
+#endif
+
+/* Opt-in experiment (092 #7): IOSWINE_WQ_QOS_BOOST=<n>, 1..10, lowers the
+ * Linux nice of a worker by n while it runs a USER_INTERACTIVE job and
+ * restores the process baseline for any lower QoS. Never realtime, never
+ * affinity. If the kernel refuses the boost it is not retried. */
+static int g_wq_boost = -1;       /* -1 unread, 0 off, else nice delta */
+static int g_wq_base_nice = 100;  /* 100 = not captured yet */
+
+static void wq_apply_qos_nice(struct wq_slot *slot, uint32_t flags) {
+    int boost = __atomic_load_n(&g_wq_boost, __ATOMIC_RELAXED);
+    if (boost < 0) {
+        extern const char *lsk_getenv(const char *name);
+        const char *s = lsk_getenv("IOSWINE_WQ_QOS_BOOST");
+        boost = 0;
+        while (s && *s >= '0' && *s <= '9' && boost <= 10) boost = boost * 10 + (*s++ - '0');
+        if (boost > 10) boost = 10;
+        __atomic_store_n(&g_wq_boost, boost, __ATOMIC_RELAXED);
+    }
+    if (!boost && !slot->nice_known) return;
+    if (!slot->nice_known) {
+        long raw = sys2(SYS_getpriority, 0 /* PRIO_PROCESS */, sys0(SYS_gettid));
+        if (raw <= 0) return;
+        slot->nice_cur = 20 - (int)raw;
+        slot->nice_known = 1;
+        int unset = 100;
+        /* The first worker to get here has never been boosted. */
+        __atomic_compare_exchange_n(&g_wq_base_nice, &unset, slot->nice_cur, 0,
+                                    __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+    }
+    int base = __atomic_load_n(&g_wq_base_nice, __ATOMIC_RELAXED);
+    int want = base;
+    if (boost && (flags & WQ_FLAG_THREAD_PRIO_QOS) && (flags & 0xff) == 6) {
+        want = base - boost;
+        if (want < -20) want = -20;
+    }
+    if (want == slot->nice_cur) return;
+    if (sys3(SYS_setpriority, 0 /* PRIO_PROCESS */, sys0(SYS_gettid), want) == 0) {
+        slot->nice_cur = want;
+    } else if (want < base) {
+        __atomic_store_n(&g_wq_boost, 0, __ATOMIC_RELAXED);
+    }
+}
 
 static void wq_run_task_trampoline(struct wq_slot *slot) {
     /* M3: the stack scratch area below self shifts down by 0x80 (two more
@@ -185,6 +262,7 @@ static void wq_run_task_trampoline(struct wq_slot *slot) {
         flags &= ~WQ_FLAG_THREAD_REUSE;
         slot->has_entered = 1;
     }
+    wq_apply_qos_nice(slot, flags);
 
     if (g_ipc_trace) {
         kq_print_str("[kq] wq_trampoline: slot=");
@@ -208,19 +286,24 @@ static void wq_run_task_trampoline(struct wq_slot *slot) {
 }
 
 static int wq_spawn_worker(struct wq_slot *slot) {
-    /* Guard 16K + Stack 512K + pthread_t 16K = 544K (0x88000) */
-    void *base = sys_mmap(0, 0x88000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    /* Guard 16K + Stack 1M + pthread_t 16K. libpthread derives the bounds
+     * JSC StackBounds reads as [stackbottom, self), so they match exactly. */
+    void *base = sys_mmap(0, WQ_MAP_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if ((long)base <= 0) {
         return -1;
     }
 
     /* Guard page */
-    sys_mprotect(base, 0x4000, PROT_NONE);
+    if (sys_mprotect(base, WQ_GUARD_SIZE, PROT_NONE) < 0) {
+        sys_munmap(base, WQ_MAP_SIZE);
+        return -1;
+    }
 
-    slot->stackbottom = (void *)((uintptr_t)base + 0x4000);
-    slot->self = (void *)((uintptr_t)base + 0x84000);
+    slot->stackbottom = (void *)((uintptr_t)base + WQ_GUARD_SIZE);
+    slot->self = (void *)((uintptr_t)base + WQ_GUARD_SIZE + WQ_STACK_SIZE);
     slot->state = WQ_SLOT_RUNNING;
     slot->has_entered = 0;
+    slot->nice_known = 0;
 
     extern uint32_t ipc_port_allocate_thread(void);
     slot->kport = ipc_port_allocate_thread();
@@ -236,31 +319,28 @@ static int wq_spawn_worker(struct wq_slot *slot) {
     void *clone_sp = (void *)((uintptr_t)slot->self - 0x4A0);
     *(uint64_t *)clone_sp = (uint64_t)slot;
 
-    unsigned long clone_flags = 0x3d0f00; /* CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_SYSVSEM | CLONE_SETTLS */
     int *tid_loc = (int *)((uintptr_t)slot->self + 216);
-
-    long ret = __iosw_wq_clone(clone_flags, clone_sp, tid_loc, tsd_base, tid_loc);
+    extern void *g_wqthread;
+    uintptr_t start = (uintptr_t)g_wqthread;
+    __asm__ volatile("xpaci %0" : "+r"(start));
+    long ret = lsk_thread_clone(__iosw_wq_clone, clone_sp, tid_loc, tsd_base, slot->kport,
+                                slot->self, (void *)start, (void *)slot->bound_wlh, slot->flags);
     if (ret < 0) {
         slot->state = WQ_SLOT_FREE;
+        sys_munmap(base, WQ_MAP_SIZE);
         return -1;
     }
     return 0;
 }
 
 void wq_thread_entry(struct wq_slot *slot) {
+    lsk_thread_child_unblock();
+    lsk_thread_setup_altstack();
     slot->tid = (int)sys0(SYS_gettid);
     uint64_t tsd_base = (uint64_t)slot->self + 0xe0;
     __asm__ volatile("msr tpidr_el0, %0" :: "r"(tsd_base));
 
     wq_run_task_trampoline(slot);
-}
-
-void workq_init(void) {
-    static int inited = 0;
-    if (inited) return;
-    inited = 1;
-    lsk_memset(g_wq_slots, 0, sizeof(g_wq_slots));
-    lsk_memset(g_busy_wlh, 0, sizeof(g_busy_wlh));
 }
 
 int workq_dispatch_kevent(uint64_t wlh, const struct kevent_qos_s *ev, int nevents, int qos) {
@@ -342,6 +422,7 @@ int workq_dispatch_kevent(uint64_t wlh, const struct kevent_qos_s *ev, int neven
                 kq_print_str("\n");
             }
             int r = wq_spawn_worker(slot);
+            if (r < 0) workq_set_wlh_busy(wlh, 0);
             wq_lock_release(&g_wq_lock);
             return r == 0 ? 1 : -1;
         }
@@ -387,6 +468,7 @@ int workq_dispatch_kevent(uint64_t wlh, const struct kevent_qos_s *ev, int neven
 
     __atomic_store_n(&slot->futex, 1, __ATOMIC_RELEASE);
     sys3(SYS_futex, (long)&slot->futex, FUTEX_WAKE_PRIVATE, 1);
+    g_wq_kevent_dispatched++;
     wq_lock_release(&g_wq_lock);
     return 1;
 }
@@ -398,6 +480,7 @@ void workq_reqthreads(int numthreads, uint32_t prio, int cooperative) {
     if (prio & 0x3f00) {
         qos = __builtin_ctz((prio & 0x3f00) >> 8) + 1;
     }
+    if (numthreads > 0) g_wq_stats[qos & 7].requested += (uint32_t)numthreads;
 
     uint32_t base_flags = WQ_FLAG_THREAD_NEWSPI | WQ_FLAG_THREAD_PRIO_QOS | qos;
     if (prio & 0x80000000) base_flags |= WQ_FLAG_THREAD_OVERCOMMIT;
@@ -429,6 +512,7 @@ void workq_reqthreads(int numthreads, uint32_t prio, int cooperative) {
             __atomic_store_n(&slot->futex, 1, __ATOMIC_RELEASE);
             sys3(SYS_futex, (long)&slot->futex, FUTEX_WAKE_PRIVATE, 1);
             numthreads--;
+            g_wq_stats[qos & 7].woken++;
             continue;
         }
 
@@ -442,12 +526,22 @@ void workq_reqthreads(int numthreads, uint32_t prio, int cooperative) {
             slot->bound_wlh = 0;
             slot->nevents = 0;
             slot->flags = base_flags;
-            wq_spawn_worker(slot);
-            numthreads--;
-            continue;
+            if (wq_spawn_worker(slot) == 0) {
+                numthreads--;
+                g_wq_stats[qos & 7].spawned++;
+                /* Let other lock users in between cold spawns; the next
+                 * iteration rescans the slots from scratch. */
+                if (numthreads > 0) {
+                    wq_lock_release(&g_wq_lock);
+                    wq_lock_acquire(&g_wq_lock);
+                }
+                continue;
+            }
+            /* Spawn failed: fall through to queue remaining requests instead of dropping work. */
         }
 
         /* M10: queue this batch with its own flags (see globals above). */
+        g_wq_stats[qos & 7].pended += (uint32_t)numthreads;
         if (g_pending_workq_count < WQ_PENDING_MAX) {
             int idx = g_pending_workq_tail;
             g_pending_workq[idx].reqs = numthreads;
@@ -468,17 +562,22 @@ static struct wq_slot *wq_get_current_slot(void) {
     uint64_t tsd = 0;
     __asm__ volatile("mrs %0, tpidr_el0" : "=r"(tsd));
     void *self = (void *)(tsd - 0xe0);
+    struct wq_slot *found = NULL;
+    wq_lock_acquire(&g_wq_lock);
     for (int i = 0; i < MAX_WQ_THREADS; i++) {
         if (g_wq_slots[i].state != WQ_SLOT_FREE && g_wq_slots[i].self == self) {
-            return &g_wq_slots[i];
+            found = &g_wq_slots[i];
+            break;
         }
     }
-    return NULL;
+    wq_lock_release(&g_wq_lock);
+    return found;
 }
 
 int lsk_workq_open(void) __asm__("___workq_open");
 int lsk_workq_open(void) {
-    workq_init();
+    /* Slots and busy handles start zeroed in BSS. Never clear a table
+     * here: a concurrent setup or dispatch may already have populated it. */
     kevent_init();
     return 0;
 }
@@ -498,7 +597,6 @@ int lsk_workq_kernreturn(int options, void *item, int affinity, int prio) {
     }
 
     if (options == WQOPS_SETUP_DISPATCH) {
-        workq_init();
         kevent_init();
         return 0;
     }
@@ -599,6 +697,7 @@ int lsk_workq_kernreturn(int options, void *item, int affinity, int prio) {
         if (g_pending_workq_count > 0) {
             struct wq_pending_entry *pe = &g_pending_workq[g_pending_workq_head];
             uint32_t pflags = pe->flags;
+            g_wq_stats[pflags & 7].served++;
             pe->reqs--;
             if (pe->reqs <= 0) {
                 g_pending_workq_head = (g_pending_workq_head + 1) % WQ_PENDING_MAX;
@@ -629,6 +728,70 @@ int lsk_workq_kernreturn(int options, void *item, int affinity, int prio) {
         wq_run_task_trampoline(slot);
     }
     return 0;
+}
+
+/* SIGQUIT summary, lock-free (racy reads are fine for a diagnostic). */
+static void wq_line_str(char *buf, size_t *n, const char *s) {
+    while (*s && *n < 255) buf[(*n)++] = *s++;
+}
+static void wq_line_dec(char *buf, size_t *n, uint64_t v) {
+    char tmp[20];
+    int k = 0;
+    do { tmp[k++] = (char)('0' + v % 10); v /= 10; } while (v && k < 20);
+    while (k && *n < 255) buf[(*n)++] = tmp[--k];
+}
+void workq_dump_summary(void) {
+    char buf[256];
+    size_t n = 0;
+    unsigned idle = 0, running = 0, running_qos[8] = {0};
+    for (int i = 0; i < MAX_WQ_THREADS; i++) {
+        int st = __atomic_load_n(&g_wq_slots[i].state, __ATOMIC_RELAXED);
+        if (st == WQ_SLOT_IDLE) idle++;
+        if (st == WQ_SLOT_RUNNING) {
+            running++;
+            running_qos[g_wq_slots[i].flags & 7]++;
+        }
+    }
+    int pending_reqs = 0;
+    for (int i = 0, k = g_pending_workq_head; i < g_pending_workq_count && i < WQ_PENDING_MAX; i++, k = (k + 1) % WQ_PENDING_MAX)
+        pending_reqs += g_pending_workq[k].reqs;
+    wq_line_str(buf, &n, "[lsk WORKQ] running=");
+    wq_line_dec(buf, &n, running);
+    wq_line_str(buf, &n, " idle=");
+    wq_line_dec(buf, &n, idle);
+    wq_line_str(buf, &n, " max=");
+    wq_line_dec(buf, &n, MAX_WQ_THREADS);
+    wq_line_str(buf, &n, " pending_batches=");
+    wq_line_dec(buf, &n, (uint64_t)g_pending_workq_count);
+    wq_line_str(buf, &n, " pending_reqs=");
+    wq_line_dec(buf, &n, (uint64_t)(pending_reqs > 0 ? pending_reqs : 0));
+    wq_line_str(buf, &n, " busy_wlh=");
+    wq_line_dec(buf, &n, (uint64_t)g_busy_wlh_count);
+    wq_line_str(buf, &n, " kevent_dispatched=");
+    wq_line_dec(buf, &n, g_wq_kevent_dispatched);
+    wq_line_str(buf, &n, "\n");
+    sys_write(2, buf, n);
+    for (unsigned q = 0; q < 8; q++) {
+        const struct wq_qos_stats *st = &g_wq_stats[q];
+        if (!st->requested && !running_qos[q]) continue;
+        n = 0;
+        wq_line_str(buf, &n, "[lsk WORKQ]   qos=");
+        wq_line_dec(buf, &n, q);
+        wq_line_str(buf, &n, " requested=");
+        wq_line_dec(buf, &n, st->requested);
+        wq_line_str(buf, &n, " woken=");
+        wq_line_dec(buf, &n, st->woken);
+        wq_line_str(buf, &n, " spawned=");
+        wq_line_dec(buf, &n, st->spawned);
+        wq_line_str(buf, &n, " pended=");
+        wq_line_dec(buf, &n, st->pended);
+        wq_line_str(buf, &n, " served=");
+        wq_line_dec(buf, &n, st->served);
+        wq_line_str(buf, &n, " running=");
+        wq_line_dec(buf, &n, running_qos[q]);
+        wq_line_str(buf, &n, "\n");
+        sys_write(2, buf, n);
+    }
 }
 
 void workq_dump_state(void) {

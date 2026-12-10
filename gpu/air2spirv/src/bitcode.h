@@ -110,7 +110,11 @@ extern "C" {
 #define BC_METADATA_BLOCK_ID 15u
 #define BC_METADATA_ATTACHMENT_ID 16u
 #define BC_TYPE_BLOCK_ID 17u
+#define BC_OPERAND_BUNDLE_TAGS_BLOCK_ID 21u
+#define BC_METADATA_KIND_BLOCK_ID 22u
 #define BC_STRTAB_BLOCK_ID 23u
+#define BC_SYMTAB_BLOCK_ID 25u
+#define BC_SYNC_SCOPE_NAMES_BLOCK_ID 26u
 
 /* BLOCKINFO record codes. */
 #define BC_BI_SETBID 1u
@@ -139,14 +143,26 @@ extern "C" {
 #define BC_FUNC_DECLAREBLOCKS 1u
 #define BC_FUNC_INST_BINOP 2u
 #define BC_FUNC_INST_CAST 3u
+#define BC_FUNC_INST_SELECT 5u
+#define BC_FUNC_INST_EXTRACTELT 6u
+#define BC_FUNC_INST_INSERTELT 7u
+#define BC_FUNC_INST_SHUFFLEVEC 8u
+#define BC_FUNC_INST_CMP 9u
 #define BC_FUNC_INST_RET 10u
 #define BC_FUNC_INST_BR 11u
+#define BC_FUNC_INST_SWITCH 12u
+#define BC_FUNC_INST_UNREACHABLE 15u
 #define BC_FUNC_INST_PHI 16u
 #define BC_FUNC_INST_ALLOCA 19u
 #define BC_FUNC_INST_LOAD 20u
+#define BC_FUNC_INST_EXTRACTVAL 26u
+#define BC_FUNC_INST_INSERTVAL 27u
+#define BC_FUNC_INST_CMP2 28u
+#define BC_FUNC_INST_VSELECT 29u
 #define BC_FUNC_INST_CALL 34u
 #define BC_FUNC_INST_GEP 43u
 #define BC_FUNC_INST_STORE 44u
+#define BC_FUNC_INST_UNOP 56u
 
 /* STRTAB block record codes. */
 #define BC_STRTAB_BLOB 1u
@@ -158,11 +174,14 @@ extern "C" {
 #define BC_OP_CHAR6 4u
 #define BC_OP_BLOB 5u
 
-/* Reader limits. */
-#define BC_MAX_OPERANDS 32u
-#define BC_MAX_ABBREV_OPS 8u
-#define BC_MAX_ABBREVS 64u
-#define BC_MAX_BI_ABBREVS 32u
+/* Reader limits. Sized for real App Store AIR bitcode (observed up to
+ * 9 abbrev ops and 361 record operands across iOS 16-26 .metallib files,
+ * with generous headroom; records exceeding BC_MAX_OPERANDS still decode
+ * and skip tail operands cleanly with ops_truncated=1). */
+#define BC_MAX_OPERANDS 512u
+#define BC_MAX_ABBREV_OPS 32u
+#define BC_MAX_ABBREVS 128u
+#define BC_MAX_BI_ABBREVS 64u
 #define BC_MAX_DEPTH 32u
 
 typedef enum {
@@ -178,7 +197,8 @@ typedef struct {
     uint32_t block_len_words; /* BLOCK_ENTER */
     uint32_t code;            /* RECORD: record code */
     uint32_t abbrev_id;       /* RECORD: 0 = unabbreviated */
-    uint32_t op_count;        /* RECORD: number of operands in ops[] */
+    uint32_t op_count;        /* RECORD: operands stored in ops[] (<= BC_MAX_OPERANDS) */
+    uint32_t total_ops;       /* RECORD: total operands in record (may exceed op_count) */
     uint64_t ops[BC_MAX_OPERANDS]; /* RECORD: operands after the code.
         * Array operands contribute their element count first, then the
         * elements in order. A Blob operand contributes its byte length
@@ -187,6 +207,7 @@ typedef struct {
     const uint8_t *blob;      /* RECORD: blob bytes, when has_blob */
     uint32_t blob_len;
     uint8_t has_blob;         /* RECORD: last operand was a blob */
+    uint8_t ops_truncated;    /* RECORD: 1 if total_ops > BC_MAX_OPERANDS */
 } bc_event_t;
 
 typedef struct {
@@ -244,6 +265,10 @@ int bc_open(const uint8_t *data, uint32_t size, bc_reader_t *r);
  * A record's code is in ev->code and its operands (after the code)
  * in ev->ops[0..op_count). */
 int bc_next(bc_reader_t *r, bc_event_t *ev);
+
+/* Decode a 6-bit LLVM Char6 value to its ASCII character (a-z, A-Z,
+ * 0-9, '.', '_'). Returns '?' for out-of-range inputs. */
+char bc_char6_decode(uint32_t v);
 
 /* One-line description of a bc_* error code. */
 const char *bc_error_string(int err);

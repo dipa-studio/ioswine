@@ -1,6 +1,6 @@
 /*
  * iokit.h: IOKit user-space to kernel wire emulation for ioswine
- *
+ * (task 005, Part 2).
  *
  * Emulates the Mach/MIG side of IOKit inside libsystem_kernel so
  * Apple's unmodified IOKit.framework can find services, open user
@@ -13,23 +13,24 @@
  *
  * Style: freestanding C, same as xpcwire.c / svchost.c / fakeboard.c.
  * No libc. No function-pointer tables in static data anywhere
- * (arm64e ld64.lld rejects signed pointers in static data): all
+ * (arm64e ld64.lld rejects signed pointers in static data; task
+ * 004's fakerb.c dispatch table had to become an if-chain): all
  * dispatch in this file's implementation is if/else-if chains.
  * Static const tables of plain integers and strings are fine and
  * are used for the MIG routine ids and the IOReturn codes.
  *
  * Sources and [guess] list (read before trusting any wire value).
- * The [src:] tags below point at public sources.
+ * The [src:] tags below identify public sources for these declarations.
  *
  * - The MIG subsystem id is 2800 and the routine table is counted
  *   in file order from xnu-1228.15.4 osfmk/device/device.defs
  *   [src: https://newosxbook.com/code/xnu-1228.15.4/osfmk/device/device.defs].
- *   The ids in the table below are that file's ids. Later xnu versions
+ *   The ids in the table below are that file's ids, verified by
+ *   counting in the Part 1 doc (section 1.3). Later xnu versions
  *   append routines above 2870 and do not reorder the old ones,
- *   so these ids are the baseline. The three post-2009 _bin
- *   routines have no public id and are given
- *   placeholder ids 2871-2873 below, marked PLACEHOLDER: renumber
- *   them from the first device trace (one #define each).
+ *   so these ids are the baseline. The three placeholder ids from
+ *   the original host fixture are distinct from the pinned 23G90
+ *   discovery stubs documented in metal-plugin-discovery-074.md.
  * - io_connect_method is 2865, io_connect_async_method 2866,
  *   io_service_open_extended 2862, io_connect_map_memory_into_task
  *   2863 [src: same .defs file]. IOConnectCallMethod wraps
@@ -51,10 +52,15 @@
  *   (inband_output is declared before scalar_output, device.defs
  *   lines 611-612) [src: the .defs text quoted in the flanker017
  *   TOCTOU writeup, which reproduces device.defs verbatim; MIG
- *   emits message fields in declaration order]. (a) ool_output is declared
+ *   emits message fields in declaration order]. Two differences
+ *   from the Part 1 doc section 1.5, which says scalar-first and
+ *   lists ool_output in the reply: (a) ool_output is declared
  *   `in`, so it appears in the request only, never in the reply;
  *   the reply carries only ool_output_size (inout); (b) the
- *   inband/scalar order follows declaration order.
+ *   inband/scalar order follows declaration order. The Part 1 doc
+ *   is incomplete on the request side (it stops at ool_input_size)
+ *   and its reply order looks reconstructed from the
+ *   IOConnectCallMethod wrapper's argument order, not the wire.
  *   The first device trace MUST confirm the order: for a create
  *   call the inband count will be ~3016 and the scalar count 0-2,
  *   so the two orders are immediately distinguishable. If the
@@ -62,15 +68,15 @@
  *   the two output blocks (reply) in iokit.c's method handlers.
  * - io_connect_async_method (2866) is the same call with
  *   wake_port (port descriptor) and reference (io_async_ref64_t,
- *   fixed 8 x u64, no count field) at the front, before the
- *   selector [src: same .defs file].
+ *   u32 count then that many u64s, at most eight) before the selector
+ *   on 23G90. The cached stub makes a send right from the wake receive name.
  * - io_service_open_extended (2862): owningTask port descriptor
  *   plus a properties io_buf_ptr_t OOL descriptor; reply RetCode,
  *   result u32, connection port descriptor (MOVE_SEND)
- *   [src: same .defs file].
+ *   [src: same .defs file, Part 1 section 1.7].
  * - io_registry_entry_get_property (2805) returns its value as an
- *   io_buf_ptr_t OOL descriptor [src: same .defs file]. The OOL reply
- *   data lives in a static scratch
+ *   io_buf_ptr_t OOL descriptor [src: same .defs file, Part 1
+ *   section 1.8]. The OOL reply data lives in a static scratch
  *   buffer (IOKIT_OOL_SCRATCH_SIZE); ipc.c's kobject reply path
  *   must transfer OOL descriptors, or the integration must copy
  *   the bytes. This is a known integration point, not a solved
@@ -82,7 +88,7 @@
  *   followed by 4 or 8 little-endian bytes, strings/symbols/data
  *   padded to a 4-byte boundary, dictionary keys usually Symbols
  *   but String keys appear in the worked example and must be
- *   accepted [src: Pegasus writeup].
+ *   accepted [src: Pegasus writeup, Part 1 section 2.2-2.3].
  *   The EndCollection bit (0x80000000) is set on the last value of
  *   a collection and on a container's own tag when the container
  *   is the last value of its parent (or the root) [src: same
@@ -96,32 +102,32 @@
  *   [src: same writeup]. The object-reference index is 0-based
  *   into the decode-order object table [guess].
  * - Matching dictionaries: IOServiceMatching sets the
- *   IOProviderClass key to the class name [src: IOKitUser matching keys].
- *   The matcher here also accepts
+ *   IOProviderClass key to the class name [src: Part 1 section
+ *   1.11, IOKitUser matching keys]. The matcher here also accepts
  *   IOClass and IONameMatch, and an IOPropertyMatch sub-dict.
  *   Modern IOKitUser sends matching dicts as OSSerializeBinary
  *   through the _bin/_ool routines; the original 2804 takes an XML
- *   plist string in io_string_t (max 512 bytes). Both forms are accepted here.
+ *   plist string in io_string_t (max 512 bytes) [src: Part 1
+ *   section 2.4]. Both forms are accepted here.
  * - IOSurface create and set_value inputs are XML plists, and
  *   OSUnserializeXML auto-detects the binary signature and hands
- *   off to the binary parser. The
+ *   off to the binary parser [src: Part 1 section 2.4]. The
  *   osser_decode_auto entry point below implements exactly that
  *   detection. Registry property replies and get_value output are
- *   binary.
+ *   binary [src: Part 1 section 2.1].
  * - kIOReturn codes are the public IOReturn.h values
  *   [src: IOKit/IOReturn.h, public header].
  * - IOObjectRelease / IOObjectRetain are local port deallocations,
- *   not MIG routines; there is no
+ *   not MIG routines [src: Part 1 section 1.10]; there is no
  *   io_object_release/retain routine, and no io_object_is_alias.
  *   Connections are closed with io_service_close (2816).
  * - _iokit_user_client_trap (x16 = -100, one svc #0x80 in
- *   IOKit.framework) is the legacy trap path for IOConnectTrap0..5;
- *   it is NOT emulated here (out of scope for v1: IOSurface
- *   .framework and QuartzCore use IOConnectCallMethod, not the
- *   traps).
+ *   IOKit.framework) carries the 23G90 IOSurface lock, unlock and
+ *   release operations.
  * - CA_FORCE_LOCAL_SERVER=1: no public source was found for that
  *   exact string at all; its existence and behaviour are both
- *   [guess]. Nothing in this file asserts it as fact.
+ *   [guess] (Part 1 section 6 item 5). Nothing in this file
+ *   asserts it as fact.
  *
  * No em dashes are used in this file.
  */
@@ -132,37 +138,11 @@
 #include "ipc.h"
 
 /*
- * Required ipc.c addition (does NOT exist yet; do not apply here).
- * Mirrors the svchost patch.
- *
- *   1. In ipc.h, after PORT_KOBJECT_BKS_DISPLAY (6):
- *        #define PORT_KOBJECT_IOKIT 8
- *   2. In ipc.c, a port creator (mirrors ipc_svchost_port_create):
- *        mach_port_name_t ipc_iokit_port_create(void);
- *      Allocate one receive port of kind PORT_KOBJECT_IOKIT in the
- *      caller task and return its name, or MACH_PORT_NULL on
- *      failure. The port's kobject address is not used: dispatch
- *      resolves the object from hdr->msgh_remote_port.
- *   3. In the ipc.c dispatch branch (where PORT_KOBJECT_SVCHOST is
- *      handled), add:
- *        else if (kobject_kind == PORT_KOBJECT_IOKIT) {
- *            handled = iokit_process_msg(hdr, send_size,
- *                                        rep_buf, rep_cap, &rep_size);
- *        }
- *      with a rep_buf of at least IOKIT_MAX_REPLY bytes. The
- *      dispatch runs under ipc_lock, so iokit_process_msg must
- *      follow the svchost handler rules: no ipc_lock takers, no
- *      blocking, no allocation, never drop a send-once reply.
- *   4. host_get_io_master (host kobject, PORT_KOBJECT_HOST) must
- *      return iokit_master_port() as the master port. Until that
- *      hook exists, clients call iokit_master_port() directly.
- *   5. OOL descriptors in kobject replies (io_registry_entry_get_
- *      property and friends return io_buf_ptr_t): ipc.c's reply
- *      path must transfer them (the OOL address points at the
- *      static scratch buffer in iokit.c). If ipc.c cannot carry
- *      OOL in a kobject reply, the integration must copy the
- *      scratch bytes inline instead; the host test reads the OOL
- *      address directly and does not need this.
+ * ipc.c dispatches PORT_KOBJECT_IOKIT with ipc_lock held; mach.c's
+ * host_get_io_main returns iokit_master_port when IOSWINE_IOKIT is set.
+ * 23G90 discovery port descriptors use IPC's in-flight representation.
+ * Its property RPCs use the client's supplied output buffer; the v1
+ * OOL fixture instead reads the static serializer scratch in-process.
  */
 #ifndef PORT_KOBJECT_IOKIT
 #define PORT_KOBJECT_IOKIT 8
@@ -176,6 +156,7 @@
 #define IOKIT_MAX_PROPS        4096  /* bytes of OSSerializeBinary per service */
 #define IOKIT_MAX_REPLY        8192  /* total MIG reply Mach message */
 #define IOKIT_MAX_MIG_MSG      8192  /* largest request we parse */
+#define IOKIT_USER_CLIENT_TRAP (-100)
 #define IOKIT_MAX_SCALARS      16    /* io_scalar_inband64_t */
 #define IOKIT_MAX_STRUCT_IN    4096  /* io_struct_inband_t */
 #define IOKIT_MAX_STRING       512   /* io_string_t */
@@ -210,6 +191,7 @@
 #define kIOReturnNotBusy          0xe00002d0U
 #define kIOReturnNoMedia          0xe00002d1U
 #define kIOReturnBusy             0xe00002d2U
+#define kIOReturnTimeout          0xe00002d6U
 
 /* ------------------------------------------------------------------ */
 /* MIG routine ids. Subsystem base 2800 [src: xnu-1228.15.4          */
@@ -291,15 +273,22 @@
 #define IOKIT_MIG_SERVICE_ADD_NOTIFICATION_64     2868U
 #define IOKIT_MIG_SERVICE_ADD_INTEREST_NOTIF_64   2869U
 #define IOKIT_MIG_SERVICE_ADD_NOTIFICATION_OOL_64 2870U
-/* Placeholders: post-2009 _bin routines. No public source gives
- * their ids (Part 1 section 1.4: "unknown, trace it"). 2871-2873
- * are the first free slots above 2870, chosen only so the
- * dispatch has something to match on; renumbering is one #define
- * each once the device trace (or mig on current device.defs)
- * gives the real ids. Do not treat these as established. */
+/* Historical v1 host fixture ABI (OOL requests); not 23G90's _bin wire. */
 #define IOKIT_MIG_SERVICE_GET_MATCHING_SERVICE_BIN  2871U /* PLACEHOLDER */
 #define IOKIT_MIG_SERVICE_GET_MATCHING_SERVICES_BIN 2872U /* PLACEHOLDER */
 #define IOKIT_MIG_REGISTRY_GET_PROPERTY_BIN         2873U /* PLACEHOLDER */
+
+/* 23G90 IOKitUser stubs.
+ * 2871 is a header-only request, distinct from the old OOL test request. */
+#define IOKIT_MIG_ENTRY_ID                 2871U
+#define IOKIT_MIG_SERVER_VERSION           2877U
+#define IOKIT_MIG_MATCH_SERVICE_INBAND     2880U
+#define IOKIT_MIG_MATCH_SERVICES_INBAND    2881U
+/* io_service_add_notification_bin_64 (23G90 IOKit 0x197ed4068): wake port
+ * descriptor, then io_name_t type, binary matching, io_async_ref64_t. */
+#define IOKIT_MIG_ADD_NOTIFICATION_BIN_64  2884U
+#define IOKIT_MIG_PROPERTIES_BIN_BUF       2888U
+#define IOKIT_MIG_PROPERTY_BIN_BUF         2889U
 
 /* Service kinds. The kind decides which io_connect_method handler
  * runs for a connection opened on the service; dispatch is an
@@ -307,6 +296,8 @@
  * services answer io_connect_method with kIOReturnUnsupported. */
 #define IOKIT_SERVICE_KIND_GENERIC          0U
 #define IOKIT_SERVICE_KIND_IOSURFACE_ROOT   1U
+#define IOKIT_SERVICE_KIND_APPLE_KEYSTORE   2U
+#define IOKIT_SERVICE_KIND_POWER_SOURCE     3U
 
 /* ------------------------------------------------------------------ */
 /* OSSerializeBinary + XML plist (osser_*).                            */
@@ -392,6 +383,11 @@ typedef struct {
 int osser_decode(const uint8_t *buf, uint32_t len, osser_pool *pool,
                  osser_value **root_out);
 
+/* IOCFSerialize(kIOCFSerializeToBinary): every numeric payload occupies
+ * eight bytes, including CFNumbers tagged as 8/16/32 bits. */
+int osser_decode_iocf(const uint8_t *buf, uint32_t len, osser_pool *pool,
+                      osser_value **root_out);
+
 /* Decode an XML plist document (<plist><dict>... or any value)
  * into the same value model. Supports dict, array, string,
  * integer, real, true, false, data (base64), date (as string).
@@ -403,7 +399,7 @@ int osser_xml_decode(const uint8_t *buf, uint32_t len, osser_pool *pool,
 /* Auto-detect: binary signature 0xd3 at the start means binary,
  * anything else is tried as XML. This mirrors OSUnserializeXML,
  * which checks for the binary signature and hands off to the
- * binary parser. */
+ * binary parser [src: Part 1 section 2.4]. */
 int osser_decode_auto(const uint8_t *buf, uint32_t len, osser_pool *pool,
                       osser_value **root_out);
 
@@ -448,6 +444,7 @@ typedef struct {
     } stack[OSSER_MAX_DEPTH];
     uint32_t depth;
     int root_done;      /* a complete root value was written */
+    int nul_terminated_symbols; /* 23G90 IOCFUnserializeBinary tag 0x08 */
 } osser_writer;
 
 int osser_w_init(osser_writer *w, uint8_t *buf, uint32_t cap);
@@ -499,10 +496,7 @@ typedef struct {
     uint32_t refcount;
 } iokit_service;
 
-/* One open user-client connection. async_port/async_ref are
- * recorded from io_connect_async_method; v1 never delivers an
- * async completion (the call itself runs synchronously).
- * notify_port/notify_type/notify_ref are recorded from
+/* One open user-client connection. notify_port/notify_type/notify_ref are recorded from
  * io_connect_set_notification_port(_64); v1 never delivers a
  * notification. memory_addr / memory_size are the mapping
  * io_connect_map_memory returns for this connection (set by
@@ -510,13 +504,12 @@ typedef struct {
  * IOSurface root client resolves the surface id per call instead,
  * see iosurface.h). */
 typedef struct {
-    int in_use;
-    mach_port_name_t port;
+    struct ipc_port *object;
+    int closed;
+    int native_open;       /* cached io_service_open_extended, with its OOL descriptor */
     uint32_t service_idx;
     uint32_t type;        /* io_service_open_extended type argument */
     mach_port_name_t owning_task;
-    mach_port_name_t async_port;
-    uint64_t async_ref[IOKIT_MAX_ASYNC_REF];
     mach_port_name_t notify_port;
     uint32_t notify_type;
     uint64_t notify_ref;
@@ -528,30 +521,20 @@ typedef struct {
 /* One matching-services iterator. matches holds service table
  * indices in registry order; cursor is the next index to return. */
 typedef struct {
-    int in_use;
-    mach_port_name_t port;
+    struct ipc_port *object;
     uint32_t matches[IOKIT_MAX_SERVICES];
     uint32_t count;
     uint32_t cursor;
     uint32_t refcount;
 } iokit_iterator;
 
-/* Required ipc.c addition (see the file header): create one receive
- * port of kind PORT_KOBJECT_IOKIT in the caller task. Declared here
- * so iokit.c can call it; provided by the ipc.c patch on target,
- * stubbed by the host test (returning incrementing fake names). */
-extern mach_port_name_t ipc_iokit_port_create(void);
-
-/* Initialise the registry (idempotent) and register the root entry
- * (class "IOResources", the registry root). Creates the master port
- * via ipc_iokit_port_create. Returns KERN_SUCCESS or a KERN_* code.
- * Must be called once at libsystem_kernel startup, after ipc_init()
- * and after the ipc.c hook is in place. */
+/* Register IOResources and, only with IOSWINE_METAL_PLUGIN enabled, the
+ * IOAcceleratorES entry. Idempotent, called before returning the master
+ * port to the first client, outside ipc_lock. */
 int iokit_init(void);
 
-/* The IOKit master port (0 before iokit_init). This is the port
- * host_get_io_master must return; until that hook exists, clients
- * call this directly. */
+/* The IOKit master port (0 before init). Transfers one send reference
+ * to the host_get_io_main caller. Registration owns its own reference. */
 mach_port_name_t iokit_master_port(void);
 
 /*
@@ -609,6 +592,16 @@ int iokit_connection_service(mach_port_name_t conn_port,
                              uint32_t *kind_out,
                              mach_port_name_t *svc_port_out);
 
+/* Mach trap -100, x0..x7. The IPC caller holds ipc_lock throughout name
+ * resolution, seed copyout and the state transition, just as for MIG. */
+uint32_t iokit_user_client_trap_locked(mach_port_name_t conn, uint32_t index,
+                                       uintptr_t a, uintptr_t b, uintptr_t c,
+                                       uintptr_t d, uintptr_t e, uintptr_t f);
+/* Loader entry for both IOConnectTrap0..6 and a raw svc. Takes ipc_lock. */
+uint32_t lsk_iokit_user_client_trap(mach_port_name_t conn, uint32_t index,
+                                    uintptr_t a, uintptr_t b, uintptr_t c,
+                                    uintptr_t d, uintptr_t e, uintptr_t f);
+
 /*
  * Kobject entry point, same shape as svchost_process_msg /
  * launchd_process_msg. Called by the ipc.c dispatch branch for
@@ -658,16 +651,19 @@ void iokit_set_trace(int on);
 /* ------------------------------------------------------------------ */
 typedef struct {
     uint32_t selector;
+    mach_port_name_t wake_receive;
+    uint32_t async_ref_count;
+    uint64_t async_ref[IOKIT_MAX_ASYNC_REF];
     uint64_t scalar_in[IOKIT_MAX_SCALARS];
     uint32_t scalar_in_cnt;
     const uint8_t *struct_in;
     uint32_t struct_in_len;
     uint64_t ool_in;
-    uint32_t ool_in_size;
+    uint64_t ool_in_size;
     uint32_t scalar_out_cap;
     uint32_t struct_out_cap;
     uint64_t ool_out;          /* request: client OOL output address */
-    uint32_t ool_out_size_cap; /* request: client OOL output capacity */
+    uint64_t ool_out_size_cap; /* request: client OOL output capacity */
     /* Outputs, filled by the method handler. */
     uint32_t retcode;
     uint64_t scalar_out[IOKIT_MAX_SCALARS];

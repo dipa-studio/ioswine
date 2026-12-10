@@ -1,13 +1,13 @@
 /*
- * notifyd_names.h: the wire-string table for notifyd,
- * plus the numeric protocol constants from the
+ * notifyd_names.h: the ONE wire-string table for the notifyd lane
+ * (task 009, S2), plus the numeric protocol constants from the
  * notify_ipc.defs subsystem (routine ids, status codes, client
  * types, access bits). No notifyd logic file carries a wire string
  * or a protocol number as a literal; everything lives here, so a
  * wrong string or number can be corrected after the first device
  * trace without touching any logic.
  *
- * Sources: the Apple open-source Libnotify drop (notify_ipc.defs,
+ * Sources include the Apple open-source Libnotify drop (notify_ipc.defs,
  * libnotify.c, notifyd.c, notify_internal.h, service.h,
  * com.apple.notifyd.plist, notify.conf.iPhone). Every entry is
  * tagged [src:] (verified against that drop) or [guess] (inferred,
@@ -30,7 +30,7 @@
 /* [src: libnotify.c] (NOTIFY_SHM_ID). The shared-memory segment id
  * for the register_check memory path. Out of scope for this delivery
  * (the server-check fallback is forced); listed here so the id is
- * recorded for when the page is wired up. */
+ * recorded for the lane that wires the page up. */
 #define NOTIFYD_SHM_ID "apple.shm.notification_center"
 
 /* [src: notifyd.c] (notifyd_init). The name whose 64-bit state is
@@ -44,7 +44,7 @@
 /* [src: notifyd.c] (XPC_EVENT_PUBLISHER_NAME). The XPC event
  * publisher name used by notifyd_matching_register. XPC event
  * delivery is not wired in this delivery (G6); the name is
- * recorded here for when it is wired. */
+ * recorded here for the lane that wires it. */
 #define NOTIFYD_XPC_PUBLISHER_NAME "com.apple.notifyd.matching"
 
 /* [src: libnotify.h] (NOTIFY_KEY_NOTIFICATION / NOTIFY_KEY_STATE).
@@ -73,7 +73,8 @@
  * named uid (or a subtree name) may read or write them. */
 #define NOTIFYD_USER_UID_PREFIX "user.uid."
 
-/* Trace prefix for bsxpc_log_dict ("[svcname]" prefix). */
+/* Trace prefix for bsxpc_log_dict. [src: task 004 trace
+ * convention, "[svcname]" prefix]. */
 #define NOTIFYD_TRACE_PREFIX "[notifyd]"
 
 /* Trace dict keys (built by notifyd.c, logged via
@@ -151,7 +152,7 @@
 #define NOTIFYD_ROUTINE_FIRST 1002
 #define NOTIFYD_ROUTINE_LAST 1032
 
-/* [guess] The standard MIG rule: the
+/* [guess] (research doc section 5). The standard MIG rule: the
  * reply msgh_id is the request id plus 100. Unconfirmed until the
  * first device trace. */
 #define NOTIFYD_REPLY_ID_OFFSET 100
@@ -213,9 +214,10 @@
  * server accepts (including the NUL). */
 #define NOTIFYD_PATH_MAX 1024
 
-/* Queue limits (the server port is created with qlimit 32;
- * generated ports with qlimit 16). These are internal choices,
- * recorded here so the ipc patch and notifyd.c agree. */
+/* Queue limits. [src: research doc section 10, F7] (the server
+ * port is created with qlimit 32; generated ports with qlimit 16).
+ * These are the fake's own choices, recorded here so the ipc patch
+ * and notifyd.c agree. */
 #define NOTIFYD_SERVER_QLIMIT 32
 #define NOTIFYD_GEN_PORT_QLIMIT 16
 

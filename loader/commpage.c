@@ -10,9 +10,10 @@
 #include "commpage.h"
 #include "sys.h"
 #include "rt.h"
+#include "cpulist.h"
 
 /* Syscalls and clock IDs needed for commpage setup (not in sys.h) */
-#define SYS_clock_gettime     113
+#define SYS_sched_setaffinity 122
 #define SYS_sched_getaffinity 123
 #define SYS_sysinfo           179
 
@@ -30,7 +31,7 @@
 #define _COMM_PAGE_CAP_CRYPTO  (1ULL << 24) /* kHasARMv8Crypto (0x01000000) */
 #define _COMM_PAGE_CAP_DIT     (1ULL << 57) /* kHasFeatDIT (bit 57) */
 
-/* XNU commpage field offsets */
+/* XNU commpage field offsets (osfmk/arm/cpu_capabilities.h) */
 #define _COMM_PAGE_SIGNATURE             0x000 /* 16-byte signature string "commpage 64-bit" */
 #define _COMM_PAGE_CPU_CAPABILITIES64    0x010 /* uint64_t CPU capabilities */
 #define _COMM_PAGE_VERSION               0x01e /* uint16_t commpage format version (= 3) */
@@ -54,11 +55,6 @@
 #define _COMM_PAGE_MULTIUSER_CONFIG      0x108 /* uint32_t multiuser config (= 0) */
 #define _COMM_PAGE_DYLD_FLAGS            0x10c /* uint8_t dyld fast-path flags (= 0) */
 #define _COMM_PAGE_CPU_QUIESCENT_COUNTER 0x180 /* uint64_t generation counter (= 0) */
-
-struct linux_timespec {
-    long tv_sec;
-    long tv_nsec;
-};
 
 struct linux_sysinfo {
     long uptime;
@@ -118,23 +114,48 @@ static uint64_t compute_cpu_capabilities(void) {
     return caps;
 }
 
-/* Count available CPUs via sched_getaffinity (syscall 123) */
-static uint8_t count_ncpus(void) {
-    unsigned long mask[16];
-    memset(mask, 0, sizeof(mask));
-    long ret = sys3(SYS_sched_getaffinity, 0, sizeof(mask), (long)mask);
-    if (ret <= 0) {
-        return 1;
-    }
-    uint8_t count = 0;
-    for (size_t i = 0; i < sizeof(mask) / sizeof(mask[0]); i++) {
+static uint8_t popcount_mask(const unsigned long *mask, size_t nwords) {
+    unsigned count = 0;
+    for (size_t i = 0; i < nwords; i++) {
         unsigned long w = mask[i];
         while (w) {
-            count += (uint8_t)(w & 1);
+            count += (unsigned)(w & 1);
             w >>= 1;
         }
     }
-    return count > 0 ? count : 1;
+    return (uint8_t)(count > 255 ? 255 : count);
+}
+
+/* Online CPUs from sysfs; 0 if unavailable. */
+static uint8_t read_online_cpus(unsigned long *mask, size_t nwords) {
+    char buf[256];
+    long fd = sys4(SYS_openat, AT_FDCWD, (long)"/sys/devices/system/cpu/online", O_RDONLY, 0);
+    if (fd < 0) return 0;
+    long n = sys3(SYS_read, fd, (long)buf, sizeof(buf));
+    sys1(SYS_close, fd);
+    if (n <= 0) return 0;
+    memset(mask, 0, nwords * sizeof(*mask));
+    if (cpulist_parse(buf, (size_t)n, mask, nwords) <= 0) return 0;
+    return popcount_mask(mask, nwords);
+}
+
+/* A su/taskset/background-cpuset parent can hand the loader a narrow
+ * affinity mask (e.g. only the little cores). Widen it to every online
+ * CPU before any thread exists so all iOS threads inherit it; the
+ * kernel still clamps the result to the cgroup cpuset. Returns the
+ * online CPU count (configured CPUs) and stores the usable count. */
+static uint8_t setup_cpus(uint8_t *active) {
+    unsigned long online[16];
+    unsigned long mask[16];
+    uint8_t configured = read_online_cpus(online, 16);
+    if (configured > 0) sys3(SYS_sched_setaffinity, 0, sizeof(online), (long)online);
+    memset(mask, 0, sizeof(mask));
+    long ret = sys3(SYS_sched_getaffinity, 0, sizeof(mask), (long)mask);
+    uint8_t usable = ret > 0 ? popcount_mask(mask, 16) : 0;
+    if (usable == 0) usable = configured ? configured : 1;
+    if (configured < usable) configured = usable;
+    *active = usable;
+    return configured;
 }
 
 /* Query total RAM bytes via sysinfo (syscall 179) */
@@ -196,8 +217,9 @@ void commpage_setup(void) {
     /* 0x01e: Commpage format version (= 3, XNU 12377 _COMM_PAGE_THIS_VERSION) */
     *(uint16_t *)(cp + _COMM_PAGE_VERSION) = 3;
 
-    /* 0x022: NCPUS from sched_getaffinity */
-    uint8_t ncpus = count_ncpus();
+    /* 0x022: NCPUS = online CPUs (matches hw.ncpu); ACTIVE = usable affinity */
+    uint8_t active_cpus;
+    uint8_t ncpus = setup_cpus(&active_cpus);
     *(uint8_t *)(cp + _COMM_PAGE_NCPUS) = ncpus;
 
     /* 0x024, 0x025: USER_PAGE_SHIFT_32 and USER_PAGE_SHIFT_64 = 14 (16 KiB iOS pages) */
@@ -205,7 +227,7 @@ void commpage_setup(void) {
     *(uint8_t *)(cp + _COMM_PAGE_USER_PAGE_SHIFT_64) = 14;
 
     /* 0x034..0x036: ACTIVE_CPUS, PHYSICAL_CPUS, LOGICAL_CPUS */
-    *(uint8_t *)(cp + _COMM_PAGE_ACTIVE_CPUS) = ncpus;
+    *(uint8_t *)(cp + _COMM_PAGE_ACTIVE_CPUS) = active_cpus;
     *(uint8_t *)(cp + _COMM_PAGE_PHYSICAL_CPUS) = ncpus;
     *(uint8_t *)(cp + _COMM_PAGE_LOGICAL_CPUS) = ncpus;
 

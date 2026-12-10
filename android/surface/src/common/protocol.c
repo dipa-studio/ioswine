@@ -289,6 +289,89 @@ int isws_decode_keyboard_req(const uint8_t *buf, size_t len, isws_keyboard_req_t
     return 0;
 }
 
+size_t isws_encode_status_bar(uint8_t *out, size_t cap, const isws_status_bar_t *m) {
+    if (!out || !m || cap < ISWS_STATUS_BAR_PAYLOAD_SIZE) return 0;
+    if (m->style != ISWS_STATUS_BAR_DARK_CONTENT && m->style != ISWS_STATUS_BAR_LIGHT_CONTENT) return 0;
+    if (m->flags & ~ISWS_STATUS_BAR_FLAG_HIDDEN) return 0;
+    isws_wr_u32le(out + 0, m->style);
+    isws_wr_u32le(out + 4, m->flags);
+    return ISWS_STATUS_BAR_PAYLOAD_SIZE;
+}
+
+int isws_decode_status_bar(const uint8_t *buf, size_t len, isws_status_bar_t *m) {
+    if (!buf || !m || len != ISWS_STATUS_BAR_PAYLOAD_SIZE) return -1;
+    m->style = isws_rd_u32le(buf + 0);
+    m->flags = isws_rd_u32le(buf + 4);
+    if (m->style != ISWS_STATUS_BAR_DARK_CONTENT && m->style != ISWS_STATUS_BAR_LIGHT_CONTENT) return -1;
+    if (m->flags & ~ISWS_STATUS_BAR_FLAG_HIDDEN) return -1;
+    return 0;
+}
+
+static int isws_validate_haptic(const isws_haptic_t *m, uint32_t fbits) {
+    int is_fb;
+    int from_ss;
+    if (!m) return -1;
+    if (m->magic != ISWS_HAPTIC_MAGIC) return -1;
+    if (m->version != ISWS_HAPTIC_VERSION) return -1;
+    if ((m->flags & (uint16_t)(~ISWS_HAPTIC_FLAG_KNOWN_MASK)) != 0u) return -1;
+    if ((m->flags & ISWS_HAPTIC_FLAG_RESPECT_SYSTEM_SETTINGS) == 0u) return -1;
+    if (m->reserved != 0u) return -1;
+    if (m->effect < 1u || m->effect > ISWS_HAPTIC_EFFECT_MAX) return -1;
+    if (m->requested_effect < 1u || m->requested_effect > ISWS_HAPTIC_EFFECT_MAX) return -1;
+    is_fb = (m->flags & ISWS_HAPTIC_FLAG_FALLBACK) ? 1 : 0;
+    if (is_fb && m->effect == m->requested_effect) return -1;
+    if (!is_fb && m->effect != m->requested_effect) return -1;
+    if (m->source < 1u || m->source > ISWS_HAPTIC_SOURCE_MAX) return -1;
+    from_ss = (m->flags & ISWS_HAPTIC_FLAG_FROM_SYSTEM_SOUND) ? 1 : 0;
+    if (from_ss != (m->source == ISWS_HAPTIC_SOURCE_SYSTEM_SOUND ? 1 : 0)) return -1;
+    /* Canonical binary32 in [+0.0f, 1.0f]: bits <= 0x3f800000u rejects
+     * -0.0f, negatives, >1.0f, +/-Inf, and all NaNs without <math.h>. */
+    if (fbits > 0x3f800000u) return -1;
+    if (m->duration_ms > ISWS_HAPTIC_MAX_DURATION_MS) return -1;
+    if (m->timestamp_ns < 0) return -1;
+    return 0;
+}
+
+size_t isws_encode_haptic(uint8_t *out, size_t cap, const isws_haptic_t *m) {
+    uint32_t fbits;
+    if (!out || !m || cap < ISWS_HAPTIC_PAYLOAD_SIZE) return 0;
+    memcpy(&fbits, &m->intensity, sizeof(fbits));
+    if (isws_validate_haptic(m, fbits) != 0) return 0;
+    isws_wr_u32le(out + 0, m->magic);
+    isws_wr_u16le(out + 4, m->version);
+    isws_wr_u16le(out + 6, m->flags);
+    out[8] = m->effect;
+    out[9] = m->requested_effect;
+    out[10] = m->source;
+    out[11] = m->reserved;
+    isws_wr_u32le(out + 12, fbits);
+    isws_wr_u32le(out + 16, m->duration_ms);
+    isws_wr_u32le(out + 20, m->seq);
+    isws_wr_i64le(out + 24, m->timestamp_ns);
+    return ISWS_HAPTIC_PAYLOAD_SIZE;
+}
+
+int isws_decode_haptic(const uint8_t *buf, size_t len, isws_haptic_t *m) {
+    isws_haptic_t tmp;
+    uint32_t fbits;
+    if (!buf || !m || len != ISWS_HAPTIC_PAYLOAD_SIZE) return -1;
+    tmp.magic = isws_rd_u32le(buf + 0);
+    tmp.version = isws_rd_u16le(buf + 4);
+    tmp.flags = isws_rd_u16le(buf + 6);
+    tmp.effect = buf[8];
+    tmp.requested_effect = buf[9];
+    tmp.source = buf[10];
+    tmp.reserved = buf[11];
+    fbits = isws_rd_u32le(buf + 12);
+    memcpy(&tmp.intensity, &fbits, sizeof(tmp.intensity));
+    tmp.duration_ms = isws_rd_u32le(buf + 16);
+    tmp.seq = isws_rd_u32le(buf + 20);
+    tmp.timestamp_ns = isws_rd_i64le(buf + 24);
+    if (isws_validate_haptic(&tmp, fbits) != 0) return -1;
+    *m = tmp;
+    return 0;
+}
+
 size_t isws_encode_info(uint8_t *out, size_t cap, const isws_info_t *m) {
     if (cap < ISWS_INFO_PAYLOAD_SIZE) return 0;
     isws_wr_u32le(out + 0, m->screen_w);
@@ -333,6 +416,498 @@ int isws_decode_focus(const uint8_t *buf, size_t len, isws_focus_t *m) {
     m->reserved = isws_rd_u32le(buf + 4);
     if (m->focused > 1) return -1;
     return 0;
+}
+
+static int visibility_valid(const isws_visibility_t *m) {
+    return m && m->epoch && m->revision && m->state <= ISWS_VISIBILITY_STARTED;
+}
+
+size_t isws_encode_visibility(uint8_t *out, size_t cap, const isws_visibility_t *m) {
+    if (!out || cap < ISWS_VISIBILITY_PAYLOAD_SIZE || !visibility_valid(m)) return 0;
+    isws_wr_u64le(out, m->epoch);
+    isws_wr_u64le(out + 8, m->revision);
+    isws_wr_u32le(out + 16, m->state);
+    return ISWS_VISIBILITY_PAYLOAD_SIZE;
+}
+
+int isws_decode_visibility(const uint8_t *buf, size_t len, isws_visibility_t *m) {
+    if (!buf || !m || len != ISWS_VISIBILITY_PAYLOAD_SIZE) return -1;
+    isws_visibility_t decoded = {isws_rd_u64le(buf), isws_rd_u64le(buf + 8), isws_rd_u32le(buf + 16)};
+    if (!visibility_valid(&decoded)) return -1;
+    *m = decoded;
+    return 0;
+}
+
+int isws_subscribe_visibility(isws_visibility_peer_t *peer, uint32_t ready_flags,
+                              uint16_t header_flags, size_t payload_length) {
+    if (!peer || !(ready_flags & ISWS_READY_FLAG_VISIBILITY) || header_flags || payload_length) return -1;
+    peer->subscribed = 1;
+    return 0;
+}
+
+size_t isws_encode_pending_visibility(uint8_t *out, size_t cap, isws_visibility_peer_t *peer,
+                                      const isws_visibility_t *current) {
+    if (!peer || !peer->subscribed || !current || current->revision <= peer->sent_revision) return 0;
+    size_t n = isws_encode_visibility(out, cap, current);
+    if (n) peer->sent_revision = current->revision;
+    return n;
+}
+
+int isws_set_visibility(isws_visibility_t *current, uint32_t state) {
+    if (!current || !current->epoch || state > ISWS_VISIBILITY_STARTED) return -1;
+    if (current->revision && current->state == state) return 0;
+    if (current->revision == UINT64_MAX) return -1;
+    current->state = state;
+    ++current->revision;
+    return 1;
+}
+
+int isws_apply_visibility(isws_visibility_t *last, const isws_visibility_t *incoming) {
+    if (!last || !visibility_valid(incoming)) return -1;
+    if (incoming->epoch == last->epoch) {
+        if (incoming->revision < last->revision) return 0;
+        if (incoming->revision == last->revision) return incoming->state == last->state ? 0 : -1;
+    }
+    int changed = !last->revision || incoming->state != last->state;
+    *last = *incoming;
+    return changed;
+}
+
+int isws_docpicker_format_subdir(uint64_t request_id,
+                                 char out[ISWS_DOCPICKER_SUBDIR_LEN + 1]) {
+    static const char hex[] = "0123456789abcdef";
+    int i;
+    if (!out || request_id == 0) return -1;
+    out[0] = 'r';
+    for (i = 0; i < 16; i++) {
+        out[1 + i] = hex[(request_id >> (60 - 4 * i)) & 0xfu];
+    }
+    out[ISWS_DOCPICKER_SUBDIR_LEN] = '\0';
+    return 0;
+}
+
+int isws_docpicker_subdir_valid(const char *s, size_t len) {
+    size_t i;
+    int any_nonzero = 0;
+    if (!s || len != ISWS_DOCPICKER_SUBDIR_LEN) return 0;
+    if (s[0] != 'r') return 0;
+    for (i = 1; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        int is_digit = (c >= '0' && c <= '9');
+        int is_hex = (c >= 'a' && c <= 'f');
+        if (!is_digit && !is_hex) return 0;
+        if (c != '0') any_nonzero = 1;
+    }
+    return any_nonzero;
+}
+
+int isws_docpicker_leaf_valid(const char *s, size_t len) {
+    size_t i = 0;
+    if (!s || len == 0 || len > ISWS_DOCPICKER_MAX_LEAF) return 0;
+    if (len == 1 && s[0] == '.') return 0;
+    if (len == 2 && s[0] == '.' && s[1] == '.') return 0;
+    while (i < len) {
+        unsigned char b0 = (unsigned char)s[i];
+        uint32_t cp = 0;
+        if (b0 < 0x80u) {
+            cp = b0;
+            if (cp < 0x20u || cp == 0x7fu || cp == '/' || cp == '\\') return 0;
+            i += 1;
+        } else if (b0 >= 0xc2u && b0 <= 0xdfu) {
+            unsigned char b1;
+            if (i + 1 >= len) return 0;
+            b1 = (unsigned char)s[i + 1];
+            if ((b1 & 0xc0u) != 0x80u) return 0;
+            cp = ((uint32_t)(b0 & 0x1fu) << 6) | (uint32_t)(b1 & 0x3fu);
+            if (cp <= 0x9fu) return 0; /* C1 controls U+0080..U+009F */
+            i += 2;
+        } else if (b0 >= 0xe0u && b0 <= 0xefu) {
+            unsigned char b1, b2;
+            if (i + 2 >= len) return 0;
+            b1 = (unsigned char)s[i + 1];
+            b2 = (unsigned char)s[i + 2];
+            if ((b1 & 0xc0u) != 0x80u || (b2 & 0xc0u) != 0x80u) return 0;
+            if (b0 == 0xe0u && b1 < 0xa0u) return 0; /* overlong */
+            if (b0 == 0xedu && b1 > 0x9fu) return 0; /* UTF-16 surrogates */
+            i += 3;
+        } else if (b0 >= 0xf0u && b0 <= 0xf4u) {
+            unsigned char b1, b2, b3;
+            if (i + 3 >= len) return 0;
+            b1 = (unsigned char)s[i + 1];
+            b2 = (unsigned char)s[i + 2];
+            b3 = (unsigned char)s[i + 3];
+            if ((b1 & 0xc0u) != 0x80u || (b2 & 0xc0u) != 0x80u ||
+                (b3 & 0xc0u) != 0x80u) return 0;
+            if (b0 == 0xf0u && b1 < 0x90u) return 0; /* overlong */
+            if (b0 == 0xf4u && b1 > 0x8fu) return 0; /* > U+10FFFF */
+            i += 4;
+        } else {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+int isws_docpicker_mime_valid(const char *s, size_t len) {
+    size_t i;
+    size_t slash_pos = 0;
+    int slashes = 0;
+    if (len == 0) return 1;
+    if (!s || len > ISWS_DOCPICKER_MAX_MIME) return 0;
+    for (i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < 0x21u || c > 0x7eu || c == '\\' || c == '"' || c == '\'' || c == ';')
+            return 0;
+        if (c == '/') {
+            slashes++;
+            slash_pos = i;
+        }
+    }
+    if (slashes != 1 || slash_pos == 0 || slash_pos + 1 >= len) return 0;
+    return 1;
+}
+
+static int docpicker_req_valid(const isws_docpicker_req_t *m) {
+    if (!m) return 0;
+    if (m->request_id == 0) return 0;
+    if (m->mode > ISWS_DOCPICKER_MODE_OPEN) return 0;
+    if ((m->flags & ~ISWS_DOCPICKER_REQ_FLAG_KNOWN_MASK) != 0u) return 0;
+    if (m->mime_len > ISWS_DOCPICKER_MAX_MIME) return 0;
+    if (!isws_docpicker_mime_valid(m->mime, m->mime_len)) return 0;
+    return 1;
+}
+
+size_t isws_encode_docpicker_req(uint8_t *out, size_t cap,
+                                 const isws_docpicker_req_t *m) {
+    size_t need;
+    if (!out || !docpicker_req_valid(m)) return 0;
+    need = ISWS_DOCPICKER_REQ_MIN_SIZE + (size_t)m->mime_len;
+    if (cap < need) return 0;
+    isws_wr_u64le(out + 0, m->request_id);
+    isws_wr_u32le(out + 8, m->mode);
+    isws_wr_u32le(out + 12, m->flags);
+    isws_wr_u16le(out + 16, m->mime_len);
+    if (m->mime_len > 0) memcpy(out + 18, m->mime, m->mime_len);
+    return need;
+}
+
+int isws_decode_docpicker_req(const uint8_t *buf, size_t len,
+                              isws_docpicker_req_t *m) {
+    isws_docpicker_req_t tmp;
+    if (!buf || !m || len < ISWS_DOCPICKER_REQ_MIN_SIZE) return -1;
+    memset(&tmp, 0, sizeof(tmp));
+    tmp.request_id = isws_rd_u64le(buf + 0);
+    tmp.mode = isws_rd_u32le(buf + 8);
+    tmp.flags = isws_rd_u32le(buf + 12);
+    tmp.mime_len = isws_rd_u16le(buf + 16);
+    if (tmp.mime_len > ISWS_DOCPICKER_MAX_MIME) return -1;
+    if (len != ISWS_DOCPICKER_REQ_MIN_SIZE + (size_t)tmp.mime_len) return -1;
+    if (tmp.mime_len > 0) memcpy(tmp.mime, buf + 18, tmp.mime_len);
+    tmp.mime[tmp.mime_len] = '\0';
+    if (!docpicker_req_valid(&tmp)) return -1;
+    *m = tmp;
+    return 0;
+}
+
+static int docpicker_reply_valid(const isws_docpicker_reply_t *m) {
+    char expected_subdir[ISWS_DOCPICKER_SUBDIR_LEN + 1];
+    if (!m) return 0;
+    if (m->request_id == 0) return 0;
+    if (m->status > ISWS_DOCPICKER_STATUS_UNSUPPORTED) return 0;
+    if ((m->flags & ~ISWS_DOCPICKER_REPLY_FLAG_KNOWN_MASK) != 0u) return 0;
+    if (m->status == ISWS_DOCPICKER_STATUS_OK) {
+        if (m->subdir_len != ISWS_DOCPICKER_SUBDIR_LEN) return 0;
+        if (isws_docpicker_format_subdir(m->request_id, expected_subdir) != 0) return 0;
+        if (!isws_docpicker_subdir_valid(m->subdir, m->subdir_len)) return 0;
+        if (memcmp(m->subdir, expected_subdir, ISWS_DOCPICKER_SUBDIR_LEN) != 0) return 0;
+        if (!isws_docpicker_leaf_valid(m->leaf, m->leaf_len)) return 0;
+    } else {
+        if (m->flags != 0 || m->subdir_len != 0 || m->leaf_len != 0) return 0;
+    }
+    return 1;
+}
+
+size_t isws_encode_docpicker_reply(uint8_t *out, size_t cap,
+                                   const isws_docpicker_reply_t *m) {
+    size_t need;
+    if (!out || !docpicker_reply_valid(m)) return 0;
+    need = ISWS_DOCPICKER_REPLY_MIN_SIZE + (size_t)m->subdir_len + (size_t)m->leaf_len;
+    if (cap < need) return 0;
+    isws_wr_u64le(out + 0, m->request_id);
+    isws_wr_u32le(out + 8, m->status);
+    isws_wr_u32le(out + 12, m->flags);
+    isws_wr_u16le(out + 16, m->subdir_len);
+    isws_wr_u16le(out + 18, m->leaf_len);
+    if (m->subdir_len > 0) memcpy(out + 20, m->subdir, m->subdir_len);
+    if (m->leaf_len > 0) memcpy(out + 20 + m->subdir_len, m->leaf, m->leaf_len);
+    return need;
+}
+
+int isws_decode_docpicker_reply(const uint8_t *buf, size_t len,
+                                isws_docpicker_reply_t *m) {
+    isws_docpicker_reply_t tmp;
+    if (!buf || !m || len < ISWS_DOCPICKER_REPLY_MIN_SIZE) return -1;
+    memset(&tmp, 0, sizeof(tmp));
+    tmp.request_id = isws_rd_u64le(buf + 0);
+    tmp.status = isws_rd_u32le(buf + 8);
+    tmp.flags = isws_rd_u32le(buf + 12);
+    tmp.subdir_len = isws_rd_u16le(buf + 16);
+    tmp.leaf_len = isws_rd_u16le(buf + 18);
+    if (tmp.subdir_len > ISWS_DOCPICKER_SUBDIR_LEN ||
+        tmp.leaf_len > ISWS_DOCPICKER_MAX_LEAF) return -1;
+    if (len != ISWS_DOCPICKER_REPLY_MIN_SIZE +
+               (size_t)tmp.subdir_len + (size_t)tmp.leaf_len) return -1;
+    if (tmp.subdir_len > 0) memcpy(tmp.subdir, buf + 20, tmp.subdir_len);
+    tmp.subdir[tmp.subdir_len] = '\0';
+    if (tmp.leaf_len > 0) memcpy(tmp.leaf, buf + 20 + tmp.subdir_len, tmp.leaf_len);
+    tmp.leaf[tmp.leaf_len] = '\0';
+    if (!docpicker_reply_valid(&tmp)) return -1;
+    *m = tmp;
+    return 0;
+}
+
+int isws_safari_url_valid(const char *s, size_t len) {
+    return isws_safari_url_valid_ascii(s, len);
+}
+
+static int safari_open_valid(const isws_safari_open_t *m) {
+    if (!m) return 0;
+    if (m->request_id == 0) return 0;
+    if ((m->flags & ~ISWS_SAFARI_OPEN_FLAG_KNOWN_MASK) != 0u) return 0;
+    if (m->url_len == 0 || m->url_len > ISWS_SAFARI_MAX_URL) return 0;
+    if (!isws_safari_url_valid(m->url, m->url_len)) return 0;
+    return 1;
+}
+
+size_t isws_encode_safari_open(uint8_t *out, size_t cap,
+                               const isws_safari_open_t *m) {
+    size_t need;
+    if (!out || !safari_open_valid(m)) return 0;
+    need = ISWS_SAFARI_OPEN_MIN_SIZE + (size_t)m->url_len;
+    if (cap < need) return 0;
+    isws_wr_u64le(out + 0, m->request_id);
+    isws_wr_u32le(out + 8, m->flags);
+    isws_wr_u16le(out + 12, m->url_len);
+    memcpy(out + 14, m->url, m->url_len);
+    return need;
+}
+
+int isws_decode_safari_open(const uint8_t *buf, size_t len,
+                            isws_safari_open_t *m) {
+    isws_safari_open_t tmp;
+    if (!buf || !m || len < ISWS_SAFARI_OPEN_MIN_SIZE) return -1;
+    memset(&tmp, 0, sizeof(tmp));
+    tmp.request_id = isws_rd_u64le(buf + 0);
+    tmp.flags = isws_rd_u32le(buf + 8);
+    tmp.url_len = isws_rd_u16le(buf + 12);
+    if (tmp.url_len == 0 || tmp.url_len > ISWS_SAFARI_MAX_URL) return -1;
+    if (len != ISWS_SAFARI_OPEN_MIN_SIZE + (size_t)tmp.url_len) return -1;
+    memcpy(tmp.url, buf + 14, tmp.url_len);
+    tmp.url[tmp.url_len] = '\0';
+    if (!safari_open_valid(&tmp)) return -1;
+    *m = tmp;
+    return 0;
+}
+
+static int safari_closed_valid(const isws_safari_closed_t *m) {
+    if (!m) return 0;
+    if (m->request_id == 0) return 0;
+    if (m->status > ISWS_SAFARI_STATUS_ERROR) return 0;
+    if (m->reserved != 0u) return 0;
+    return 1;
+}
+
+size_t isws_encode_safari_closed(uint8_t *out, size_t cap,
+                                 const isws_safari_closed_t *m) {
+    if (!out || cap < ISWS_SAFARI_CLOSED_PAYLOAD_SIZE || !safari_closed_valid(m))
+        return 0;
+    isws_wr_u64le(out + 0, m->request_id);
+    isws_wr_u32le(out + 8, m->status);
+    isws_wr_u32le(out + 12, m->reserved);
+    return ISWS_SAFARI_CLOSED_PAYLOAD_SIZE;
+}
+
+int isws_decode_safari_closed(const uint8_t *buf, size_t len,
+                              isws_safari_closed_t *m) {
+    isws_safari_closed_t tmp;
+    if (!buf || !m || len != ISWS_SAFARI_CLOSED_PAYLOAD_SIZE) return -1;
+    tmp.request_id = isws_rd_u64le(buf + 0);
+    tmp.status = isws_rd_u32le(buf + 8);
+    tmp.reserved = isws_rd_u32le(buf + 12);
+    if (!safari_closed_valid(&tmp)) return -1;
+    *m = tmp;
+    return 0;
+}
+
+static int auth_open_valid(const isws_auth_open_t *m) {
+    if (!m) return 0;
+    if (m->request_id == 0) return 0;
+    if ((m->flags & ~ISWS_AUTH_OPEN_FLAG_KNOWN_MASK) != 0u) return 0;
+    if (m->reserved != 0u) return 0;
+    if (m->url_len == 0u || m->url_len > ISWS_AUTH_MAX_URL) return 0;
+    if (!isws_auth_open_url_valid_ascii(m->url, m->url_len)) return 0;
+    if (m->callback_type == ISWS_AUTH_CALLBACK_CUSTOM_SCHEME) {
+        if (m->callback_a_len == 0u || m->callback_a_len > ISWS_AUTH_MAX_SCHEME ||
+            m->callback_b_len != 0u)
+            return 0;
+        if (!isws_auth_scheme_valid_ascii(m->callback_a, m->callback_a_len)) return 0;
+    } else if (m->callback_type == ISWS_AUTH_CALLBACK_HTTPS) {
+        if (m->callback_a_len == 0u || m->callback_a_len > ISWS_AUTH_MAX_HOST ||
+            m->callback_b_len == 0u || m->callback_b_len > ISWS_AUTH_MAX_PATH)
+            return 0;
+        if (!isws_auth_host_valid_ascii(m->callback_a, m->callback_a_len)) return 0;
+        if (!isws_auth_path_valid_ascii(m->callback_b, m->callback_b_len)) return 0;
+    } else {
+        return 0;
+    }
+    return 1;
+}
+
+size_t isws_encode_auth_open(uint8_t *out, size_t cap,
+                             const isws_auth_open_t *m) {
+    size_t need, off;
+    if (!out || !auth_open_valid(m)) return 0;
+    need = ISWS_AUTH_OPEN_MIN_SIZE + (size_t)m->url_len +
+           (size_t)m->callback_a_len + (size_t)m->callback_b_len;
+    if (cap < need) return 0;
+    isws_wr_u64le(out + 0, m->request_id);
+    isws_wr_u32le(out + 8, m->flags);
+    out[12] = m->callback_type;
+    out[13] = 0u;
+    isws_wr_u16le(out + 14, m->url_len);
+    isws_wr_u16le(out + 16, m->callback_a_len);
+    isws_wr_u16le(out + 18, m->callback_b_len);
+    off = ISWS_AUTH_OPEN_MIN_SIZE;
+    memcpy(out + off, m->url, m->url_len);
+    off += m->url_len;
+    memcpy(out + off, m->callback_a, m->callback_a_len);
+    off += m->callback_a_len;
+    if (m->callback_b_len > 0u) {
+        memcpy(out + off, m->callback_b, m->callback_b_len);
+    }
+    return need;
+}
+
+int isws_decode_auth_open(const uint8_t *buf, size_t len,
+                          isws_auth_open_t *m) {
+    isws_auth_open_t tmp;
+    size_t need, off;
+    if (!buf || !m || len < ISWS_AUTH_OPEN_MIN_SIZE || len > ISWS_AUTH_OPEN_MAX_SIZE)
+        return -1;
+    memset(&tmp, 0, sizeof(tmp));
+    tmp.request_id = isws_rd_u64le(buf + 0);
+    tmp.flags = isws_rd_u32le(buf + 8);
+    tmp.callback_type = buf[12];
+    tmp.reserved = buf[13];
+    tmp.url_len = isws_rd_u16le(buf + 14);
+    tmp.callback_a_len = isws_rd_u16le(buf + 16);
+    tmp.callback_b_len = isws_rd_u16le(buf + 18);
+    if (tmp.url_len == 0u || tmp.url_len > ISWS_AUTH_MAX_URL ||
+        tmp.callback_a_len == 0u || tmp.callback_a_len > ISWS_AUTH_MAX_HOST ||
+        tmp.callback_b_len > ISWS_AUTH_MAX_PATH)
+        return -1;
+    need = ISWS_AUTH_OPEN_MIN_SIZE + (size_t)tmp.url_len +
+           (size_t)tmp.callback_a_len + (size_t)tmp.callback_b_len;
+    if (len != need) return -1;
+    off = ISWS_AUTH_OPEN_MIN_SIZE;
+    memcpy(tmp.url, buf + off, tmp.url_len);
+    tmp.url[tmp.url_len] = '\0';
+    off += tmp.url_len;
+    memcpy(tmp.callback_a, buf + off, tmp.callback_a_len);
+    tmp.callback_a[tmp.callback_a_len] = '\0';
+    off += tmp.callback_a_len;
+    if (tmp.callback_b_len > 0u) {
+        memcpy(tmp.callback_b, buf + off, tmp.callback_b_len);
+    }
+    tmp.callback_b[tmp.callback_b_len] = '\0';
+    if (!auth_open_valid(&tmp)) return -1;
+    *m = tmp;
+    return 0;
+}
+
+static int auth_done_valid(const isws_auth_done_t *m) {
+    if (!m) return 0;
+    if (m->request_id == 0) return 0;
+    if (m->status > ISWS_AUTH_STATUS_ERROR) return 0;
+    if (m->reserved != 0u) return 0;
+    if (m->status == ISWS_AUTH_STATUS_OK) {
+        if (m->url_len == 0u || m->url_len > ISWS_AUTH_MAX_URL) return 0;
+        if (!isws_auth_callback_url_valid_ascii(m->url, m->url_len)) return 0;
+    } else {
+        if (m->url_len != 0u) return 0;
+    }
+    return 1;
+}
+
+size_t isws_encode_auth_done(uint8_t *out, size_t cap,
+                             const isws_auth_done_t *m) {
+    size_t need;
+    if (!out || !auth_done_valid(m)) return 0;
+    need = ISWS_AUTH_DONE_MIN_SIZE + (size_t)m->url_len;
+    if (cap < need) return 0;
+    isws_wr_u64le(out + 0, m->request_id);
+    isws_wr_u32le(out + 8, m->status);
+    isws_wr_u16le(out + 12, m->url_len);
+    isws_wr_u16le(out + 14, 0u);
+    if (m->url_len > 0u) {
+        memcpy(out + ISWS_AUTH_DONE_MIN_SIZE, m->url, m->url_len);
+    }
+    return need;
+}
+
+int isws_decode_auth_done(const uint8_t *buf, size_t len,
+                          isws_auth_done_t *m) {
+    isws_auth_done_t tmp;
+    if (!buf || !m || len < ISWS_AUTH_DONE_MIN_SIZE || len > ISWS_AUTH_DONE_MAX_SIZE)
+        return -1;
+    memset(&tmp, 0, sizeof(tmp));
+    tmp.request_id = isws_rd_u64le(buf + 0);
+    tmp.status = isws_rd_u32le(buf + 8);
+    tmp.url_len = isws_rd_u16le(buf + 12);
+    tmp.reserved = isws_rd_u16le(buf + 14);
+    if (tmp.url_len > ISWS_AUTH_MAX_URL) return -1;
+    if (len != ISWS_AUTH_DONE_MIN_SIZE + (size_t)tmp.url_len) return -1;
+    if (tmp.url_len > 0u) {
+        memcpy(tmp.url, buf + ISWS_AUTH_DONE_MIN_SIZE, tmp.url_len);
+    }
+    tmp.url[tmp.url_len] = '\0';
+    if (!auth_done_valid(&tmp)) return -1;
+    *m = tmp;
+    return 0;
+}
+
+int isws_bridge_payload_bounds(uint16_t type, uint32_t *min, uint32_t *max) {
+    uint32_t lo, hi;
+    switch (type) {
+        case ISWS_MSG_FILE_EXPORT_OPEN:
+            lo = ISWS_FILE_EXPORT_OPEN_MIN_SIZE; hi = ISWS_FILE_EXPORT_OPEN_MAX_SIZE; break;
+        case ISWS_MSG_SHARE_OPEN:
+            lo = ISWS_SHARE_OPEN_MIN_SIZE; hi = ISWS_SHARE_OPEN_MAX_SIZE; break;
+        case ISWS_MSG_PHOTO_PICK_OPEN:
+            lo = hi = ISWS_PHOTO_PICK_OPEN_SIZE; break;
+        case ISWS_MSG_MEDIA_SAVE:
+            lo = ISWS_MEDIA_SAVE_MIN_SIZE; hi = ISWS_MEDIA_SAVE_MAX_SIZE; break;
+        case ISWS_MSG_FILE_EXPORT_RESULT:
+            lo = hi = ISWS_FILE_EXPORT_RESULT_SIZE; break;
+        case ISWS_MSG_SHARE_RESULT:
+            lo = hi = ISWS_SHARE_RESULT_SIZE; break;
+        case ISWS_MSG_PHOTO_PICK_RESULT:
+            lo = ISWS_PHOTO_PICK_RESULT_MIN_SIZE; hi = ISWS_PHOTO_PICK_RESULT_MAX_SIZE; break;
+        case ISWS_MSG_MEDIA_SAVE_RESULT:
+            lo = hi = ISWS_MEDIA_SAVE_RESULT_SIZE; break;
+        default:
+            return 0;
+    }
+    if (min) *min = lo;
+    if (max) *max = hi;
+    return 1;
+}
+
+int isws_payload_len_ok(uint16_t type, uint32_t len) {
+    uint32_t lo, hi;
+    if (len > ISWS_MAX_PAYLOAD) return 0;
+    if (!isws_bridge_payload_bounds(type, &lo, &hi)) return 1;
+    return len >= lo && len <= hi;
 }
 
 size_t isws_encode_error(uint8_t *out, size_t cap, uint32_t code,
@@ -504,7 +1079,7 @@ uint32_t isws_bgra_to_rgba_opaque(uint32_t bgra) {
 }
 
 /* Screen (window) px -> client px, through the integer destination
- * rect: the rect is the one isws_dest_rect returns
+ * rect (020 lane 08): the rect is the one isws_dest_rect returns
  * for this mapping, the same rect blit_rect copies the frame into
  * and fill_bars clears around, so a tap on a displayed frame pixel
  * maps to that client pixel and a tap on a bar pixel maps outside,

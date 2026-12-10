@@ -1,0 +1,17 @@
+--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-ios ]
+install-name: '/usr/lib/libobjc.A.dylib'
+exports:
+  - targets: [ arm64-ios ]
+    objc-classes: [ NSObject ]
+    symbols: [ __objc_empty_cache, _class_addProtocol, _class_conformsToProtocol, _objc_getProtocol,
+               _object_getClassName, _objc_lookUpClass,
+               _objc_alloc, _objc_alloc_init, _objc_msgSend, _objc_msgSendSuper2, _objc_retain, _objc_release,
+               _objc_storeStrong, _objc_getProperty, _objc_autorelease, _objc_autoreleaseReturnValue,
+                _objc_claimAutoreleasedReturnValue, _objc_unsafeClaimAutoreleasedReturnValue, _objc_retainAutoreleasedReturnValue, _objc_retainBlock,
+               _objc_sync_enter, _objc_sync_exit, ___objc_personality_v0, _objc_begin_catch,
+               _objc_end_catch, _objc_exception_rethrow, _objc_terminate, _OBJC_EHTYPE_id,
+               _objc_autoreleasePoolPush, _objc_autoreleasePoolPop, _objc_setProperty_atomic,
+               _objc_setProperty_atomic_copy, _objc_retainAutoreleaseReturnValue ]
+...

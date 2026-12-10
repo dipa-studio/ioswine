@@ -1,5 +1,6 @@
 /*
- * test_notifications.c - scenario 1: notifications.
+ * test_notifications.c - scenario 1: notifications
+ * (task 011, Wave 2, Harness-Tests lane).
  *
  * Covers dead-name, no-senders (deferred and immediate), send-once
  * and port-destroyed notifications. For each, the test verifies two
@@ -12,8 +13,8 @@
  * (ipc.c:282-309 send-once, 830-855 dead-name in deallocate,
  * 902-935 no-senders in deallocate, 960-990 dead-name in destroy,
  * 1040 no-senders in mod_refs, 1558-1589 immediate no-senders).
- * That is the expected-before-patch result; adding the hook at those sites
- * allows (b) to pass.
+ * That is the expected-before-patch result; the patch lane's item 2
+ * (M5) adds the hook at those sites, after which (b) must pass.
  *
  * Port-destroyed is different: base ipc.c has no delivery site for
  * MACH_NOTIFY_PORT_DESTROYED at all (registration is accepted but
@@ -51,7 +52,7 @@ static void test_dead_name(void) {
     CHECK_ERR(make_service_port(task, &s), KERN_SUCCESS);
 
     CHECK_ERR(ipc_port_request_notification(task, s, MACH_NOTIFY_DEAD_NAME,
-                                            0, n, MACH_MSG_TYPE_COPY_SEND,
+                                            0, n, MACH_MSG_TYPE_MAKE_SEND_ONCE,
                                             &prev),
               KERN_SUCCESS);
     CHECK(prev == MACH_PORT_NULL);
@@ -61,7 +62,7 @@ static void test_dead_name(void) {
 
     /* Destroying the receive right delivers the dead-name
      * notification to the notify port. */
-    CHECK_ERR(ipc_port_destroy(task, s), KERN_SUCCESS);
+    CHECK_ERR(ipc_port_mod_refs(task, s, MACH_PORT_RIGHT_RECEIVE, -1), KERN_SUCCESS);
 
     uint8_t buf[512];
     memset(buf, 0, sizeof buf);
@@ -72,14 +73,15 @@ static void test_dead_name(void) {
         CHECK(notif->not_header.msgh_id == MACH_NOTIFY_DEAD_NAME);
         CHECK(notif->not_header.msgh_size == sizeof(mach_dead_name_notification_t));
         CHECK(notif->not_port == s);
-        /* Notifications get a NULL local port (ipc.c:2345-2351). */
-        CHECK(notif->not_header.msgh_local_port == MACH_PORT_NULL);
+        CHECK(notif->not_header.msgh_local_port == n);
+        CHECK(notif->not_header.msgh_remote_port == MACH_PORT_NULL);
     }
 
     /* The hook must have fired for the notification enqueue.
      * BASE: no hook at the destroy site, so this FAILS. */
     CHECK(harness_hook_find(n, (uint32_t)sizeof(mach_dead_name_notification_t)) >= 0);
 
+    CHECK_ERR(ipc_port_destroy(task, s), KERN_SUCCESS);
     CHECK_ERR(ipc_port_destroy(task, n), KERN_SUCCESS);
     SCENARIO_END("dead_name", f0);
 }
@@ -105,7 +107,7 @@ static void test_no_senders_deferred(void) {
     CHECK_ERR(ipc_port_set_mscount(task, s, 7), KERN_SUCCESS);
 
     CHECK_ERR(ipc_port_request_notification(task, s, MACH_NOTIFY_NO_SENDERS,
-                                            0, n, MACH_MSG_TYPE_COPY_SEND,
+                                            0, n, MACH_MSG_TYPE_MAKE_SEND_ONCE,
                                             &prev),
               KERN_SUCCESS);
     CHECK(prev == MACH_PORT_NULL);
@@ -127,7 +129,8 @@ static void test_no_senders_deferred(void) {
         CHECK(notif->not_header.msgh_id == MACH_NOTIFY_NO_SENDERS);
         CHECK(notif->not_header.msgh_size == sizeof(mach_no_senders_notification_t));
         CHECK(notif->not_count == 7);
-        CHECK(notif->not_header.msgh_local_port == MACH_PORT_NULL);
+        CHECK(notif->not_header.msgh_local_port == n);
+        CHECK(notif->not_header.msgh_remote_port == MACH_PORT_NULL);
     }
 
     /* BASE: no hook at the deallocate site, so this FAILS. */
@@ -159,7 +162,7 @@ static void test_no_senders_immediate(void) {
 
     /* srights is already 0, so registration delivers immediately. */
     CHECK_ERR(ipc_port_request_notification(task, s, MACH_NOTIFY_NO_SENDERS,
-                                            0, n, MACH_MSG_TYPE_COPY_SEND,
+                                            0, n, MACH_MSG_TYPE_MAKE_SEND_ONCE,
                                             &prev),
               KERN_SUCCESS);
 
@@ -172,6 +175,8 @@ static void test_no_senders_immediate(void) {
         CHECK(notif->not_header.msgh_id == MACH_NOTIFY_NO_SENDERS);
         CHECK(notif->not_header.msgh_size == sizeof(mach_no_senders_notification_t));
         CHECK(notif->not_count == 5);
+        CHECK(notif->not_header.msgh_local_port == n);
+        CHECK(notif->not_header.msgh_remote_port == MACH_PORT_NULL);
     }
 
     /* BASE: no hook at the immediate-delivery site, so this FAILS. */
@@ -249,7 +254,8 @@ static void test_send_once(void) {
         mach_msg_header_t *notif = (mach_msg_header_t *)nbuf;
         CHECK(notif->msgh_id == MACH_NOTIFY_SEND_ONCE);
         CHECK(notif->msgh_size == sizeof(mach_msg_header_t));
-        CHECK(notif->msgh_local_port == MACH_PORT_NULL);
+        CHECK(notif->msgh_local_port == r);
+        CHECK(notif->msgh_remote_port == MACH_PORT_NULL);
     }
 
     /* BASE: no hook at the send-once notify site, so this FAILS. */

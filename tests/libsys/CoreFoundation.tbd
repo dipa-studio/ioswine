@@ -6,7 +6,7 @@ current-version: 5026.6.7
 exports:
   - targets:     [ arm64-ios ]
     symbols:     [ _CFURLCreateFromFileSystemRepresentation,
-                   _CFStringCreateWithCString,
+                   _CFStringCreateWithCString, _CFGetTypeID, _CFStringGetTypeID,
                    _CFRelease,
                    _CFArrayGetCount,
                    _CFArrayGetValueAtIndex,
@@ -14,7 +14,7 @@ exports:
                    _CFDataCreateMutable,
                    _CFDataGetLength,
                    _CFDataGetBytePtr,
-                   _kCFAllocatorDefault,
+                   _kCFAllocatorDefault, _kCFBooleanTrue, ___CFConstantStringClassReference,
                    _CFRunLoopGetCurrent,
                    _CFRunLoopRun,
                    _CFRunLoopStop,

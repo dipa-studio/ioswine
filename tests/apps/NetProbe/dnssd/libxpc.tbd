@@ -1,0 +1,17 @@
+--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-ios ]
+install-name: '/usr/lib/system/libxpc.dylib'
+exports:
+  - targets: [ arm64-ios ]
+    symbols: [ __xpc_type_dictionary, __xpc_type_connection, __xpc_type_bool, __xpc_type_int64,
+               __xpc_type_uint64, __xpc_type_string, __xpc_type_error, _xpc_get_type,
+               _xpc_retain, _xpc_release, _xpc_connection_create_mach_service,
+               _xpc_connection_set_target_queue, _xpc_connection_set_event_handler,
+               _xpc_connection_resume, _xpc_connection_cancel, _xpc_connection_send_barrier,
+               _xpc_connection_send_message, _xpc_dictionary_create_empty,
+               _xpc_dictionary_create_reply, _xpc_dictionary_get_count, _xpc_dictionary_get_value,
+               _xpc_dictionary_get_string, _xpc_dictionary_get_uint64, _xpc_dictionary_get_bool,
+               _xpc_dictionary_set_string, _xpc_dictionary_set_data, _xpc_dictionary_set_uint64,
+               _xpc_dictionary_set_int64, _xpc_dictionary_set_value, _xpc_array_create ]
+...

@@ -13,7 +13,9 @@
  * layout on both, so the translation is a plain number map.
  * memfd_create is 319 on both arches and passes through unchanged.
  *
- * This file is build scaffolding only. It must come FIRST on the -I path so it
+ * This file is build scaffolding only. It lives in the lane tree at
+ * tests/host/host-shim/linux.h so the host test is buildable from
+ * the lane directory. It must come FIRST on the -I path so it
  * shadows the target linux.h; see the build commands in
  * present_test.c.
  */
@@ -37,6 +39,8 @@ extern long syscall(long number, ...);
 #define SYS_munmap        215
 #define SYS_clock_gettime 113
 #define SYS_ppoll         73
+#define SYS_pipe2         59
+#define SYS_read          63
 #define SYS_write         64
 
 #define PROT_READ  0x1
@@ -58,6 +62,8 @@ static inline long shim_sys6(long n, long a, long b, long c, long d,
         case 215: host = 11; break;   /* munmap */
         case 113: host = 228; break;  /* clock_gettime */
         case 73:  host = 271; break;  /* ppoll */
+        case 59:  host = 293; break;  /* pipe2 */
+        case 63:  host = 0; break;    /* read */
         case 64:  host = 1; break;    /* write */
         case 319: host = 319; break;  /* memfd_create (same number) */
         default: return -38;          /* -ENOSYS */

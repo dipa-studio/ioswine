@@ -1,0 +1,10 @@
+--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-ios ]
+install-name: '/System/Library/Frameworks/UIKit.framework/UIKit'
+exports:
+  - targets: [ arm64-ios ]
+    symbols: [ _UIApplicationMain ]
+    objc-classes: [ UIColor, UIFont, UILabel, UIBlurEffect, UIResponder, UIToolbar,
+                    UIToolbarAppearance, UIView, UIViewController, UIWindow ]
+...

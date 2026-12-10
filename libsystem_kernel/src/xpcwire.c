@@ -610,10 +610,18 @@ int xw_dict_add_shmem(xw_builder *b, const char *key, uint64_t obj, uint32_t dis
  * well formed and its descriptor use is accounted for. depth is the
  * nesting level (root is 0) and is capped at XW_MAX_DEPTH.
  */
+/* Private sentinel table for xw_reader_init_data_lengths: every entry has a
+ * non-port dtype, so FD, endpoint and other port rights are rejected while
+ * 23G90 data memory entries (dlen > 16384) are validated and sized.
+ */
+static const xw_desc xw_data_only[XW_MAX_DESCS] = {
+    [0 ... XW_MAX_DESCS - 1] = { .dtype = UINT32_MAX }
+};
+
 static int xw_scan_one(const uint8_t **pos_io, const uint8_t *end,
                        const xw_desc *descs, uint32_t ndescs,
                        uint32_t *next_desc_io, xw_value *out,
-                       uint32_t depth) {
+                       uint32_t depth, uint32_t *data_lengths) {
     const uint8_t *p = *pos_io;
     uint32_t type;
 
@@ -705,6 +713,18 @@ static int xw_scan_one(const uint8_t **pos_io, const uint8_t *end,
         dlen = xw_rd32(p);
         p += 4;
         need = (uint64_t)dlen + xw_pad4(dlen);
+        /* Trust-bridge reader: 23G90 Mach CPX uses a length-based data
+         * memory-entry threshold (> 16384), independent of remaining bytes. */
+        if (descs == xw_data_only) {
+            if (dlen > 16384) {
+                if (*next_desc_io >= ndescs) return XW_ERR_BAD_ENVELOPE;
+                out->desc = (*next_desc_io)++;
+                out->len = dlen;
+                if (data_lengths) data_lengths[out->desc] = dlen;
+                break;
+            }
+            if (need > (uint64_t)(end - p)) return XW_ERR_TRUNCATED;
+        }
         if (need <= (uint64_t)(end - p)) {
             out->ptr = p;
             out->len = dlen;
@@ -796,7 +816,7 @@ static int xw_scan_one(const uint8_t **pos_io, const uint8_t *end,
                 cp += kpad;
             }
             rc = xw_scan_one(&cp, content_end, descs, ndescs, &cursor,
-                             &tmp, depth + 1);
+                             &tmp, depth + 1, data_lengths);
             if (rc != XW_OK) return rc;
         }
         if (cp != content_end) return XW_ERR_BAD_ENVELOPE;
@@ -815,8 +835,9 @@ static int xw_scan_one(const uint8_t **pos_io, const uint8_t *end,
     return XW_OK;
 }
 
-int xw_reader_init(xw_reader *r, const uint8_t *buf, uint32_t len,
-                   const xw_desc *descs, uint32_t ndescs) {
+static int xw_reader_init_ext(xw_reader *r, const uint8_t *buf, uint32_t len,
+                              const xw_desc *descs, uint32_t ndescs,
+                              uint32_t *data_lengths) {
     const uint8_t *p, *end;
     uint32_t cursor = 0, root_type;
     xw_value tmp;
@@ -842,11 +863,22 @@ int xw_reader_init(xw_reader *r, const uint8_t *buf, uint32_t len,
      */
     p = buf + 8;
     end = buf + len;
-    rc = xw_scan_one(&p, end, descs, ndescs, &cursor, &tmp, 0);
+    rc = xw_scan_one(&p, end, descs, ndescs, &cursor, &tmp, 0, data_lengths);
     if (rc != XW_OK) return rc;
     if (p != end) return XW_ERR_BAD_ENVELOPE; /* trailing bytes */
     if (cursor != ndescs) return XW_ERR_BAD_ENVELOPE; /* unused descriptors */
     return XW_OK;
+}
+
+int xw_reader_init(xw_reader *r, const uint8_t *buf, uint32_t len,
+                   const xw_desc *descs, uint32_t ndescs) {
+    return xw_reader_init_ext(r, buf, len, descs, ndescs, NULL);
+}
+
+int xw_reader_init_data_lengths(xw_reader *r, const uint8_t *buf, uint32_t len,
+                                uint32_t ndescs, uint32_t *data_lengths) {
+    if (ndescs > XW_MAX_DESCS) return XW_ERR_BAD_ENVELOPE;
+    return xw_reader_init_ext(r, buf, len, xw_data_only, ndescs, data_lengths);
 }
 
 int xw_reader_root(xw_reader *r, xw_value *out) {
@@ -855,7 +887,7 @@ int xw_reader_root(xw_reader *r, xw_value *out) {
     if (!r || !out || !r->buf) return XW_ERR_BAD_TYPE;
     p = r->buf + 8;
     end = r->buf + r->len;
-    return xw_scan_one(&p, end, r->descs, r->ndescs, &cursor, out, 0);
+    return xw_scan_one(&p, end, r->descs, r->ndescs, &cursor, out, 0, NULL);
 }
 
 /* Scan one dictionary entry at *pos_io (inside [end)): read the key,
@@ -878,7 +910,7 @@ static int xw_scan_dict_entry(const uint8_t **pos_io, const uint8_t *end,
     if ((uint64_t)kpad > (uint64_t)(end - p)) return XW_ERR_TRUNCATED;
     *key_out = (const char *)p;
     p += kpad;
-    rc = xw_scan_one(&p, end, descs, ndescs, next_desc_io, out, depth);
+    rc = xw_scan_one(&p, end, descs, ndescs, next_desc_io, out, depth, NULL);
     if (rc != XW_OK) return rc;
     *pos_io = p;
     return XW_OK;
@@ -991,7 +1023,7 @@ int xw_array_at_v(const xw_value *arr, uint32_t idx, xw_value *out) {
     for (i = 0; i <= idx; i++) {
         xw_value v;
         int rc = xw_scan_one(&p, end, arr->descs, arr->ndescs, &cursor,
-                             &v, arr->depth + 1);
+                             &v, arr->depth + 1, NULL);
         if (rc != XW_OK) return rc;
         if (i == idx) {
             *out = v;
@@ -1224,6 +1256,45 @@ int xw_envelope_build_reply(const xw_envelope *req, uint8_t *out, uint32_t cap,
         }
     }
     for (i = 0; i < body_len; i++) d[i] = body[i];
+    *out_len = (uint32_t)total;
+    return XW_OK;
+}
+
+int xw_envelope_finish_reply(uint32_t reply_port, uint8_t *out, uint32_t cap,
+                             uint32_t body_len, const xw_desc *descs,
+                             uint32_t ndescs, uint32_t *out_len) {
+    uint64_t total;
+    uint32_t shift, i;
+    uint8_t *d;
+
+    if (!out || !out_len || (ndescs > 0 && !descs)) return XW_ERR_BAD_ENVELOPE;
+    if (ndescs > XW_MAX_DESCS) return XW_ERR_OVERFLOW;
+    for (i = 0; i < ndescs; i++)
+        if (descs[i].dtype != XW_DESC_PORT) return XW_ERR_BAD_TYPE;
+    shift = ndescs > 0 ? 4u + 12u * ndescs : 0u;
+    total = 24u + (uint64_t)shift + body_len;
+    if (total > cap) return XW_ERR_NOSPACE;
+    /* Move the body up, last byte first: source and destination overlap. */
+    for (i = body_len; shift && i > 0; i--) out[24 + shift + i - 1] = out[24 + i - 1];
+
+    xw_wr32(out, XW_MSG_TYPE_MOVE_SEND_ONCE | (ndescs > 0 ? XW_MSGH_BITS_COMPLEX : 0u));
+    xw_wr32(out + 4, (uint32_t)total);
+    xw_wr32(out + 8, reply_port);
+    xw_wr32(out + 12, 0);
+    xw_wr32(out + 16, 0);
+    xw_wr32(out + 20, XW_MSGH_ID_XPC_REPLY);
+    d = out + 24;
+    if (ndescs > 0) {
+        xw_wr32(d, ndescs);
+        d += 4;
+        for (i = 0; i < ndescs; i++) {
+            xw_wr64(d, descs[i].obj);
+            xw_wr16(d + 8, 0);
+            d[10] = (uint8_t)descs[i].disposition;
+            d[11] = (uint8_t)XW_DESC_PORT;
+            d += 12;
+        }
+    }
     *out_len = (uint32_t)total;
     return XW_OK;
 }

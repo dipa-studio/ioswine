@@ -2,6 +2,8 @@
 # Single entry point for all device interaction. Always targets DEV_SERIAL (tools/device.env), never bare adb.
 #
 #   tools/dev.sh devices                 list attached devices (no serial needed)
+#   tools/dev.sh configured-serial       print the expected serial without contacting a device
+#   tools/dev.sh verify-device           verify the selected transport against the expected hardware serial
 #   tools/dev.sh info                    M0 facts: model, kernel, page size, PAC, root, VA bits
 #   tools/dev.sh push <local> [name]     copy to $DEV_DIR/<name>, chmod 755
 #   tools/dev.sh run <name> [args...]    run $DEV_DIR/<name> as root, prints output + "[exit N]"
@@ -17,10 +19,35 @@ DEV_DIR=/data/local/tmp/ioswine
 [ "${1:-}" = devices ] && exec adb devices -l
 [ -f tools/device.env ] && . tools/device.env
 : "${DEV_SERIAL:?set DEV_SERIAL in tools/device.env (see tools/dev.sh devices)}"
-adb -s "$DEV_SERIAL" get-state >/dev/null 2>&1 || { echo "device $DEV_SERIAL not attached" >&2; exit 3; }
-A=(adb -s "$DEV_SERIAL")
+case "$DEV_SERIAL" in *[!A-Za-z0-9._:-]*) echo 'Invalid DEV_SERIAL: use the hardware serial, not a shell command.' >&2; exit 2;; esac
+[ "${1:-}" != configured-serial ] || { printf '%s\n' "$DEV_SERIAL"; exit 0; }
+ADB_TARGET=$DEV_SERIAL
+# One `adb devices` listing replaces repeated get-state probes; with
+# DEV_PREFER_TAILSCALE=1 the USB serial is not probed before the Tailscale address.
+adb_listed() { awk -v target="$1" '$1 == target && $2 == "device" {found=1} END {exit !found}' <<<"$adb_list"; }
+adb_list=$(adb devices </dev/null 2>/dev/null || true)
+use_tailscale() {
+    if ! adb_listed "$DEV_TAILSCALE_ADDR"; then
+        adb connect "$DEV_TAILSCALE_ADDR" </dev/null >/dev/null 2>&1 || true
+        adb_list=$(adb devices </dev/null 2>/dev/null || true)
+    fi
+    adb_listed "$DEV_TAILSCALE_ADDR" || return 1
+    ts_serial=$(adb -s "$DEV_TAILSCALE_ADDR" shell -n getprop ro.serialno </dev/null 2>/dev/null | tr -d '\r\n')
+    if [ "$ts_serial" != "$DEV_SERIAL" ]; then
+        echo "device $DEV_TAILSCALE_ADDR serial mismatch (got '$ts_serial', expected '$DEV_SERIAL')" >&2
+        exit 3
+    fi
+    ADB_TARGET=$DEV_TAILSCALE_ADDR
+}
+if [ -n "${DEV_TAILSCALE_ADDR:-}" ] && { [ "${DEV_PREFER_TAILSCALE:-0}" = 1 ] || ! adb_listed "$DEV_SERIAL"; }; then
+    use_tailscale || true
+fi
+if [ "$ADB_TARGET" = "$DEV_SERIAL" ] && ! adb_listed "$DEV_SERIAL"; then
+    echo "device $DEV_SERIAL not attached" >&2; exit 3
+fi
+A=(adb -s "$ADB_TARGET")
 
-DENY='reboot|fastboot|bootloader|recovery|\bdd\b|mkfs|wipe|flash|/dev/block|sys\.powerctl|\bformat\b|blockdev|remount|\bsgdisk\b|\bparted\b|\bfdisk\b|rm -rf /($| )'
+DENY='reboot|fastboot|bootloader|recovery|\bdd\b|mkfs|\bwipe\b|flash|/dev/block|sys\.powerctl|\bformat\b|blockdev|remount|\bsgdisk\b|\bparted\b|\bfdisk\b|rm -rf /($| )'
 su_run() {  # run a command as root, keep exit code
     local cmd=$1
     if echo "$cmd" | grep -qiE "$DENY"; then echo "dev.sh: refused (destructive pattern): $cmd" >&2; exit 4; fi
@@ -29,6 +56,9 @@ su_run() {  # run a command as root, keep exit code
 
 sub=${1:-}; shift || true
 case "$sub" in
+verify-device)
+    actual=$("${A[@]}" shell -n getprop ro.serialno </dev/null | tr -d '\r\n')
+    [ "$actual" = "$DEV_SERIAL" ] || { echo 'Device hardware serial does not match DEV_SERIAL.' >&2; exit 3; } ;;
 info)
     "${A[@]}" shell 'echo model=$(getprop ro.product.model) device=$(getprop ro.product.device) android=$(getprop ro.build.version.release)
         echo kernel=$(uname -r) arch=$(uname -m)

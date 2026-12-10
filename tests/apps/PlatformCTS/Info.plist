@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+    <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+    <key>CFBundleIdentifier</key><string>org.ioswine.fixture.platformcts</string>
+    <key>CFBundleExecutable</key><string>PlatformCTS</string>
+    <key>CFBundleName</key><string>PlatformCTS</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>1.0</string>
+    <key>CFBundleVersion</key><string>1</string>
+    <key>MinimumOSVersion</key><string>17.0</string>
+    <key>LSRequiresIPhoneOS</key><true/>
+    <key>UIDeviceFamily</key><array><integer>1</integer></array>
+    <key>UILaunchScreen</key><dict/>
+    <key>NSCameraUsageDescription</key><string>Check the camera authorization response.</string>
+    <key>NSContactsUsageDescription</key><string>Check the contacts authorization response.</string>
+    <key>NSFaceIDUsageDescription</key><string>Check the biometric authorization response.</string>
+    <key>NSLocationWhenInUseUsageDescription</key><string>Check repeated location authorization callbacks.</string>
+    <key>NSPhotoLibraryUsageDescription</key><string>Compare the photo authorization status and callback.</string>
+    <key>NSUserTrackingUsageDescription</key><string>Check tracking authorization callback delivery.</string>
+    <key>UIApplicationSceneManifest</key><dict>
+        <key>UIApplicationSupportsMultipleScenes</key><false/>
+        <key>UISceneConfigurations</key><dict><key>UIWindowSceneSessionRoleApplication</key><array><dict>
+            <key>UISceneConfigurationName</key><string>Default Configuration</string>
+            <key>UISceneClassName</key><string>UIWindowScene</string>
+            <key>UISceneDelegateClassName</key><string>CTSScene</string>
+        </dict></array></dict>
+    </dict>
+    <key>UTExportedTypeDeclarations</key><array><dict>
+        <key>UTTypeIdentifier</key><string>org.ioswine.fixture.ctsfoo</string>
+        <key>UTTypeDescription</key><string>PlatformCTS data</string>
+        <key>UTTypeConformsTo</key><array><string>public.data</string></array>
+        <key>UTTypeTagSpecification</key><dict><key>public.filename-extension</key><array><string>ctsfoo</string></array></dict>
+    </dict></array>
+</dict></plist>

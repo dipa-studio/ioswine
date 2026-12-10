@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+    <key>CFBundleExecutable</key><string>Aidoku</string>
+    <key>CFBundleIdentifier</key><string>app.aidoku.Aidoku</string>
+    <key>CFBundleName</key><string>Aidoku</string>
+    <key>CFBundleShortVersionString</key><string>0.9.4</string>
+    <key>CFBundleVersion</key><string>0.9.4</string>
+    <key>CFBundleURLTypes</key>
+    <array><dict>
+        <key>CFBundleURLName</key><string>Aidoku</string>
+        <key>CFBundleURLSchemes</key><array><string>aidoku</string></array>
+    </dict></array>
+</dict>
+</plist>

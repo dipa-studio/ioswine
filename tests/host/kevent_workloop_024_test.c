@@ -1,5 +1,5 @@
-/* kevent_workloop_024_test.c - Host tests for libdispatch
- * kevent/workloop traps.
+/* kevent_workloop_024_test.c - Host tests for ioswine task 024 item 2
+ * (libdispatch kevent/workloop traps).
  *
  * Trap (a) __dispatch_kq_poll+392 "BUG IN LIBDISPATCH: Invalid wlh":
  * libdispatch traps when __dispatch_kq_poll is called with wlh == 0. Every
@@ -46,7 +46,7 @@
  *   test_get_next_ready_skips_zero_wlh, test_error_event_ext3_refresh.
  * Pins (PASS on both trees, guard the new behavior):
  *   test_reentrant_wait_against_discovered_owner,
- *   test_uncontended_wait_still_works.
+ *   test_unowned_wait_blocks_until_sync_wake.
  * The DISCOVER / ESTALE tests need a state word mmap'd inside the
  * debounce guest window (0x100000000, 0x7fffffffff); under ASan the
  * window is owned by the sanitizer runtime, so those tests print SKIP
@@ -138,9 +138,11 @@ static int g_snapshot_inits;
 void snapshot_init(void) {
     g_snapshot_inits++;
 }
-/* ipc.c calls carender_init() from the ipc lazy arm, so this test
- * needs a counting stub. No check on the counter: this test sends
- * no MACH_SEND_MSG, so the arm never fires here. */
+/* Integrator 2026-11-18: lane 08 calls carender_init() from the ipc
+ * lazy arm, and this test links ipc.c, so it needs the same counting
+ * stub lane 08 added to kevent_pset_test, workloop_race_test and
+ * render_kq_concurrent_test. No check on the counter: this test
+ * sends no MACH_SEND_MSG, so the arm never fires here. */
 static int g_carender_inits;
 void carender_init(void) {
     g_carender_inits++;
@@ -214,7 +216,7 @@ void set_errno(int err) {
 /* ------------------------------------------------------------------ */
 /* Faithful workq model: busy table + owner check + dispatch record   */
 /* (workq.c itself is aarch64-only and cannot compile on the x86_64   */
-/* host). Models the real workq.c, including the zero-handle          */
+/* host). Models the real workq.c, including the 024 zero-handle      */
 /* guard: a dispatch for wlh 0 is refused and counted, never          */
 /* recorded as a worker.                                              */
 /* ------------------------------------------------------------------ */
@@ -306,8 +308,8 @@ int workq_set_wlh_busy(uint64_t wlh, int busy) {
 }
 
 /* Servicer return for wlh, as lsk_workq_kernreturn does on
- * WQOPS_THREAD_WORKLOOP_RETURN: clear busy, then wake a blocked
- * sync waiter if one is still waiting (kevent_workloop_wake_waiter). */
+ * WQOPS_THREAD_WORKLOOP_RETURN: clear busy, then forget a servicer
+ * owner (kevent_workloop_wake_waiter). Blocked waiters stay blocked. */
 static void servicer_return(uint64_t wlh) {
     workq_set_wlh_busy(wlh, 0);
     kevent_workloop_wake_waiter(wlh);
@@ -476,10 +478,8 @@ static void test_discover_learns_owner(void) {
 }
 
 /* Gate 2 (trap b): the full handoff. A waiter that sent DISCOVER naming
- * the servicer must block (not take ownership), and the servicer's
- * return (the backstop) must hand it ownership. Unpatched, the waiter
- * takes ownership immediately (owner == 0, nothing busy) and the
- * still-blocked check fails. */
+ * the servicer must block (not take ownership), stay blocked across the
+ * servicer's return, and wake only on the drainer's SYNC_WAKE. */
 static _Atomic int g_waiter_entered;
 static _Atomic int g_waiter_done;
 static int g_waiter_apply_ret;
@@ -536,14 +536,27 @@ static void test_waiter_blocks_against_discovered_owner(void) {
           "handoff: waiter is still blocked after DISCOVER named the servicer");
     check(kevent_wl_owner_locked(WLH_B) == SERVICER_TID,
           "handoff: waiter did not steal ownership while blocked");
-    /* The servicer returns: the backstop must forget the servicer owner
-     * and hand ownership to the waiter. Run it as the servicer (self is
-     * the servicer tid) so the servicer-forget rule applies. */
+    /* The servicer returns. Returning alone forgets the servicer owner but
+     * must NOT hand the queue to the waiter: libdispatch's handoff is the
+     * SYNC_WAKE it sends after popping the waiter's context (XNU wakes a
+     * SYNC_WAIT knote only on SYNC_WAKE or knote drop). */
     set_self_tid(SERVICER_TID);
     servicer_return(WLH_B);
     clear_self_tid();
+    usleep(100000);
+    check(atomic_load(&g_waiter_done) == 0,
+          "handoff: servicer return alone does not wake the waiter");
+    check(kevent_wl_owner_locked(WLH_B) == 0,
+          "handoff: servicer return forgot the servicer owner");
+    memset(&ch, 0, sizeof(ch));
+    ch.ident = WAITER_TID;
+    ch.filter = EVFILT_WORKLOOP;
+    ch.flags = EV_ADD | EV_DISABLE;
+    ch.fflags = NOTE_WL_SYNC_WAKE;
+    check(kevent_apply_changes(WLH_B, &ch, 1, ev, 1, KEVENT_FLAG_ERROR_EVENTS) == 0,
+          "handoff: drainer SYNC_WAKE applies");
     check(wait_for_atomic(&g_waiter_done, 1, 2000),
-          "handoff: waiter was woken by the servicer return");
+          "handoff: waiter was woken by the drainer SYNC_WAKE");
     check(kevent_wl_owner_locked(WLH_B) == WAITER_TID,
           "handoff: waiter owns the workloop after the wake");
     pthread_join(th, NULL);
@@ -737,25 +750,98 @@ static void test_reentrant_wait_against_discovered_owner(void) {
     check(n == 0, "re-entrant: DISCOVER knote delete returns 0 events");
 }
 
-/* Pin: the uncontended sync-wait path still works (a waiter takes
- * ownership of a free, unbusy workloop directly). Guards the masked
- * compare and the DISCOVER learning against breaking the common case. */
-static void test_uncontended_wait_still_works(void) {
-    struct kevent_qos_s ch;
-    struct kevent_qos_s ev[1];
-    int n;
+/* A sync waiter on an unowned workloop with no servicer must block until
+ * the drainer hands it the queue with SYNC_WAKE. XNU filt_wlpost_register_wait
+ * blocks unconditionally; libdispatch sends SYNC_WAKE only after popping the
+ * waiter's stack-allocated dispatch_sync_context. The old emulation granted
+ * ownership at once here, so dispatch_sync returned with its context still
+ * queued and the next drain jumped into a dead stack frame (SpeedTest GO). */
+static atomic_int g_unowned_wait_done;
+static void *unowned_waiter(void *arg) {
+    (void)arg;
     set_self_tid(0x303);
-    ch = sync_wait_change(0x303);
-    n = kevent_apply_changes(WLH_F, &ch, 1, ev, 1, 0);
-    check(n == 1, "uncontended: sync wait returns its own wait event");
-    check(kevent_wl_owner_locked(WLH_F) == 0x303,
-          "uncontended: waiter owns the workloop");
-    ch = sync_end_change(0x303);
-    n = kevent_apply_changes(WLH_F, &ch, 1, ev, 1, 0);
-    check(n == 0, "uncontended: SYNC_END returns 0 events");
-    check(kevent_wl_owner_locked(WLH_F) == 0,
-          "uncontended: ownership released after SYNC_END");
+    struct kevent_qos_s ch = sync_wait_change(0x303);
+    int n = lsk_kevent_id(WLH_F, &ch, 1, &ch, 1, NULL, NULL,
+                          KEVENT_FLAG_IMMEDIATE | KEVENT_FLAG_ERROR_EVENTS);
+    atomic_store(&g_unowned_wait_done, n == 0 ? 1 : 2);
     clear_self_tid();
+    return NULL;
+}
+
+static void test_unowned_wait_blocks_until_sync_wake(void) {
+    pthread_t t;
+    atomic_store(&g_unowned_wait_done, 0);
+    check(pthread_create(&t, NULL, unowned_waiter, NULL) == 0, "unowned: waiter thread starts");
+    usleep(100000);
+    check(atomic_load(&g_unowned_wait_done) == 0, "unowned: waiter blocks without a SYNC_WAKE");
+    check(kevent_wl_owner_locked(WLH_F) == 0, "unowned: blocked waiter does not own the workloop");
+    struct kevent_qos_s ev[1];
+    kevent_workloop_wake_waiter(WLH_F);
+    usleep(50000);
+    check(atomic_load(&g_unowned_wait_done) == 0, "unowned: servicer return does not hand over the queue");
+    struct kevent_qos_s wake;
+    memset(&wake, 0, sizeof(wake));
+    wake.ident = 0x303;
+    wake.filter = EVFILT_WORKLOOP;
+    wake.flags = EV_ADD | EV_DISABLE;
+    wake.fflags = NOTE_WL_SYNC_WAKE;
+    check(kevent_apply_changes(WLH_F, &wake, 1, ev, 1, KEVENT_FLAG_ERROR_EVENTS) == 0, "unowned: SYNC_WAKE applies");
+    pthread_join(t, NULL);
+    check(atomic_load(&g_unowned_wait_done) == 1, "unowned: SYNC_WAKE releases the waiter without error");
+    check(kevent_wl_owner_locked(WLH_F) == 0x303, "unowned: woken waiter owns the workloop");
+    struct kevent_qos_s ch = sync_end_change(0x303);
+    set_self_tid(0x303);
+    check(kevent_apply_changes(WLH_F, &ch, 1, ev, 1, 0) == 0, "unowned: SYNC_END returns 0 events");
+    clear_self_tid();
+    check(kevent_wl_owner_locked(WLH_F) == 0, "unowned: ownership released after SYNC_END");
+}
+
+/* 23G90 _dispatch_event_loop_cancel_waiter uses the same 72 bytes for its
+ * change and error receipt. If SYNC_END beats the waiter's registration,
+ * libdispatch checks both EV_DELETE and the two NOTE_WL bits before retry.
+ * Once registered, the waiter blocks until the cancel deletes its knote. */
+static const uint64_t g_cancel_wlh = UINT64_C(0x5018be100);
+static atomic_int g_cancel_wait_rc = -1;
+static void *cancel_waiter(void *arg) {
+    (void)arg;
+    set_self_tid(0x2803);
+    struct kevent_qos_s ke = {.ident = 0x2803, .filter = EVFILT_WORKLOOP,
+        .flags = EV_ADD | EV_DISABLE, .udata = g_cancel_wlh, .fflags = NOTE_WL_SYNC_WAIT};
+    atomic_store(&g_cancel_wait_rc, lsk_kevent_id(g_cancel_wlh, &ke, 1, &ke, 1, NULL, NULL,
+                                                  KEVENT_FLAG_IMMEDIATE | KEVENT_FLAG_ERROR_EVENTS));
+    clear_self_tid();
+    return NULL;
+}
+
+static void test_cancel_before_waiter_registration(void) {
+    const uint64_t wlh = g_cancel_wlh;
+    const uint32_t waiter = 0x2803;
+    const unsigned poll = KEVENT_FLAG_IMMEDIATE | KEVENT_FLAG_ERROR_EVENTS;
+    const struct kevent_qos_s cancel = {
+        .ident = waiter, .filter = EVFILT_WORKLOOP, .flags = EV_DELETE | EV_ENABLE,
+        .udata = wlh, .fflags = NOTE_WL_SYNC_WAKE | NOTE_WL_END_OWNERSHIP,
+    };
+    struct kevent_qos_s ke = cancel;
+    check(lsk_kevent_id(wlh, &ke, 1, &ke, 1, NULL, NULL, poll) == 1, "early cancel gets one receipt");
+    check(ke.flags == (EV_ERROR | cancel.flags) && ke.data == 2, "ENOENT receipt preserves DELETE and ENABLE");
+    check(ke.fflags == cancel.fflags && ke.ident == waiter && ke.udata == wlh && ke.filter == EVFILT_WORKLOOP,
+          "early cancel preserves waiter, workloop and handoff command");
+    check(!kevent_wl_owner_locked(wlh), "missing waiter did not create ownership");
+
+    pthread_t t;
+    check(pthread_create(&t, NULL, cancel_waiter, NULL) == 0, "cancel: waiter thread starts");
+    usleep(50000);
+    check(atomic_load(&g_cancel_wait_rc) == -1, "registered waiter blocks");
+    int tries = 0;
+    do {
+        ke = cancel;
+        if (lsk_kevent_id(wlh, &ke, 1, &ke, 1, NULL, NULL, poll) == 0) break;
+        usleep(1000);
+    } while (++tries < 1000);
+    check(tries < 1000, "retry deletes the registered waiter");
+    pthread_join(t, NULL);
+    check(atomic_load(&g_cancel_wait_rc) == 0, "deleting the waiter knote releases the waiter");
+    check(!kevent_wl_owner_locked(wlh), "successful cancel releases ownership");
 }
 
 int main(void) {
@@ -772,7 +858,8 @@ int main(void) {
     test_backstop_forgets_servicer_owner();
     test_error_event_ext3_refresh();
     test_reentrant_wait_against_discovered_owner();
-    test_uncontended_wait_still_works();
+    test_unowned_wait_blocks_until_sync_wake();
+    test_cancel_before_waiter_registration();
     test_kevent_id_zero_rejected();
     test_get_next_ready_skips_zero_wlh();
     printf("kevent_workloop_024_test: %d checks, %d failures, %d skips\n",

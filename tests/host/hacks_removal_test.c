@@ -1,15 +1,15 @@
-/* hacks_removal_test.c - prove the BKS nil hook is gone.
+/* hacks_removal_test.c - lane 05: prove the BKS nil hook is gone.
  *
  * With IOSWINE_RENDERS_LOCALLY=1, snapshot_init() must still install
  * +[UIApplication rendersLocally] -> YES, but must NOT touch
- * +[BKSHIDEventDeliveryManager sharedInstance]. An earlier workaround
- * hooked sharedInstance to nil (snapshot.c renders_locally_install);
- * the bkshid.c in-process fake replaces that hook, and this test
+ * +[BKSHIDEventDeliveryManager sharedInstance]. The old code hooked
+ * sharedInstance to nil (snapshot.c renders_locally_install); task 018
+ * replaces that hook with the bkshid.c in-process fake, and this test
  * pins the removal: it records every method_setImplementation call
  * through a mock ObjC runtime and asserts the BKS method is never
  * among them.
  *
- * Failure mode: building this test against snapshot.c with the nil hook
+ * RED check: building this test against the unpatched tree snapshot.c
  * must FAIL (method_setImplementation is called twice, once for the
  * BKS sharedInstance method, and the log contains the nil-hook line).
  *

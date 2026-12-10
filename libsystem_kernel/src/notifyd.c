@@ -1,12 +1,11 @@
 /*
- * notifyd.c: the notifyd MIG server for ioswine.
+ * notifyd.c: the notifyd MIG server for ioswine (task 009, S2).
  *
  * See notifyd.h for the API and the documented sane defaults.
- * The routine table, the handler semantics and the [src:]/[guess]
- * tags all come from the Apple open-source Libnotify drop
- * (notify_ipc.defs, libnotify.c, notifyd.c, notify_internal.h).
- * Wire strings and protocol numbers live in notifyd_names.h;
- * this file carries no wire-string literal.
+ * The routine table and handlers use the Apple open-source Libnotify drop
+ * (notify_ipc.defs, libnotify.c, notifyd.c,
+ * notify_internal.h). Wire strings and protocol numbers live in
+ * notifyd_names.h; this file carries no wire-string literal.
  *
  * Layout of a request: Mach header (24), then for a complex
  * message the body (descriptor count, 4) and the port descriptors
@@ -35,7 +34,9 @@
 #include "bsxpc.h"
 #include "daemon_names.h"
 #include "notifyd.h"
+#include "bsd_io.h"
 #include "linux.h"
+#include "gap_log.h"
 
 /* AArch64 Linux syscall numbers used here. The target linux.h
  * defines SYS_kill/SYS_close/SYS_fcntl, but the host shim only
@@ -86,7 +87,6 @@ static uint32_t nd_htonl(uint32_t v) {
 }
 
 static uint32_t nd_roundup4(uint32_t v) { return (v + 3u) & ~3u; }
-static uint32_t nd_roundup8(uint32_t v) { return (v + 7u) & ~7u; }
 
 /* ------------------------------------------------------------------ */
 /* State.                                                             */
@@ -594,7 +594,8 @@ static uint32_t nd_cur_u32(nd_cursor *c) {
 static uint64_t nd_cur_u64(nd_cursor *c) {
     uint32_t lo;
     uint32_t hi;
-    c->off = nd_roundup8(c->off);
+    /* Apple MIG uses #pragma pack(push, 4), so uint64_t is 4-byte aligned. */
+    c->off = nd_roundup4(c->off);
     if (!nd_cur_need(c, 8)) return 0;
     lo = (uint32_t)c->base[c->off] |
          ((uint32_t)c->base[c->off + 1] << 8) |
@@ -608,18 +609,24 @@ static uint64_t nd_cur_u64(nd_cursor *c) {
     return ((uint64_t)hi << 32) | (uint64_t)lo;
 }
 
-/* Read a MIG c_string: uint32 count, then the bytes, padded to a
- * 4-byte boundary. The count includes the NUL. The string must be
- * NUL terminated within the count with no embedded NUL, and the
- * length must fit buf (buf_cap includes the NUL). */
+/* Read a MIG c_string: uint32 offset (0), uint32 count, then the
+ * bytes, padded to a 4-byte boundary. The count includes the NUL.
+ * The string must be NUL terminated within the count with no
+ * embedded NUL, and the length must fit buf (buf_cap includes NUL). */
 static int nd_cur_cstring(nd_cursor *c, char *buf, uint32_t buf_cap,
                           uint32_t max_cnt, uint32_t *len_out) {
+    uint32_t offset;
     uint32_t cnt;
     uint32_t len;
     uint32_t i;
     const uint8_t *s;
     c->off = nd_roundup4(c->off);
-    if (!nd_cur_need(c, 4)) return 0;
+    if (!nd_cur_need(c, 8)) return 0;
+    offset = nd_cur_u32(c);
+    if (offset != 0) {
+        c->err = NOTIFYD_MIG_BAD_ARGUMENTS;
+        return 0;
+    }
     cnt = nd_cur_u32(c);
     if (cnt < 1 || cnt > max_cnt) {
         c->err = NOTIFYD_MIG_BAD_ARGUMENTS;
@@ -756,7 +763,8 @@ static void nb_i32(nd_builder *b, int32_t v) {
 static void nb_u64(nd_builder *b, uint64_t v) {
     uint32_t aligned;
     if (b->err) return;
-    aligned = nd_roundup8(b->off);
+    /* Apple MIG uses #pragma pack(push, 4), so uint64_t is 4-byte aligned. */
+    aligned = nd_roundup4(b->off);
     if (aligned > b->off) {
         nb_reserve(b, aligned - b->off);
         if (b->err) return;
@@ -803,25 +811,17 @@ static void nb_desc(nd_builder *b, mach_port_name_t name, uint32_t disp) {
 }
 
 /* Patch the reply header (written byte by byte, so the buffer
- * needs no alignment) and return the final size. has_u64 tail
- * pads the size to 8 with zero bytes. */
+ * needs no alignment) and return the final size. Apple MIG packs
+ * reply structs with #pragma pack(push, 4), so sizes are 4-byte
+ * aligned with no 8-byte tail padding. */
 static int nd_reply_finish(nd_builder *b, const mach_msg_header_t *req,
                            int is_complex, int has_u64,
                            uint32_t *out_size) {
     uint32_t size;
     uint32_t bits;
+    (void)has_u64;
     if (b->err) return 0;
     size = b->off;
-    if (has_u64) {
-        uint32_t padded = nd_roundup8(size);
-        if (padded > size) {
-            nb_reserve(b, padded - size);
-            if (b->err) return 0;
-            nd_memset(b->buf + b->off, 0, padded - size);
-            b->off = padded;
-            size = padded;
-        }
-    }
     bits = MACH_MSGH_BITS(MACH_MSG_TYPE_PORT_SEND_ONCE, 0);
     if (is_complex) bits |= MACH_MSGH_BITS_COMPLEX;
     nb_put_u32(b->buf + 0, bits);
@@ -1061,6 +1061,7 @@ static int nd_routine_is_simple(uint32_t id) {
 
 static int nd_routine_n_descs(uint32_t id) {
     switch (id) {
+    case NOTIFYD_MONITOR_FILE_2:
     case NOTIFYD_REGISTER_FILE_DESCRIPTOR_2:
     case NOTIFYD_REGISTER_MACH_PORT_2:
     case NOTIFYD_REGENERATE:
@@ -1069,6 +1070,18 @@ static int nd_routine_n_descs(uint32_t id) {
         return 1;
     default:
         return 0;
+    }
+}
+
+static int nd_routine_has_ndr(uint32_t id) {
+    switch (id) {
+    case NOTIFYD_CHECKIN:
+    case NOTIFYD_FILTERED_CHECKIN:
+    case NOTIFYD_GENERATE_COMMON_PORT:
+    case NOTIFYD_DUMP:
+        return 0;
+    default:
+        return 1;
     }
 }
 
@@ -1081,6 +1094,7 @@ static int nd_parse_request(const mach_msg_header_t *hdr, uint32_t send_size,
     nd_audit au;
     uint32_t id;
     int ndescs;
+    mach_msg_ool_descriptor_t path_desc = {0};
     uint32_t i;
     if (send_size < sizeof(mach_msg_header_t))
         return NOTIFYD_MIG_BAD_ARGUMENTS;
@@ -1116,14 +1130,23 @@ static int nd_parse_request(const mach_msg_header_t *hdr, uint32_t send_size,
         }
         i = 0;
         while (i < cnt) {
-            if (!nd_cur_desc(&c, &rq->port, &rq->port_disp)) return c.err;
-            rq->has_port = 1;
+            if (id == NOTIFYD_MONITOR_FILE_2) {
+                if (!nd_cur_need(&c, sizeof(path_desc))) return c.err;
+                __builtin_memcpy(&path_desc, c.base + c.off, sizeof(path_desc));
+                if (path_desc.type != MACH_MSG_OOL_DESCRIPTOR) return NOTIFYD_MIG_TYPE_ERROR;
+                c.off += sizeof(path_desc);
+            } else {
+                if (!nd_cur_desc(&c, &rq->port, &rq->port_disp)) return c.err;
+                rq->has_port = 1;
+            }
             i++;
         }
     } else if (ndescs != 0) {
         return NOTIFYD_MIG_TYPE_ERROR;
     }
-    if (!nd_cur_ndr(&c)) return c.err;
+    if (nd_routine_has_ndr(id)) {
+        if (!nd_cur_ndr(&c)) return c.err;
+    }
     switch (id) {
     case NOTIFYD_CHECK:
     case NOTIFYD_GET_STATE:
@@ -1186,15 +1209,15 @@ static int nd_parse_request(const mach_msg_header_t *hdr, uint32_t send_size,
         rq->state = nd_cur_u64(&c);
         break;
     case NOTIFYD_MONITOR_FILE_2: {
-        uint8_t *path_bytes = (uint8_t *)rq->path;
         rq->token = (int)nd_cur_u32(&c);
         rq->has_token = 1;
-        if (!nd_cur_bytes(&c, path_bytes, sizeof(rq->path),
-                          NOTIFYD_PATH_MAX, &rq->path_len))
-            return c.err;
+        rq->path_len = nd_cur_u32(&c);
+        rq->path_flags = (int)nd_cur_u32(&c);
+        if (c.err || rq->path_len != path_desc.size || rq->path_len > NOTIFYD_PATH_MAX ||
+            lsk_copy_bytes(rq->path, (const void *)(uintptr_t)path_desc.address, rq->path_len) < 0)
+            return NOTIFYD_MIG_BAD_ARGUMENTS;
         rq->has_path = 1;
         rq->path[rq->path_len] = 0;
-        rq->path_flags = (int)nd_cur_u32(&c);
         break;
     }
     case NOTIFYD_REGENERATE:
@@ -1236,7 +1259,9 @@ static int nd_parse_request(const mach_msg_header_t *hdr, uint32_t send_size,
 /* ------------------------------------------------------------------ */
 
 /* Start a reply: reserve the header (24), write the optional
- * descriptor, the NDR and the RetCode. Returns 1 on success. */
+ * descriptor, the NDR and (for simple replies) RetCode. Apple MIG
+ * omits RetCode from complex replies carrying descriptors.
+ * Returns 1 on success. */
 static int nd_reply_start(nd_builder *b, uint8_t *reply_buf,
                           uint32_t reply_cap, int has_desc,
                           mach_port_name_t desc_name, uint32_t desc_disp) {
@@ -1255,7 +1280,7 @@ static int nd_reply_start(nd_builder *b, uint8_t *reply_buf,
         nb_desc(b, desc_name, desc_disp);
     }
     nb_ndr(b);
-    nb_i32(b, KERN_SUCCESS);
+    if (!has_desc) nb_i32(b, KERN_SUCCESS);
     return !b->err;
 }
 
@@ -1535,6 +1560,7 @@ static int nd_handle_routine(const mach_msg_header_t *hdr, nd_request *rq,
                  * prev_slot < nslots check always fails with
                  * nslots == 0. */
                 status = NOTIFY_STATUS_INVALID_REQUEST;
+                iosw_gap("xpc-msg", NOTIFYD_SERVICE_NAME, "register-type:memory", 0);
                 break;
             case NOTIFY_TYPE_PLAIN:
                 status = nd_register(ni, rq->audit_pid, rq->token,
@@ -1561,9 +1587,13 @@ static int nd_handle_routine(const mach_msg_header_t *hdr, nd_request *rq,
                 }
                 break;
             }
-            default:
+            default: {
+                char detail[32];
                 status = NOTIFY_STATUS_TYPE_ISSUE;
+                iosw_gap("xpc-msg", NOTIFYD_SERVICE_NAME,
+                         iosw_gap_num(detail, sizeof(detail), "register-type:", (uint32_t)rq->reg_type, 0), 0);
                 break;
+            }
             }
         }
         if (status == NOTIFY_STATUS_OK) {
@@ -1924,6 +1954,46 @@ static int nd_handle_simple(nd_request *rq) {
 /* Entry point.                                                       */
 /* ------------------------------------------------------------------ */
 
+/* Device diagnostics (086): the 23G90 client folds every transport
+ * or MIG failure of checkin (1023) and generate_common_port (1025)
+ * into NOTIFY_STATUS_SERVER_CHECKIN_FAILED (11), which callers such
+ * as notify_register_check then report as NOTIFY_STATUS_FAILED. Log
+ * the first failures and the first successful handshakes so a
+ * device run shows whether the server was reached at all. */
+static uint32_t g_nd_diag_lines;
+static int g_nd_handshake_logged;
+
+static void nd_diag_u32(char *buf, uint32_t *off, uint32_t v) {
+    char tmp[10];
+    uint32_t n = 0;
+    do {
+        tmp[n++] = (char)('0' + v % 10u);
+        v /= 10u;
+    } while (v && n < sizeof(tmp));
+    while (n) buf[(*off)++] = tmp[--n];
+}
+
+static void nd_diag(const char *what, uint32_t id, int code) {
+    char buf[96];
+    uint32_t off = 0;
+    uint32_t i = 0;
+    if (g_nd_diag_lines >= 16) return;
+    g_nd_diag_lines++;
+    while (what[i] && off < 48) buf[off++] = what[i++];
+    buf[off++] = ' '; buf[off++] = 'i'; buf[off++] = 'd'; buf[off++] = '=';
+    nd_diag_u32(buf, &off, id);
+    buf[off++] = ' '; buf[off++] = 'c'; buf[off++] = 'o'; buf[off++] = 'd';
+    buf[off++] = 'e'; buf[off++] = '=';
+    if (code < 0) {
+        buf[off++] = '-';
+        nd_diag_u32(buf, &off, (uint32_t)(-(int64_t)code));
+    } else {
+        nd_diag_u32(buf, &off, (uint32_t)code);
+    }
+    buf[off++] = '\n';
+    (void)sys3(SYS_write, 2, (long)(uintptr_t)buf, (long)off);
+}
+
 int notifyd_process_msg(const mach_msg_header_t *msg, uint32_t send_size,
                         uint8_t *reply_buf, uint32_t reply_cap,
                         uint32_t *out_reply_size) {
@@ -1938,6 +2008,12 @@ int notifyd_process_msg(const mach_msg_header_t *msg, uint32_t send_size,
     prc = nd_parse_request(msg, send_size, &rq);
     if (prc != 0) {
         nd_trace_request(&rq, send_size, prc);
+        nd_diag("[notifyd] request rejected", msg->msgh_id, prc);
+        if (prc == NOTIFYD_MIG_BAD_ID) {
+            char detail[32];
+            iosw_gap("xpc-msg", NOTIFYD_SERVICE_NAME,
+                     iosw_gap_num(detail, sizeof(detail), "msgid:", msg->msgh_id, 0), 0);
+        }
         if (msg->msgh_local_port != MACH_PORT_NULL) {
             if (nd_build_error_reply(reply_buf, reply_cap, msg, prc,
                                      out_reply_size))
@@ -1953,6 +2029,18 @@ int notifyd_process_msg(const mach_msg_header_t *msg, uint32_t send_size,
     status = nd_handle_routine(msg, &rq, reply_buf, reply_cap,
                                out_reply_size);
     nd_trace_request(&rq, send_size, status);
+    if (*out_reply_size == 0) {
+        char detail[32];
+        iosw_gap("xpc-msg", NOTIFYD_SERVICE_NAME,
+                 iosw_gap_num(detail, sizeof(detail), "routine-no-reply:", rq.id, 0), 0);
+    }
+    if (status != NOTIFY_STATUS_OK || *out_reply_size == 0) {
+        nd_diag("[notifyd] routine failed", rq.id, *out_reply_size ? status : -1);
+    } else if ((rq.id == NOTIFYD_CHECKIN || rq.id == NOTIFYD_FILTERED_CHECKIN ||
+                rq.id == NOTIFYD_GENERATE_COMMON_PORT) && !g_nd_handshake_logged) {
+        g_nd_handshake_logged = rq.id == NOTIFYD_GENERATE_COMMON_PORT;
+        nd_diag("[notifyd] handshake ok", rq.id, (int)rq.audit_pid);
+    }
     return 1;
 }
 
@@ -2105,10 +2193,13 @@ int notifyd_init(void) {
     if (g_notifyd_inited) return KERN_SUCCESS;
     g_server_pid = (uint32_t)sys0(SYS_getpid);
     g_notifyd_port = ipc_notifyd_port_create();
-    if (g_notifyd_port == MACH_PORT_NULL)
+    if (g_notifyd_port == MACH_PORT_NULL) {
+        nd_diag("[notifyd] port create failed", 0, KERN_RESOURCE_SHORTAGE);
         return KERN_RESOURCE_SHORTAGE;
+    }
     kr = nd_bootstrap_register(NOTIFYD_SERVICE_NAME, g_notifyd_port);
     if (kr != KERN_SUCCESS) {
+        nd_diag("[notifyd] bootstrap register failed", 0, kr);
         (void)ipc_port_destroy(ipc_task_self(), g_notifyd_port);
         g_notifyd_port = MACH_PORT_NULL;
         return kr;

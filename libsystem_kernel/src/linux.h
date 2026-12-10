@@ -4,12 +4,27 @@
 #include <stddef.h>
 
 #define SYS_io_setup             0
+#define SYS_getcwd              17
 #define SYS_setxattr             5
+#define SYS_lsetxattr            6
+#define SYS_fsetxattr            7
+#define SYS_getxattr             8
+#define SYS_lgetxattr            9
+#define SYS_fgetxattr           10
+#define SYS_listxattr           11
+#define SYS_llistxattr          12
+#define SYS_flistxattr          13
+#define SYS_removexattr         14
+#define SYS_lremovexattr        15
+#define SYS_fremovexattr        16
 #define SYS_dup                 23
 #define SYS_fcntl               25
 #define SYS_ioctl               29
+#define SYS_mknodat             33
 #define SYS_mkdirat             34
 #define SYS_unlinkat            35
+#define SYS_symlinkat           36
+#define SYS_linkat              37
 #define SYS_renameat            38
 #define SYS_statfs              43
 #define SYS_fstatfs             44
@@ -30,6 +45,7 @@
 #define SYS_writev              66
 #define SYS_pread64             67
 #define SYS_pwrite64            68
+#define SYS_sendfile            71
 #define SYS_pselect6            72
 #define SYS_ppoll               73
 #define SYS_readlinkat          78
@@ -37,6 +53,7 @@
 #define SYS_fstat               80
 #define SYS_fsync               82
 #define SYS_fdatasync           83
+#define SYS_utimensat           88
 #define SYS_exit                93
 #define SYS_exit_group          94
 #define SYS_futex               98
@@ -44,11 +61,22 @@
 #define SYS_get_robust_list    100
 #define SYS_nanosleep          101
 #define SYS_clock_gettime      113
+#define SYS_clock_nanosleep    115
 #define SYS_sched_yield        124
 #define SYS_kill               129
 #define SYS_rt_sigaction       134
 #define SYS_rt_sigprocmask     135
+#define SYS_rt_sigpending      136
 #define SYS_rt_sigreturn       139
+#define SYS_setgid             144
+#define SYS_setuid             146
+#define SYS_getresuid          148
+#define SYS_getresgid          150
+#define SYS_setpgid            154
+#define SYS_getpgid            155
+#define SYS_setsid             157
+#define SYS_setgroups          159
+#define SYS_getrusage          165
 #define SYS_prctl              167
 #define SYS_gettimeofday       169
 #define SYS_getpid             172
@@ -81,6 +109,10 @@
 #define SYS_mmap               222
 #define SYS_mprotect           226
 #define SYS_msync              227
+#define SYS_mlock              228
+#define SYS_munlock            229
+#define SYS_mlockall           230
+#define SYS_munlockall         231
 #define SYS_mincore            232
 #define SYS_madvise            233
 #define SYS_prlimit64          261

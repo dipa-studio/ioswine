@@ -1,7 +1,7 @@
 #define _DEFAULT_SOURCE
 /*
  * psynch_mutex_test.c - Host unit test for the psynch mutex protocol in
- * libsystem_kernel/src/thread.c.
+ * libsystem_kernel/src/thread.c (task 024, lane 04).
  *
  * Exercises lsk_psynch_mutexwait / lsk_psynch_mutexdrop, the in-process
  * implementation of the XNU psynch mutex protocol from

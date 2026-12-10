@@ -1,5 +1,5 @@
 /*
- * nsxpc.c: NSXPC wire protocol encoder/decoder for ioswine.
+ * nsxpc.c: NSXPC wire protocol encoder/decoder for ioswine (task 039).
  *
  * Encapsulates the bplist17 serialization format used by Foundation's
  * NSXPCConnection in iOS 26.6.2 (build 23G90).
@@ -93,16 +93,7 @@ static void ns_write_u16_le(uint8_t *p, uint16_t val) {
 int nsxpc_is_message(xw_reader *msg) {
     xw_value v;
     if (msg == NULL) return 0;
-    if (xw_dict_find(msg, "root", &v) == XW_OK) {
-        if (v.type == XW_TYPE_DATA) {
-            const uint8_t *p = NULL;
-            uint32_t len = 0;
-            uint32_t desc = 0;
-            if (xw_as_data(&v, &p, &len, &desc) == XW_OK && p != NULL && len >= 8) {
-                if (ns_memeq(p, NSXPC_MAGIC, NSXPC_MAGIC_LEN)) return 1;
-            }
-        }
-    }
+    if (nsxpc_has_root(msg, 1)) return 1;
     if (xw_dict_find(msg, "proxynum", &v) == XW_OK ||
         xw_dict_find(msg, "sequence", &v) == XW_OK) {
         return 1;
@@ -113,6 +104,59 @@ int nsxpc_is_message(xw_reader *msg) {
 /* ------------------------------------------------------------------ */
 /* nsxpc_parse_request                                                */
 /* ------------------------------------------------------------------ */
+
+/* Read an ASCII selector/type or an ASCII-valued UTF-16LE MG question from
+ * the native 23G90 archive. Wire lengths include the NUL only for tag 7. */
+static int ns_read_text(const uint8_t *p, uint32_t len, uint32_t *off, unsigned kind,
+                        char *out, size_t cap) {
+    if (*off >= len || (p[*off] & 0xf0) != kind) return -1;
+    uint32_t n = p[(*off)++] & 15u;
+    if (n == 15) {
+        if (*off >= len) return -1;
+        unsigned tag = p[(*off)++];
+        unsigned width = tag & 15;
+        if ((tag != 0x11 && tag != 0x12) || width > len - *off) return -1;
+        n = p[*off];
+        if (width == 2) n |= (uint32_t)p[*off + 1] << 8;
+        *off += width;
+    }
+    unsigned stride = kind == NSXPC_TAG_STRING_UTF16 ? 2 : 1;
+    if (!n || n > (len - *off) / stride) return -1;
+    const uint8_t *text = p + *off;
+    *off += n * stride;
+    if (kind == NSXPC_TAG_SELECTOR && text[--n] != 0) return -1;
+    if (!n || (out && n >= cap)) return -1;
+    for (uint32_t i = 0; i < n; i++) {
+        unsigned c = text[i * stride];
+        if (!c || c > 127 || (stride == 2 && text[2 * i + 1])) return -1;
+        if (out) out[i] = (char)c;
+    }
+    if (out) out[n] = '\0';
+    return 0;
+}
+
+static int ns_parse_mg_array(const uint8_t *p, uint32_t len, nsxpc_request_t *req) {
+    uint32_t off = 17;
+    if (ns_read_u64_le(p + 9) != len - 1u ||
+        ns_read_text(p, len, &off, NSXPC_TAG_SELECTOR, req->selector, sizeof(req->selector)) ||
+        ns_read_text(p, len, &off, NSXPC_TAG_SELECTOR, NULL, 0) || len - off < 10 ||
+        p[off] != NSXPC_TAG_ARRAY || ns_read_u64_le(p + off + 1) != len - 1u) return -1;
+    off += 9;
+    int question = !ns_strcmp(req->selector, "getServerAnswerForQuestion:reply:");
+    int region = !ns_strcmp(req->selector, "getSpringboardRegionOverride:reply:");
+    if (question || region) {
+        if (!req->replysig || (ns_strcmp(req->replysig, "v16@?0@\"NSDictionary\"8") &&
+                               ns_strcmp(req->replysig, "v16@?0@8"))) return -1;
+        if (ns_read_text(p, len, &off, NSXPC_TAG_STRING_UTF16, req->question, sizeof(req->question)))
+            return -1;
+        req->has_question = 1;
+    } else {
+        if (ns_strcmp(req->selector, "rebuildCache:") && ns_strcmp(req->selector, "setCacheSentinel:")) return -1;
+        if (!req->replysig || (ns_strcmp(req->replysig, "v12@?0B8") && ns_strcmp(req->replysig, "v9@?0B8")))
+            return -1;
+    }
+    return off == len - 1u && p[off] == NSXPC_TAG_REPLY_MARKER ? 0 : -1;
+}
 
 int nsxpc_parse_request(xw_reader *msg, nsxpc_request_t *req) {
     xw_value root_val;
@@ -153,6 +197,8 @@ int nsxpc_parse_request(xw_reader *msg, nsxpc_request_t *req) {
 
     /* 1. Header: "bplist17" */
     if (!ns_memeq(p, NSXPC_MAGIC, NSXPC_MAGIC_LEN)) return -1;
+
+    if (p[8] == NSXPC_TAG_ARRAY) return ns_parse_mg_array(p, len, req);
 
     /* 2. Container header: 0xd0 tag + 8-byte uint64 end offset */
     if (p[8] != NSXPC_TAG_DICT) return -1;
@@ -285,7 +331,7 @@ static int ns_append_str(uint8_t *buf, uint32_t cap, uint32_t *poff,
         if (off + 1 + slen > cap) return XW_ERR_NOSPACE;
         buf[off++] = (uint8_t)(NSXPC_TAG_STRING_ASCII | slen);
     } else {
-        if (off + 3 + slen > cap) return XW_ERR_NOSPACE;
+        if (slen > 255 || off + 3 + slen > cap) return XW_ERR_NOSPACE;
         buf[off++] = NSXPC_TAG_STRING_ASCII | 0x0f;
         buf[off++] = NSXPC_TAG_INT | 0x01;
         buf[off++] = (uint8_t)slen;
@@ -303,12 +349,12 @@ static int ns_append_int(uint8_t *buf, uint32_t cap, uint32_t *poff,
         if (off + 2 > cap) return XW_ERR_NOSPACE;
         buf[off++] = NSXPC_TAG_INT | 0x01;
         buf[off++] = (uint8_t)val;
-    } else if (val >= -0x8000 && val <= 0x7fff) {
+    } else if (val >= 0 && val <= 0xffff) {
         if (off + 3 > cap) return XW_ERR_NOSPACE;
         buf[off++] = NSXPC_TAG_INT | 0x02;
         ns_write_u16_le(buf + off, (uint16_t)val);
         off += 2;
-    } else if (val >= -0x80000000LL && val <= 0x7fffffffLL) {
+    } else if (val >= 0 && val <= 0xffffffffLL) {
         if (off + 5 > cap) return XW_ERR_NOSPACE;
         buf[off++] = NSXPC_TAG_INT | 0x04;
         ns_write_u32_le(buf + off, (uint32_t)val);
@@ -383,6 +429,48 @@ const char *nsxpc_reply_signature(const char *s) {
 /* nsxpc_encode_reply                                                 */
 /* ------------------------------------------------------------------ */
 
+/* Foundation archives NSDictionary via keyed coding, with parallel arrays
+ * of keys and objects. Offsets are absolute indexes of the final byte. */
+static int ns_container_start(uint8_t *buf, uint32_t cap, uint32_t *off, uint8_t tag, uint32_t *end) {
+    if (cap - *off < 9) return XW_ERR_NOSPACE;
+    buf[(*off)++] = tag;
+    *end = *off;
+    *off += 8;
+    return 0;
+}
+
+static int ns_native_text(uint8_t *buf, uint32_t cap, uint32_t *off, const char *s, int object) {
+    size_t n = ns_strlen(s) + !object;
+    unsigned stride = object ? 2 : 1;
+    uint8_t tag = object ? NSXPC_TAG_STRING_UTF16 : NSXPC_TAG_SELECTOR;
+    if (n > 255 || cap - *off < (n < 15 ? 1u : 3u) + n * stride) return XW_ERR_NOSPACE;
+    buf[(*off)++] = tag | (n < 15 ? n : 15);
+    if (n >= 15) {
+        buf[(*off)++] = 0x11;
+        buf[(*off)++] = (uint8_t)n;
+    }
+    for (size_t i = 0; i < n; ++i) {
+        if ((uint8_t)s[i] > 127) return XW_ERR_BAD_TYPE;
+        buf[(*off)++] = (uint8_t)s[i];
+        if (object) buf[(*off)++] = 0;
+    }
+    return 0;
+}
+
+static int ns_answer_dict_start(uint8_t *buf, uint32_t cap, uint32_t *off, uint32_t *dict, uint32_t *objects) {
+    uint32_t keys;
+    int rc = ns_container_start(buf, cap, off, NSXPC_TAG_DICT, dict);
+    if (!rc) rc = ns_native_text(buf, cap, off, "$class", 0);
+    if (!rc) rc = ns_native_text(buf, cap, off, "NSDictionary", 0);
+    if (!rc) rc = ns_native_text(buf, cap, off, "NS.keys", 0);
+    if (!rc) rc = ns_container_start(buf, cap, off, NSXPC_TAG_ARRAY, &keys);
+    if (!rc) rc = ns_native_text(buf, cap, off, "answer", 1);
+    if (rc) return rc;
+    ns_write_u64_le(buf + keys, *off - 1u);
+    rc = ns_native_text(buf, cap, off, "NS.objects", 0);
+    return rc ? rc : ns_container_start(buf, cap, off, NSXPC_TAG_ARRAY, objects);
+}
+
 int nsxpc_encode_reply(const char *replysig_or_sel, const mg_answer_t *ans,
                        uint8_t *out_buf, uint32_t max_buf_len,
                        uint32_t *out_len) {
@@ -397,7 +485,9 @@ int nsxpc_encode_reply(const char *replysig_or_sel, const mg_answer_t *ans,
     off += NSXPC_MAGIC_LEN;
 
     /* 2. Top-level Container: 0xd0 tag + 8-byte uint64 end offset */
-    out_buf[off++] = NSXPC_TAG_DICT;
+    const char *replysig = nsxpc_reply_signature(replysig_or_sel);
+    int native = replysig[0] == 'v' && replysig[1] >= '0' && replysig[1] <= '9';
+    out_buf[off++] = native ? NSXPC_TAG_ARRAY : NSXPC_TAG_DICT;
     uint32_t container_end_pos = off;
     off += 8; /* placeholder */
 
@@ -405,27 +495,33 @@ int nsxpc_encode_reply(const char *replysig_or_sel, const mg_answer_t *ans,
     out_buf[off++] = NSXPC_TAG_REPLY_MARKER;
 
     /* 4. Reply method signature (tag 0x70) */
-    const char *replysig = nsxpc_reply_signature(replysig_or_sel);
     size_t sig_len = ns_strlen(replysig);
-    if (sig_len < 15) {
-        if (off + 1 + sig_len > max_buf_len) return XW_ERR_NOSPACE;
-        out_buf[off++] = (uint8_t)(NSXPC_TAG_SELECTOR | sig_len);
+    if (native) {
+        int rc = ns_native_text(out_buf, max_buf_len, &off, replysig, 0);
+        if (rc) return rc;
     } else {
-        if (off + 3 + sig_len > max_buf_len) return XW_ERR_NOSPACE;
-        out_buf[off++] = NSXPC_TAG_SELECTOR | 0x0f;
-        out_buf[off++] = NSXPC_TAG_INT | 0x01;
-        out_buf[off++] = (uint8_t)sig_len;
+        if (sig_len > 255 || max_buf_len - off < sig_len + (sig_len < 15 ? 1 : 3)) return XW_ERR_NOSPACE;
+        out_buf[off++] = NSXPC_TAG_SELECTOR | (sig_len < 15 ? sig_len : 15);
+        if (sig_len >= 15) {
+            out_buf[off++] = NSXPC_TAG_INT | 0x01;
+            out_buf[off++] = (uint8_t)sig_len;
+        }
+        ns_memcpy(out_buf + off, replysig, sig_len);
+        off += (uint32_t)sig_len;
     }
-    ns_memcpy(out_buf + off, replysig, sig_len);
-    off += (uint32_t)sig_len;
 
     /* 5. Reply arguments array container */
     if (off + 9 > max_buf_len) return XW_ERR_NOSPACE;
-    out_buf[off++] = NSXPC_TAG_ARRAY | 0x01; /* count = 1 */
+    out_buf[off++] = native ? NSXPC_TAG_ARRAY : (NSXPC_TAG_ARRAY | 0x01);
     uint32_t arr_end_pos = off;
     off += 8; /* placeholder */
 
     /* 6. Argument 0 (the answer) */
+    uint32_t dict_end = 0, objects_end = 0;
+    if (ans && native && !ns_strcmp(replysig, "v16@?0@\"NSDictionary\"8")) {
+        int rc = ns_answer_dict_start(out_buf, max_buf_len, &off, &dict_end, &objects_end);
+        if (rc) return rc;
+    }
     if (ans == NULL) {
         if (off + 1 > max_buf_len) return XW_ERR_NOSPACE;
         out_buf[off++] = NSXPC_TAG_NIL;
@@ -437,7 +533,8 @@ int nsxpc_encode_reply(const char *replysig_or_sel, const mg_answer_t *ans,
             out_buf[off++] = ans->b ? NSXPC_TAG_BOOL_TRUE : NSXPC_TAG_BOOL_FALSE;
             break;
         case MG_ANS_STRING:
-            r = ns_append_str(out_buf, max_buf_len, &off, ans->s);
+            r = native ? ns_native_text(out_buf, max_buf_len, &off, ans->s, 1) :
+                         ns_append_str(out_buf, max_buf_len, &off, ans->s);
             if (r != 0) return r;
             break;
         case MG_ANS_INT:
@@ -455,11 +552,12 @@ int nsxpc_encode_reply(const char *replysig_or_sel, const mg_answer_t *ans,
             }
             break;
         case MG_ANS_DATA:
+            if (ans->data_len > 65535 || (ans->data_len && !ans->data)) return XW_ERR_BAD_TYPE;
             if (ans->data_len < 15) {
                 if (off + 1 + ans->data_len > max_buf_len) return XW_ERR_NOSPACE;
                 out_buf[off++] = (uint8_t)(NSXPC_TAG_DATA | ans->data_len);
             } else {
-                if (off + 3 + ans->data_len > max_buf_len) return XW_ERR_NOSPACE;
+                if (max_buf_len - off < (ans->data_len <= 255 ? 3u : 4u) + ans->data_len) return XW_ERR_NOSPACE;
                 out_buf[off++] = NSXPC_TAG_DATA | 0x0f;
                 if (ans->data_len <= 0xff) {
                     out_buf[off++] = NSXPC_TAG_INT | 0x01;
@@ -476,6 +574,7 @@ int nsxpc_encode_reply(const char *replysig_or_sel, const mg_answer_t *ans,
             }
             break;
         case MG_ANS_STRING_ARRAY:
+            if (native) return XW_ERR_BAD_TYPE; /* requires an NSArray keyed archive */
             if (ans->count < 15) {
                 if (off + 9 > max_buf_len) return XW_ERR_NOSPACE;
                 out_buf[off++] = (uint8_t)(NSXPC_TAG_ARRAY | ans->count);
@@ -496,6 +595,7 @@ int nsxpc_encode_reply(const char *replysig_or_sel, const mg_answer_t *ans,
             }
             break;
         case MG_ANS_INT_ARRAY:
+            if (native) return XW_ERR_BAD_TYPE;
             if (ans->count < 15) {
                 if (off + 9 > max_buf_len) return XW_ERR_NOSPACE;
                 out_buf[off++] = (uint8_t)(NSXPC_TAG_ARRAY | ans->count);
@@ -516,6 +616,7 @@ int nsxpc_encode_reply(const char *replysig_or_sel, const mg_answer_t *ans,
             }
             break;
         case MG_ANS_ARTWORK_DICT:
+            if (native) return XW_ERR_BAD_TYPE;
             r = ns_append_artwork_dict(out_buf, max_buf_len, &off);
             if (r != 0) return r;
             break;
@@ -525,6 +626,10 @@ int nsxpc_encode_reply(const char *replysig_or_sel, const mg_answer_t *ans,
     }
 
     /* 7. Finalize container end offsets */
+    if (dict_end) {
+        ns_write_u64_le(out_buf + objects_end, off - 1u);
+        ns_write_u64_le(out_buf + dict_end, off - 1u);
+    }
     ns_write_u64_le(out_buf + arr_end_pos, (uint64_t)(off - 1));
     ns_write_u64_le(out_buf + container_end_pos, (uint64_t)(off - 1));
 

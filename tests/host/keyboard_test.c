@@ -12,7 +12,7 @@
  *      show/hide requests with traits, keyboard notifications
  *   5. insertText: ordering, multi-byte and emoji commits, invalid
  *      input rejected, no-responder drop counting
- *   6. Marked text then commit (unmark commits marked text first),
+ *   6. Marked text then commit (final text replaces the composition),
  *      plain-UIKeyInput fallback to direct commit
  *   7. deleteBackward: order, empty-buffer no-op, hasText early stop
  *   8. Hardware keys: DEL / ENTER / TAB / BACK / arrows / key-up
@@ -368,6 +368,9 @@ static void *mock_objc_msgSend(void *obj, void *sel, void *arg1, void *arg2, voi
             fake_nsstring_t *s = (fake_nsstring_t *)arg1;
             view_log(v, "insertText:", s ? s->buf : "");
             if (s && v->text_len + s->len < sizeof(v->text)) {
+                /* UITextInput replaces the active marked range on insertion. */
+                v->marked_len = 0;
+                v->marked[0] = '\0';
                 memcpy(v->text + v->text_len, s->buf, s->len);
                 v->text_len += s->len;
                 v->text[v->text_len] = '\0';
@@ -518,6 +521,163 @@ static uint8_t call_hook(void *imp, void *self) {
     return fn(self, &g_sel_become);
 }
 
+/* UIKit owns the view tree and coordinate conversion. Model an inset
+ * keyboard window, including its full-screen transparent area above keys. */
+typedef struct { double x, y; } mock_point_t;
+static char base_window, effects_window, automatic, impl, field, key, overlay, touch, scene, other_scene, screen;
+/* UITextEffectsWindow > container > UIInputSetHostView > {automatic > key, accessory} */
+static char container, host, accessory, host_class;
+static void *active_keyboard, *keyboard_window, *target_scene, *hit_view, *began_window;
+static void *responder_window, *target_screen;
+static int window_hidden, convert_available, hit_count, class_lookups;
+static const char *local_touch_env;
+
+static mock_point_t local_convert(void *win, void *cmd, mock_point_t p, void *base) {
+    CHECK(win == &effects_window && base == &base_window);
+    CHECK(strcmp(cmd, "convertPoint:fromWindow:") == 0);
+    return (mock_point_t){p.x - 8.0, p.y - 200.0};
+}
+
+static void *local_hit(void *win, void *cmd, mock_point_t p, void *event) {
+    CHECK(win == &effects_window && !event && strcmp(cmd, "hitTest:withEvent:") == 0);
+    CHECK(p.x == 30.5 && p.y == 46.0);
+    hit_count++;
+    return hit_view;
+}
+
+static void *local_class(const char *name) {
+    class_lookups++;
+    CHECK(!strcmp(name, "UIKeyboardAutomatic") || !strcmp(name, "UIKeyboardImpl") ||
+          !strcmp(name, "UIInputSetHostView"));
+    return !strcmp(name, "UIInputSetHostView") ? (void *)&host_class : (void *)name;
+}
+
+static void *local_sel(const char *name) { return (void *)name; }
+
+static void *local_send(void *obj, const char *cmd, void *arg) {
+    if (!strcmp(cmd, "respondsToSelector:")) {
+        return (void *)(uintptr_t)(strcmp(arg, "convertPoint:fromWindow:") != 0 || convert_available);
+    }
+    if (!strcmp(cmd, "activeInstance")) return !strcmp(obj, "UIKeyboardImpl") ? &impl : active_keyboard;
+    if (!strcmp(cmd, "delegateAsResponder")) return &field;
+    if (!strcmp(cmd, "_responderWindow")) return responder_window;
+    if (!strcmp(cmd, "screen")) return obj == &base_window ? &screen : target_screen;
+    if (!strcmp(cmd, "window")) return obj == &touch ? began_window : keyboard_window;
+    if (!strcmp(cmd, "isHidden")) return (void *)(uintptr_t)window_hidden;
+    if (!strcmp(cmd, "windowScene")) return obj == &base_window ? &scene : target_scene;
+    if (!strcmp(cmd, "methodForSelector:")) {
+        if (!strcmp(arg, "convertPoint:fromWindow:")) return (void *)local_convert;
+        if (!strcmp(arg, "hitTest:withEvent:")) return (void *)local_hit;
+    }
+    if (!strcmp(cmd, "superview")) {
+        if (obj == &automatic || obj == &accessory) return &host;
+        if (obj == &key) return &automatic;
+        if (obj == &host) return &container;
+        return NULL;
+    }
+    if (!strcmp(cmd, "isKindOfClass:")) {
+        CHECK(arg == &host_class);
+        return (void *)(uintptr_t)(obj == &host);
+    }
+    if (!strcmp(cmd, "isDescendantOfView:")) {
+        void *v = obj;
+        if (v == arg) return (void *)1;
+        while ((v = local_send(v, "superview", NULL))) {
+            if (v == arg) return (void *)1;
+        }
+        return NULL;
+    }
+    CHECK(0); /* in particular, no +sharedInstance or other creating getter */
+    return NULL;
+}
+
+static void *local_dlsym(const char *name) {
+    if (!strcmp(name, "objc_getClass")) return (void *)local_class;
+    if (!strcmp(name, "sel_registerName")) return (void *)local_sel;
+    if (!strcmp(name, "objc_msgSend")) return (void *)local_send;
+    return mock_dlsym(name);
+}
+
+static const char *local_getenv(const char *name) {
+    return !strcmp(name, "IOSWINE_KEYBOARD_LOCAL_TOUCH") ? local_touch_env : NULL;
+}
+
+static void check_local_target(void *continuation, void *wanted_window, void *wanted_view) {
+    void *win = &base_window;
+    double x = 38.5, y = 246.0;
+    CHECK(keyboard_local_hit_test(&win, &x, &y, continuation) == wanted_view);
+    CHECK(win == wanted_window);
+    CHECK(x == (win == &base_window ? 38.5 : 30.5));
+    CHECK(y == (win == &base_window ? 246.0 : 46.0));
+}
+
+static void test_local_keyboard(void) {
+    static const keyboard_test_ops_t ops = {
+        .dlsym_default = local_dlsym, .getenv_fn = local_getenv,
+        .log_fn = mock_log, .send_keyboard_fn = mock_send_keyboard,
+    };
+    reset_fixture();
+    keyboard_test_configure(&ops);
+    local_touch_env = "01";
+    keyboard_init();
+    check_local_target(NULL, &base_window, NULL);
+    CHECK(!keyboard_local_window() && class_lookups == 0);
+
+    local_touch_env = "1";
+    keyboard_init();
+    check_local_target(NULL, &base_window, NULL); /* no automatic keyboard yet */
+    active_keyboard = &automatic;
+    check_local_target(NULL, &base_window, NULL); /* detached */
+    keyboard_window = &effects_window;
+    window_hidden = 1;
+    CHECK(!keyboard_local_window());
+    check_local_target(NULL, &base_window, NULL);
+    window_hidden = 0;
+    CHECK(keyboard_local_window() == &effects_window);
+    target_scene = &other_scene;
+    check_local_target(NULL, &base_window, NULL);
+    target_scene = &scene;
+    check_local_target(NULL, &base_window, NULL); /* no point conversion */
+    CHECK(hit_count == 0);
+    convert_available = 1;
+    hit_view = NULL;
+    check_local_target(NULL, &base_window, NULL);
+    hit_view = &overlay;
+    check_local_target(NULL, &base_window, NULL);
+    hit_view = &key;
+    check_local_target(NULL, &effects_window, &key);
+    hit_view = &automatic;
+    check_local_target(NULL, &effects_window, &automatic);
+    /* review-input Rank 6: the input accessory / QuickType bar beside the
+     * keyboard is the keyboard window's; the host and its container pass. */
+    hit_view = &accessory;
+    check_local_target(NULL, &effects_window, &accessory);
+    hit_view = &host;
+    check_local_target(NULL, &base_window, NULL);
+    hit_view = &container;
+    check_local_target(NULL, &base_window, NULL);
+    hit_view = &automatic;
+
+    target_scene = &other_scene;
+    responder_window = &base_window;
+    check_local_target(NULL, &base_window, NULL); /* another display */
+    target_screen = &screen;
+    check_local_target(NULL, &effects_window, &automatic); /* dedicated scene, same input delegate */
+    responder_window = NULL;
+    check_local_target(NULL, &base_window, NULL);
+
+    /* A move/up uses the window of this pointer's UITouch even after
+     * the keyboard changes. A drag that began in the app stays there. */
+    active_keyboard = NULL;
+    window_hidden = 1;
+    began_window = &effects_window;
+    check_local_target(&touch, &effects_window, NULL);
+    began_window = &base_window;
+    check_local_target(&touch, &base_window, NULL);
+    CHECK(hit_count == 8 && g_hook_become_imp == NULL && g_kb_req_count == 0);
+    reset_fixture();
+}
+
 /* ------------------------------------------------------------------ */
 /* Tests                                                              */
 /* ------------------------------------------------------------------ */
@@ -529,6 +689,7 @@ static uint32_t rng_next(void) {
 }
 
 int main(void) {
+    test_local_keyboard();
     /* 1. UTF-8 validation */
     CHECK(keyboard_validate_utf8("hello", 5) == 5);
     CHECK(keyboard_validate_utf8("caf\xc3\xa9", 5) == 4); /* e-acute, 2 bytes */
@@ -669,25 +830,41 @@ int main(void) {
     }
 
     /* 6. Marked text then commit; plain-UIKeyInput fallback */
+    const char composing[] = "e\xcc\x81" "\xf0\x9f\x87\xad\xf0\x9f\x87\xba"; /* e + acute, flag HU */
     reset_fixture();
     keyboard_init();
+    g_fake_textfield.secure = 1;
     keyboard_note_first_responder(&g_fake_textfield);
+    CHECK((g_last_kb_traits & KB_TRAIT_SECURE) != 0);
     CHECK(keyboard_set_marked_text("ka", 2) == 2);
     CHECK(keyboard_test_marked_active() == 1);
     CHECK(strcmp(g_fake_textfield.marked, "ka") == 0);
     CHECK(g_fake_textfield.text_len == 0); /* marked is not committed yet */
     CHECK(strcmp(g_fake_textfield.call_log[0], "setMarkedText:") == 0);
+    CHECK(strcmp(g_fake_textfield.call_text[0], "range={2,0}") == 0);
+    /* A replacement mark: 11 UTF-8 bytes, four scalars, six UTF-16 units. */
+    CHECK(keyboard_set_marked_text(composing, sizeof(composing) - 1) == 4);
+    CHECK(strcmp(g_fake_textfield.call_text[1], "range={6,0}") == 0);
+    CHECK(keyboard_set_marked_text(composing, sizeof(composing) - 2) == -1); /* truncated flag */
+    CHECK(keyboard_set_marked_text("a\0b", 3) == -1);
+    CHECK(keyboard_set_marked_text("", 0) == -1); /* no empty-mark cancel on the wire */
+    CHECK(g_fake_textfield.call_count == 2 && keyboard_test_marked_active());
+    CHECK(strcmp(g_fake_textfield.marked, composing) == 0);
     CHECK(keyboard_commit_text("kana", 4) == 4);
     CHECK(keyboard_test_marked_active() == 0);
-    CHECK(strcmp(g_fake_textfield.text, "kakana") == 0); /* unmark commits "ka", then "kana" */
+    CHECK(strcmp(g_fake_textfield.text, "kana") == 0);
+    CHECK(g_fake_textfield.marked_len == 0);
     CHECK(keyboard_unmark_text() == 0); /* nothing marked: no-op */
+    CHECK(g_fake_textfield.call_count == 3);
+    CHECK(strcmp(g_fake_textfield.call_log[2], "insertText:") == 0);
     /* Plain UIKeyInput only: marked falls back to direct commit. */
     g_fake_textfield.supports_marked = 0;
     g_fake_textfield.text_len = 0;
     g_fake_textfield.text[0] = '\0';
-    CHECK(keyboard_set_marked_text("ab", 2) == 2);
-    CHECK(strcmp(g_fake_textfield.text, "ab") == 0);
+    CHECK(keyboard_set_marked_text(composing, sizeof(composing) - 1) == 4);
+    CHECK(strcmp(g_fake_textfield.text, composing) == 0);
     CHECK(keyboard_test_marked_active() == 0);
+    CHECK(strstr(g_log_buf, composing) == NULL);
     g_fake_textfield.supports_marked = 1;
 
     /* 7. deleteBackward */
@@ -776,21 +953,23 @@ int main(void) {
         CHECK(keyboard_handle_event(&ev) == 0);
         CHECK(strcmp(g_fake_textfield.text, "hi") == 0);
         ev.u.text.kind = ISWS_TEXT_MARKED;
-        ev.u.text.count = 1;
-        ev.u.text.utf8 = (const uint8_t *)"x";
-        ev.u.text.utf8_len = 1;
+        ev.u.text.count = 4;
+        ev.u.text.utf8 = (const uint8_t *)"\xf0\x9f\x98\x80";
+        ev.u.text.utf8_len = 4;
         CHECK(keyboard_handle_event(&ev) == 0);
         CHECK(keyboard_test_marked_active() == 1);
+        CHECK(strcmp(g_fake_textfield.call_text[1], "range={2,0}") == 0);
         ev.u.text.kind = ISWS_TEXT_UNMARK;
         ev.u.text.count = 0;
         ev.u.text.utf8 = NULL;
         ev.u.text.utf8_len = 0;
         CHECK(keyboard_handle_event(&ev) == 0);
         CHECK(keyboard_test_marked_active() == 0);
+        CHECK(strcmp(g_fake_textfield.text, "hi\xf0\x9f\x98\x80") == 0);
         ev.u.text.kind = ISWS_TEXT_DELETE;
         ev.u.text.count = 1;
         CHECK(keyboard_handle_event(&ev) == 0);
-        CHECK(strcmp(g_fake_textfield.text, "hi") == 0); /* unmark committed x, delete removed it */
+        CHECK(strcmp(g_fake_textfield.text, "hi") == 0); /* remove the unmarked emoji */
         ev.u.text.kind = 99;
         CHECK(keyboard_handle_event(&ev) == 1);
         ev.kind = PRESENT_EV_KEY;

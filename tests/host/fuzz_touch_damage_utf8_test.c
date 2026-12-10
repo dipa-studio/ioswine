@@ -1,5 +1,5 @@
 /*
- * fuzz_touch_damage_utf8_test.c - Fuzz loops for touch, damage, and UTF-8.
+ * fuzz_touch_damage_utf8_test.c - Fuzz loops for ioswine 019 (lane 07).
  *
  * Drives the REAL protocol.c and the REAL touch.c (TOUCH_HOST_TEST,
  * touch_map_coords only; no ObjC symbols needed) with deterministic
@@ -20,14 +20,14 @@
  *      wire check and must be filtered by the consumer).
  *   4. UTF-8 text input (harness level): the v1 protocol has NO text
  *      payload (isws_key_t carries a keycode only), so keyboard text
- *      needs a new message type. This section validates the
+ *      needs a new message type (lane 06). This section validates the
  *      reference UTF-8 checker a text payload must satisfy: it
  *      accepts valid 1-4 byte sequences (including Hungarian
  *      accented letters), rejects overlong forms, surrogates,
  *      code points above U+10FFFF, truncated sequences, NUL bytes,
  *      and inputs longer than 4096 bytes. 20000 fuzz iterations over
  *      random byte strings plus an explicit edge table. The checker
- *      is test-local; the wire format must match its rules.
+ *      is test-local; lane 06's wire format must match its rules.
  *
  * All fuzzing is deterministic (fixed LCG seed) so failures reproduce.
  * Plain cc + ASan/UBSan on a Linux host. No device, no Apple code.

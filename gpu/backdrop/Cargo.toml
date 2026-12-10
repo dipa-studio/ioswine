@@ -1,0 +1,21 @@
+[package]
+name = "ioswine-backdrop"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "MIT AND GPL-2.0-or-later"
+
+[dependencies]
+ash = { version = "0.38", default-features = false, features = ["std"] }
+libloading = { version = "0.8", optional = true }
+
+[dev-dependencies]
+ash = { version = "0.38", default-features = false, features = ["std", "loaded"] }
+
+[features]
+probe = ["ash/loaded", "dep:libloading"]
+
+[[bin]]
+name = "backdrop-probe"
+path = "probe/main.rs"
+required-features = ["probe"]

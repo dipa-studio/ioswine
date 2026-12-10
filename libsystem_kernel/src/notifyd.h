@@ -1,5 +1,5 @@
 /*
- * notifyd.h: the notifyd MIG server for ioswine.
+ * notifyd.h: the notifyd MIG server for ioswine (task 009, S2).
  *
  * notifyd is the Darwin notification center daemon. It is a MIG
  * server on the Mach service name com.apple.system.notification_center
@@ -8,8 +8,8 @@
  * messages for its port to notifyd_process_msg; this file is the
  * server itself.
  *
- * Sources: the Apple open-source Libnotify drop (notify_ipc.defs,
- * libnotify.c, notifyd.c, notify_internal.h, service.h, notify.conf.iPhone).
+ * Sources: the Apple open-source Libnotify drop (notify_ipc.defs, libnotify.c,
+ * notifyd.c, notify_internal.h, service.h, notify.conf.iPhone).
  * Every claim in the comments is [src:] (verified against that
  * drop) or [guess] (inferred, unconfirmed until the first device
  * trace). Wire strings and protocol numbers live in
@@ -21,7 +21,7 @@
  *   client is registered as PLAIN. That is exactly what the real
  *   server does when nslots == 0, so the client behaviour is
  *   identical from the caller's side.
- * - There is no notifyd_svchost_handler. The standard XPC
+ * - There is no notifyd_svchost_handler. The CONTRACT's XPC
  *   handler contract is replaced by the MIG exception for this
  *   service: the entry point is notifyd_process_msg, and the
  *   service registers with launchd directly from notifyd_init.
@@ -68,11 +68,11 @@
 /* Table sizes. These are the fake's own choices (the real daemon
  * grows its tables dynamically); they are generous for one app
  * process, which is the only client the fake ever serves. */
-#define NOTIFYD_MAX_NAMES 64
-#define NOTIFYD_MAX_CLIENTS 128
+#define NOTIFYD_MAX_NAMES 512
+#define NOTIFYD_MAX_CLIENTS 1024
 #define NOTIFYD_MAX_PROCS 32
-#define NOTIFYD_MAX_GEN_PORTS 64
-#define NOTIFYD_MAX_FILEPORTS 16
+#define NOTIFYD_MAX_GEN_PORTS 512
+#define NOTIFYD_MAX_FILEPORTS 64
 
 /* Longest name the server accepts, including the NUL terminator.
  * [src: notify_ipc.defs] (notify_name = c_string[*:512]). */
@@ -85,8 +85,8 @@
 /* Initialise the service: create its Mach port (via
  * ipc_notifyd_port_create from notifyd-ipc.patch), register the
  * service name with launchd, and pre-seed the name table from
- * notify.conf.iPhone. Called from daemons_init()
- * (after cfprefsd, before MobileGestalt). Idempotent: a
+ * notify.conf.iPhone. Called from daemons_init() in the CONTRACT
+ * order (after cfprefsd, before MobileGestalt). Idempotent: a
  * second call returns KERN_SUCCESS without re-registering.
  * Returns KERN_SUCCESS, or a Mach error code on failure. */
 int notifyd_init(void);
@@ -118,7 +118,7 @@ int notifyd_process_msg(const mach_msg_header_t *msg, uint32_t send_size,
  * The bsd.c fileport_makeport wiring calls this when it creates a
  * fileport; until then the table is empty and unmapped fds are
  * refused silently. Returns 1 on success, 0 when the table is full.
- * This is an internal test hook, not a MIG routine. */
+ * This is a test and integration hook, not a MIG routine. */
 int notifyd_fileport_register(mach_port_name_t port_name, int fd);
 
 /* ------------------------------------------------------------------ */

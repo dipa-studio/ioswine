@@ -1,5 +1,6 @@
 #!/bin/sh
-# build.sh - build and run the ipc-xnu scenario tests.
+# build.sh - build and run the ipc-xnu scenario tests
+# (task 011, Wave 2, Harness-Tests lane).
 #
 # Builds every test in this directory against the chosen ipc.c,
 # plain and under ASan+UBSan, runs each binary, then runs the
@@ -7,17 +8,20 @@
 # any test binary fails or the lock-order check reports a
 # violation.
 #
-#   IPC_SRC=base    (default) use the reference tree ipc.c
-#   IPC_SRC=patched use the patched copy
+#   IPC_SRC=base    (default) use the reference tree ipc.c:
+#                   ~/workspace/ioswine/src-1112b/libsystem_kernel/src/ipc.c
+#   IPC_SRC=patched use the patch lane's copy:
+#                   ~/workspace/ioswine/ipc-xnu/ipc.c
 #
 # Failures against IPC_SRC=base are EXPECTED for the scenarios the
 # patch fixes (notifications hook, TSD[8] staleness, stale
-# descriptor pointer, lock-order cycle). A clean run under IPC_SRC=patched
+# descriptor pointer, lock-order cycle). See RESULTS.md for the
+# expected-before-patch table. A clean run under IPC_SRC=patched
 # means the patch satisfies every scenario.
 #
 # Layout:
 #   harness-tests/  this directory (test_*.c, tsd8_port.*, lock_order.py)
-#   ../harness/     the smoke harness, reused read-only
+#   ../harness/     the Lane C harness, reused read-only
 #                   (linux.h shim, stub headers, hook.{c,h}, stubs.c)
 #   $SRC_DIR        ipc.c / ipc.h / kevent.c / workq.c under test
 #   build/          plain build artifacts (created as needed)

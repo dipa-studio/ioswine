@@ -1,7 +1,7 @@
-# ipc.c host harness
+# ipc.c host harness (task 011, Wave 1, Lane C)
 
 Runs `libsystem_kernel/src/ipc.c` (the copy at `../ipc.c`) on the
-Linux host with plain cc, so scenario tests can exercise
+Linux host with plain cc, so the Wave 2 scenario tests can exercise
 Mach IPC without the device. ipc.c itself is compiled unmodified;
 everything host-specific lives in this directory.
 
@@ -55,7 +55,7 @@ ASan+UBSan (verified 5 runs each, plus a clean rebuild):
   requested time (measured 100 ms for a 100 ms timeout) instead of
   hanging.
 
-## How to add a new scenario test
+## How to add a new scenario test (Wave 2)
 
 1. Add a `test_<name>(void)` function in `harness_smoke.c` (or a
    new `*_test.c` file; if you add a file, add it to `HARNESS_SRCS`
@@ -117,7 +117,7 @@ the freestanding dylib.
   sends to kobject ports (bootstrap 0x203, BKS display, service
   ports, IOKit ports) succeed in the harness but produce no reply.
   Do not wait on a reply port for one of those sends without a
-  timeout. Service tests replace these stubs with the real
+  timeout. Wave 2 service tests replace these stubs with the real
   dispatch files (launchd.c, bks.c, svchost.c, iokit.c) or with
   richer scripted stubs.
 - `mach_absolute_time`: `CLOCK_MONOTONIC` nanoseconds. Paired
@@ -149,23 +149,24 @@ in this directory:
 ipc.c does NOT reference kevent.c or workq.c at all: the only
 coupling point is `g_enqueue_hook`, which this harness installs
 directly with `ipc_set_enqueue_hook`. No kevent/workq stubs are
-needed here. (The lock-order checker in harness-tests uses the
-real kevent.c/workq.c pieces.)
+needed for Wave 1. (Wave 2's lock-order checker will need the
+real kevent.c/workq.c pieces; that is the patch lane's work, not
+this harness's.)
 
 ## Required changes to ipc.c: none
 
 ipc.c as it stands in this work dir compiles and runs on the host
-with no source change. No change is needed
+with no source change. No change is needed from the patch lane
 for the harness to work.
 
-Two things to know about:
+Two things the patch lane should know about:
 
 - `ipc_port_get_name_for_recv` (ipc.c:481) is static and currently
   unused, so compiling ipc.c with `-Wall` prints one
   `-Wunused-function` warning. `build.sh` therefore builds ipc.c
   with `-Wall -Wextra` but WITHOUT `-Werror`; the harness's own
-  files are built with `-Werror`. If that
-  function is removed or used, the warning goes away.
+  files are built with `-Werror`. If the patch lane removes that
+  function or starts using it, the warning goes away.
 - The harness compiles with `-std=c99
   -D_POSIX_C_SOURCE=200809L`. Do not switch the harness to
   `-std=gnu99`: the point is to prove ipc.c builds in the same
@@ -182,12 +183,13 @@ every enqueue; `mach_vm_allocate`/`mach_vm_deallocate` back the
 OOL path; `ipc_port_names` allocates its buffers through the
 stub (not exercised by the smoke test).
 
-Out of scope for this smoke harness: kobject dispatch
+Does not work (out of scope for Wave 1): kobject dispatch
 (launchd, BKS, svchost, IOKit) is stubbed and produces no reply;
-no kevent/workq integration in this directory; full scenario tests
-(notifications, MOVE_RECEIVE, port name reuse, special reply port,
-MACH_RCV_TOO_LARGE, sync send+wait) live in harness-tests/;
-no device testing (this is a host harness by design).
+no kevent/workq integration, so no lock-order checking yet; no
+scenario tests beyond the smoke test (notifications, MOVE_RECEIVE,
+port name reuse, special reply port, MACH_RCV_TOO_LARGE, sync
+send+wait are Wave 2); no device testing (this is a host harness
+by design).
 
 ## Layout note
 

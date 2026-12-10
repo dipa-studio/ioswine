@@ -14,6 +14,7 @@
 #include <stdint.h>
 
 #define WINDOW_FORMAT_RGBA_8888 1
+#define ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT 0
 
 typedef struct ANativeWindow ANativeWindow;
 typedef struct ANativeWindow_Buffer ANativeWindow_Buffer;
@@ -47,7 +48,7 @@ int32_t ANativeWindow_setBuffersGeometry(ANativeWindow *window, int32_t width,
                                          int32_t height, int32_t format);
 int32_t ANativeWindow_lock(ANativeWindow *window, ANativeWindow_Buffer *outBuffer,
                            void *inOutDirtyBounds);
-void ANativeWindow_unlockAndPost(ANativeWindow *window);
+int32_t ANativeWindow_unlockAndPost(ANativeWindow *window);
 void ANativeWindow_acquire(ANativeWindow *window);
 void ANativeWindow_release(ANativeWindow *window);
 

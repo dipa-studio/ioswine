@@ -14,7 +14,7 @@
  * This file is host-only build scaffolding. It must come FIRST on
  * the -I path so it shadows the target linux.h; see build.sh. The
  * target linux.h is never on the include path for the harness.
- * Pattern follows tests/host/host-shim/linux.h, extended
+ * Pattern follows tests/host/host-shim/linux.h (task 004), extended
  * with mmap/munmap which ipc.c needs for its large-message fallback.
  *
  * No em dashes are used in this file.

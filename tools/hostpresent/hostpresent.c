@@ -7,7 +7,12 @@
  * in memory, and exposes a control FIFO accepting:
  *   tap X Y
  *   swipe X1 Y1 X2 Y2 MS
- *   shot
+ *   visibility started | visibility stopped   (replayed to subscribed clients)
+ *   focus gained | focus lost                (input focus only)
+ *   text marked HEX | text commit HEX | text unmark  (HOSTPRESENT_TEXT=1 only;
+ *       HEX is 1..256 bytes of strict UTF-8, two hex digits per byte, no NUL)
+ *   shot [path]  (PNG tEXt key ioswine.present = session_id:frame_id;
+ *                 session IDs start at 1 for each hostpresent instance)
  *
  * Touch commands go through touch_input.c (ti_mapper_feed) so emitted TOUCH
  * messages match server.c ti_send_touch in the 1440x3200 window space.
@@ -15,10 +20,13 @@
 #define _GNU_SOURCE
 #include "hostpresent.h"
 #include "protocol.h"
+#include "visibility_socket.h"
 #include "touch_input.h"
 
 #include <errno.h>
 #include <fcntl.h>
+#include <iconv.h>
+#include <inttypes.h>
 #include <math.h>
 #include <poll.h>
 #include <pthread.h>
@@ -41,11 +49,20 @@
 #define DEFAULT_WIN_W    1440u
 #define DEFAULT_WIN_H    3200u
 #define DEFAULT_VSYNC_HZ 60u
+#define HP_HAPTIC_RING   64u
+#define HP_TEXT_MAX      256u
 
 struct hostpresent_ctx {
     char socket_name[108];
     char ctl_path[512];
     char out_path[512];
+    char haptic_log_path[512];
+    int disable_haptics;
+    bool allow_text;
+    bool allow_docpicker;
+    bool allow_safari;
+    bool allow_auth;
+    uint32_t ready_flags;
     uint32_t win_w;
     uint32_t win_h;
     uint32_t vsync_hz;
@@ -67,29 +84,48 @@ struct hostpresent_ctx {
     /* Lock order: lock -> send_lock (never acquire lock under send_lock). */
     pthread_mutex_t lock;
     pthread_mutex_t send_lock;
+    isws_visibility_t visibility; /* send_lock; retained across connections */
+    isws_visibility_peer_t visibility_peer;
     pthread_cond_t clients_done_cv;
     pthread_cond_t vsync_cv;
     int vsync_cv_init;
     int active_clients;
 
-    int client_fd;
+    int client_fd; /* change under lock + send_lock */
     int have_hello;
+    uint64_t session_id;
     isws_hello_t hello;
     int memfd;
     uint8_t *mem;
     size_t mem_size;
-    int in_flight[ISWS_NUM_BUFFERS];
 
     uint8_t *last_frame; /* RGBA8888, hello.width * hello.height * 4 */
     uint32_t last_w;
     uint32_t last_h;
     int have_last_frame;
-    uint64_t frames_presented;
-    uint64_t frames_dropped;
+    uint64_t last_frame_id; /* valid only while have_last_frame is set */
 
     isws_info_t mapping;
     int mapping_valid;
     ti_mapper_t mapper;
+
+    /* Headless haptic receive log (076). */
+    uint64_t haptic_total;
+    uint32_t haptic_ring_len;
+    isws_haptic_t haptic_ring[HP_HAPTIC_RING];
+    uint64_t haptic_session[HP_HAPTIC_RING];
+
+    /* Opt-in document picker state (081). */
+    uint64_t docpicker_req_total;
+    isws_docpicker_req_t last_docpicker_req;
+
+    /* Opt-in Safari URL bridge state (081). */
+    uint64_t safari_open_total;
+    isws_safari_open_t last_safari_open;
+
+    /* Opt-in Web Authentication (Auth Tab) bridge state (083). */
+    uint64_t auth_open_total;
+    isws_auth_open_t last_auth_open;
 };
 
 typedef struct {
@@ -195,7 +231,8 @@ static int write_chunk(FILE *fp, const char type[4],
 }
 
 static int write_png_rgba(const char *path, const uint8_t *rgba,
-                          uint32_t w, uint32_t h) {
+                          uint32_t w, uint32_t h, uint64_t session_id,
+                          uint64_t frame_id) {
     if (!path || !rgba || w == 0 || h == 0) return -1;
     if (w > ISWS_MAX_WIDTH || h > ISWS_MAX_HEIGHT) return -1;
 
@@ -274,9 +311,16 @@ static int write_png_rgba(const char *path, const uint8_t *rgba,
     ihdr[11] = 0; /* filter */
     ihdr[12] = 0; /* interlace */
 
+    /* PNG tEXt stores keyword NUL value (without a trailing NUL). */
+    char present_text[64];
+    int text_len = snprintf(present_text, sizeof(present_text),
+                            "ioswine.present%c%" PRIu64 ":%" PRIu64,
+                            '\0', session_id, frame_id);
     int err = 0;
     if (fwrite(sig, 1, sizeof(sig), fp) != sizeof(sig)) err = -1;
     if (err == 0 && write_chunk(fp, "IHDR", ihdr, sizeof(ihdr)) != 0) err = -1;
+    if (err == 0 && write_chunk(fp, "tEXt", (const uint8_t *)present_text,
+                                (uint32_t)text_len) != 0) err = -1;
     if (err == 0 && write_chunk(fp, "IDAT", idat, (uint32_t)pos) != 0) err = -1;
     if (err == 0 && write_chunk(fp, "IEND", NULL, 0) != 0) err = -1;
     if (fclose(fp) != 0) err = -1;
@@ -411,10 +455,18 @@ static int read_message(int fd, uint16_t *type, uint16_t *flags,
 /* Session & frame management                                          */
 /* ------------------------------------------------------------------ */
 
+/* Caller holds ctx->lock; the publisher uses send_lock to pin both the
+ * active fd and its subscription until a complete snapshot is written. */
+static void set_client_fd_locked(hostpresent_ctx_t *ctx, int fd) {
+    pthread_mutex_lock(&ctx->send_lock);
+    ctx->client_fd = fd;
+    ctx->visibility_peer = (isws_visibility_peer_t){0};
+    pthread_mutex_unlock(&ctx->send_lock);
+}
+
 /* Detach active session resources without closing the client socket fd
  * (each client_thread owns and closes its own fd). Caller holds ctx->lock.
- * Synchronizes with send_lock after clearing client_fd so no concurrent
- * send_msg_locked can still be using the fd once client_thread closes it. */
+ * Shutdown wakes a blocked writer before we take send_lock to clear the fd. */
 static void detach_session_locked(hostpresent_ctx_t *ctx) {
     if (ctx->mem) {
         munmap(ctx->mem, ctx->mem_size);
@@ -426,11 +478,8 @@ static void detach_session_locked(hostpresent_ctx_t *ctx) {
         ctx->memfd = -1;
     }
     if (ctx->client_fd >= 0) {
-        int fd = ctx->client_fd;
-        ctx->client_fd = -1;
-        shutdown(fd, SHUT_RDWR);
-        pthread_mutex_lock(&ctx->send_lock);
-        pthread_mutex_unlock(&ctx->send_lock);
+        shutdown(ctx->client_fd, SHUT_RDWR);
+        set_client_fd_locked(ctx, -1);
     }
     free(ctx->last_frame);
     ctx->last_frame = NULL;
@@ -439,7 +488,6 @@ static void detach_session_locked(hostpresent_ctx_t *ctx) {
     ctx->have_last_frame = 0;
     ctx->have_hello = 0;
     ctx->mapping_valid = 0;
-    memset(ctx->in_flight, 0, sizeof(ctx->in_flight));
     ti_mapper_reset(&ctx->mapper);
 }
 
@@ -488,21 +536,11 @@ static void *vsync_thread(void *arg) {
     return NULL;
 }
 
-static void copy_present_to_last_frame(hostpresent_ctx_t *ctx,
-                                       const isws_present_t *p) {
-    isws_hello_t hello;
-    const uint8_t *mem;
-    uint8_t *dst;
-    pthread_mutex_lock(&ctx->lock);
-    if (!ctx->have_hello || !ctx->mem || !ctx->last_frame) {
-        pthread_mutex_unlock(&ctx->lock);
-        return;
-    }
-    hello = ctx->hello;
-    mem = ctx->mem;
-    dst = ctx->last_frame;
-
-    const uint8_t *src = mem + (size_t)p->buffer_index * hello.stride * hello.height;
+static void copy_present_to_last_frame_locked(hostpresent_ctx_t *ctx,
+                                              const isws_present_t *p) {
+    isws_hello_t hello = ctx->hello;
+    uint8_t *dst = ctx->last_frame;
+    const uint8_t *src = ctx->mem + (size_t)p->buffer_index * hello.stride * hello.height;
     isws_rect_t rects[ISWS_MAX_DAMAGE];
     size_t nrects = isws_expand_damage(p, hello.width, hello.height, rects);
     uint32_t src_stride_px = hello.stride / 4u;
@@ -525,8 +563,8 @@ static void copy_present_to_last_frame(hostpresent_ctx_t *ctx,
             }
         }
     }
+    ctx->last_frame_id = p->frame_id;
     ctx->have_last_frame = 1;
-    pthread_mutex_unlock(&ctx->lock);
 }
 
 static void *client_thread(void *arg) {
@@ -631,6 +669,7 @@ static void *client_thread(void *arg) {
                 break;
             }
             ctx->have_hello = 1;
+            uint64_t session_id = ++ctx->session_id;
             ctx->hello = h;
             ctx->memfd = passed_fd;
             ctx->mem = mem;
@@ -639,9 +678,6 @@ static void *client_thread(void *arg) {
             ctx->last_w = h.width;
             ctx->last_h = h.height;
             ctx->have_last_frame = 0;
-            ctx->frames_presented = 0;
-            ctx->frames_dropped = 0;
-            memset(ctx->in_flight, 0, sizeof(ctx->in_flight));
             ctx->mapping = info;
             ctx->mapping_valid = 1;
             ti_mapper_init(&ctx->mapper);
@@ -650,13 +686,13 @@ static void *client_thread(void *arg) {
 
             hello_done = 1;
             fprintf(stderr,
-                    "[hostpresent] client HELLO %ux%u stride=%u -> INFO %ux%u scale=%.2f\n",
+                    "[hostpresent] client HELLO %ux%u stride=%u -> INFO %ux%u scale=%.2f session=%" PRIu64 "\n",
                     h.width, h.height, h.stride, info.screen_w, info.screen_h,
-                    (double)info.scale);
+                    (double)info.scale, session_id);
 
             isws_ready_t r = {
                 .version = ISWS_VERSION,
-                .flags = 0,
+                .flags = ctx->ready_flags,
                 .max_in_flight = ISWS_MAX_IN_FLIGHT
             };
             uint8_t rb[ISWS_READY_PAYLOAD_SIZE];
@@ -676,6 +712,21 @@ static void *client_thread(void *arg) {
             break;
         }
 
+        if (type == ISWS_MSG_SUBSCRIBE_VISIBILITY) {
+            pthread_mutex_lock(&ctx->send_lock);
+            if (ctx->client_fd != fd) {
+                pthread_mutex_unlock(&ctx->send_lock);
+                break;
+            }
+            bool valid = isws_subscribe_visibility(&ctx->visibility_peer, ctx->ready_flags, flags, len) == 0;
+            bool sent = valid && isws_flush_visibility_locked(fd, &ctx->visibility_peer, &ctx->visibility) == 0;
+            pthread_mutex_unlock(&ctx->send_lock);
+            if (!valid)
+                send_error(ctx, fd, ISWS_ERR_BAD_MESSAGE, "invalid visibility subscription");
+            if (!sent) break;
+            continue;
+        }
+
         if (type == ISWS_MSG_PRESENT) {
             isws_present_t p;
             if (isws_decode_present(payload, len, &p) != 0) {
@@ -686,25 +737,14 @@ static void *client_thread(void *arg) {
                 send_error(ctx, fd, ISWS_ERR_BAD_PRESENT, "buffer index out of range");
                 break;
             }
-            int dropped = 0;
+            /* One reader per client: each copy finishes before the next
+             * PRESENT. A replaced reader must never touch its successor's frame. */
             pthread_mutex_lock(&ctx->lock);
-            if (ctx->in_flight[p.buffer_index]) dropped = 1;
-            else ctx->in_flight[p.buffer_index] = 1;
-            pthread_mutex_unlock(&ctx->lock);
-
-            if (dropped) {
-                pthread_mutex_lock(&ctx->lock);
-                ctx->frames_dropped++;
+            if (ctx->client_fd != fd) {
                 pthread_mutex_unlock(&ctx->lock);
-                send_frame_done(ctx, fd, p.frame_id, 1);
-                continue;
+                break;
             }
-
-            copy_present_to_last_frame(ctx, &p);
-
-            pthread_mutex_lock(&ctx->lock);
-            ctx->in_flight[p.buffer_index] = 0;
-            ctx->frames_presented++;
+            copy_present_to_last_frame_locked(ctx, &p);
             pthread_mutex_unlock(&ctx->lock);
 
             send_frame_done(ctx, fd, p.frame_id, 0);
@@ -717,6 +757,108 @@ static void *client_thread(void *arg) {
                 send_error(ctx, fd, ISWS_ERR_BAD_MESSAGE, "bad KEYBOARD payload");
                 break;
             }
+            continue;
+        }
+
+        if (type == ISWS_MSG_HAPTIC && !ctx->disable_haptics) {
+            isws_haptic_t h;
+            if (isws_decode_haptic(payload, len, &h) != 0) {
+                send_error(ctx, fd, ISWS_ERR_BAD_MESSAGE, "bad HAPTIC payload");
+                break;
+            }
+            uint64_t sid = 0;
+            char log_path[512];
+            log_path[0] = '\0';
+            pthread_mutex_lock(&ctx->lock);
+            if (ctx->client_fd == fd) {
+                sid = ctx->session_id;
+                uint32_t slot = (uint32_t)(ctx->haptic_total % HP_HAPTIC_RING);
+                ctx->haptic_ring[slot] = h;
+                ctx->haptic_session[slot] = sid;
+                ctx->haptic_total++;
+                if (ctx->haptic_ring_len < HP_HAPTIC_RING) ctx->haptic_ring_len++;
+                snprintf(log_path, sizeof(log_path), "%s", ctx->haptic_log_path);
+            }
+            pthread_mutex_unlock(&ctx->lock);
+            fprintf(stderr,
+                    "[hostpresent] haptic session=%" PRIu64 " seq=%u effect=%u requested=%u source=%u flags=0x%x intensity=%.3f duration_ms=%u ts_ns=%" PRId64 "\n",
+                    sid, h.seq, (unsigned)h.effect, (unsigned)h.requested_effect,
+                    (unsigned)h.source, (unsigned)h.flags, (double)h.intensity,
+                    h.duration_ms, h.timestamp_ns);
+            if (log_path[0] != '\0') {
+                FILE *fp = fopen(log_path, "a");
+                if (fp) {
+                    fprintf(fp,
+                            "session=%" PRIu64 " seq=%u effect=%u requested=%u source=%u flags=0x%x intensity=%.3f duration_ms=%u ts_ns=%" PRId64 "\n",
+                            sid, h.seq, (unsigned)h.effect, (unsigned)h.requested_effect,
+                            (unsigned)h.source, (unsigned)h.flags, (double)h.intensity,
+                            h.duration_ms, h.timestamp_ns);
+                    fclose(fp);
+                }
+            }
+            continue;
+        }
+
+        if (type == ISWS_MSG_DOCPICKER_REQ && ctx->allow_docpicker) {
+            isws_docpicker_req_t req;
+            if (isws_decode_docpicker_req(payload, len, &req) != 0) {
+                send_error(ctx, fd, ISWS_ERR_BAD_MESSAGE, "bad DOCPICKER_REQ payload");
+                break;
+            }
+            pthread_mutex_lock(&ctx->lock);
+            if (ctx->client_fd == fd) {
+                ctx->last_docpicker_req = req;
+                ctx->docpicker_req_total++;
+            }
+            pthread_mutex_unlock(&ctx->lock);
+            fprintf(stderr,
+                    "[hostpresent] docpicker req id=%" PRIu64 " mode=%u flags=0x%x mime=%s\n",
+                    req.request_id, req.mode, req.flags, req.mime_len ? req.mime : "(none)");
+            if (req.mode == ISWS_DOCPICKER_MODE_OPEN) {
+                isws_docpicker_reply_t rep;
+                memset(&rep, 0, sizeof(rep));
+                rep.request_id = req.request_id;
+                rep.status = ISWS_DOCPICKER_STATUS_UNSUPPORTED;
+                uint8_t rb[ISWS_DOCPICKER_REPLY_MAX_SIZE];
+                size_t rn = isws_encode_docpicker_reply(rb, sizeof(rb), &rep);
+                if (rn > 0) send_msg_locked(ctx, fd, ISWS_MSG_DOCPICKER_REPLY, rb, (uint32_t)rn);
+            }
+            continue;
+        }
+
+        if (type == ISWS_MSG_SAFARI_OPEN && ctx->allow_safari) {
+            isws_safari_open_t req;
+            if (flags != 0 || isws_decode_safari_open(payload, len, &req) != 0) {
+                send_error(ctx, fd, ISWS_ERR_BAD_MESSAGE, "bad SAFARI_OPEN payload");
+                break;
+            }
+            pthread_mutex_lock(&ctx->lock);
+            if (ctx->client_fd == fd) {
+                ctx->last_safari_open = req;
+                ctx->safari_open_total++;
+            }
+            pthread_mutex_unlock(&ctx->lock);
+            fprintf(stderr,
+                    "[hostpresent] safari open id=%" PRIu64 " url_len=%u\n",
+                    req.request_id, (unsigned)req.url_len);
+            continue;
+        }
+
+        if (type == ISWS_MSG_AUTH_OPEN && ctx->allow_auth) {
+            isws_auth_open_t req;
+            if (flags != 0 || isws_decode_auth_open(payload, len, &req) != 0) {
+                send_error(ctx, fd, ISWS_ERR_BAD_MESSAGE, "bad AUTH_OPEN payload");
+                break;
+            }
+            pthread_mutex_lock(&ctx->lock);
+            if (ctx->client_fd == fd) {
+                ctx->last_auth_open = req;
+                ctx->auth_open_total++;
+            }
+            pthread_mutex_unlock(&ctx->lock);
+            fprintf(stderr,
+                    "[hostpresent] auth open id=%" PRIu64 " flags=0x%x cb_type=%u url_len=%u\n",
+                    req.request_id, req.flags, (unsigned)req.callback_type, (unsigned)req.url_len);
             continue;
         }
 
@@ -786,11 +928,11 @@ static void *accept_thread(void *arg) {
         if (ctx->client_fd >= 0) {
             detach_session_locked(ctx);
         }
-        ctx->client_fd = fd;
+        set_client_fd_locked(ctx, fd);
         ctx->active_clients++;
         pthread_t th;
         if (pthread_create(&th, NULL, client_thread, ca) != 0) {
-            if (ctx->client_fd == fd) ctx->client_fd = -1;
+            set_client_fd_locked(ctx, -1);
             ctx->active_clients--;
             pthread_cond_broadcast(&ctx->clients_done_cv);
             pthread_mutex_unlock(&ctx->lock);
@@ -879,12 +1021,15 @@ static void cmd_shot(hostpresent_ctx_t *ctx, const char *path) {
     const char *out = (path && path[0]) ? path : ctx->out_path;
     uint8_t *snap = NULL;
     uint32_t w = 0, h = 0;
+    uint64_t session_id = 0, frame_id = 0;
 
     pthread_mutex_lock(&ctx->lock);
     if (ctx->have_last_frame && ctx->last_frame &&
         ctx->last_w > 0 && ctx->last_h > 0) {
         w = ctx->last_w;
         h = ctx->last_h;
+        session_id = ctx->session_id;
+        frame_id = ctx->last_frame_id;
         size_t sz = (size_t)w * (size_t)h * 4u;
         snap = (uint8_t *)malloc(sz);
         if (snap) memcpy(snap, ctx->last_frame, sz);
@@ -895,13 +1040,228 @@ static void cmd_shot(hostpresent_ctx_t *ctx, const char *path) {
         fprintf(stderr, "[hostpresent] shot ignored: no frame yet\n");
         return;
     }
-    if (write_png_rgba(out, snap, w, h) == 0) {
-        fprintf(stderr, "[hostpresent] shot wrote %ux%u -> %s\n", w, h, out);
+    if (write_png_rgba(out, snap, w, h, session_id, frame_id) == 0) {
+        fprintf(stderr, "[hostpresent] shot wrote %ux%u -> %s session=%" PRIu64
+                        " frame_id=%" PRIu64 "\n", w, h, out, session_id, frame_id);
     } else {
         fprintf(stderr, "[hostpresent] shot failed writing %s: %s\n",
                 out, strerror(errno));
     }
     free(snap);
+}
+
+static void cmd_haptics_dump(hostpresent_ctx_t *ctx, const char *path) {
+    const char *out = (path && path[0]) ? path : ctx->haptic_log_path;
+    isws_haptic_t snap[HP_HAPTIC_RING];
+    uint64_t sids[HP_HAPTIC_RING];
+    uint64_t total = 0;
+    uint32_t len = 0;
+
+    pthread_mutex_lock(&ctx->lock);
+    total = ctx->haptic_total;
+    len = ctx->haptic_ring_len;
+    if (len > 0) {
+        uint64_t start = (total >= len) ? (total - len) : 0;
+        for (uint32_t i = 0; i < len; i++) {
+            uint32_t slot = (uint32_t)((start + i) % HP_HAPTIC_RING);
+            snap[i] = ctx->haptic_ring[slot];
+            sids[i] = ctx->haptic_session[slot];
+        }
+    }
+    pthread_mutex_unlock(&ctx->lock);
+
+    if (!out || !out[0]) {
+        fprintf(stderr, "[hostpresent] haptics count=%" PRIu64 "\n", total);
+        return;
+    }
+    char tmp_path[576];
+    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%ld", out, (long)getpid());
+    FILE *fp = fopen(tmp_path, "w");
+    if (!fp) {
+        fprintf(stderr, "[hostpresent] haptics dump failed opening %s: %s\n",
+                out, strerror(errno));
+        return;
+    }
+    fprintf(fp, "count=%" PRIu64 "\n", total);
+    for (uint32_t i = 0; i < len; i++) {
+        fprintf(fp,
+                "session=%" PRIu64 " seq=%u effect=%u requested=%u source=%u flags=0x%x intensity=%.3f duration_ms=%u ts_ns=%" PRId64 "\n",
+                sids[i], snap[i].seq, (unsigned)snap[i].effect,
+                (unsigned)snap[i].requested_effect, (unsigned)snap[i].source,
+                (unsigned)snap[i].flags, (double)snap[i].intensity,
+                snap[i].duration_ms, snap[i].timestamp_ns);
+    }
+    int err = (fclose(fp) != 0) ? -1 : 0;
+    if (err != 0 || rename(tmp_path, out) != 0) {
+        unlink(tmp_path);
+        fprintf(stderr, "[hostpresent] haptics dump failed writing %s: %s\n",
+                out, strerror(errno));
+    } else {
+        fprintf(stderr, "[hostpresent] haptics wrote count=%" PRIu64 " -> %s\n",
+                total, out);
+    }
+}
+
+static void cmd_haptics_reset(hostpresent_ctx_t *ctx) {
+    pthread_mutex_lock(&ctx->lock);
+    ctx->haptic_total = 0;
+    ctx->haptic_ring_len = 0;
+    pthread_mutex_unlock(&ctx->lock);
+    fprintf(stderr, "[hostpresent] haptics reset\n");
+}
+
+static int hex_digit(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static size_t decode_text_hex(const char *hex, uint8_t bytes[HP_TEXT_MAX]) {
+    size_t digits = strlen(hex);
+    if (!digits || digits % 2 || digits > 2 * HP_TEXT_MAX) return 0;
+    size_t len = digits / 2;
+    for (size_t i = 0; i < len; i++) {
+        int hi = hex_digit(hex[2 * i]), lo = hex_digit(hex[2 * i + 1]);
+        if (hi < 0 || lo < 0 || (hi == 0 && lo == 0)) return 0;
+        bytes[i] = (uint8_t)((hi << 4) | lo);
+    }
+    /* Reject incomplete, overlong and non-scalar UTF-8 independent of locale.
+     * The wire carries the original bytes, including whitespace/combining marks. */
+    iconv_t cd = iconv_open("UTF-16LE", "UTF-8");
+    if (cd == (iconv_t)-1) return 0;
+    char scratch[2 * HP_TEXT_MAX], *out = scratch, *in = (char *)bytes;
+    size_t left = len, room = sizeof(scratch);
+    size_t rc = iconv(cd, &in, &left, &out, &room);
+    iconv_close(cd);
+    return rc == 0 && left == 0 ? len : 0;
+}
+
+/* Pin this connection across send; stop/reconnect can still shut it down. */
+static void send_control_msg(hostpresent_ctx_t *ctx, uint16_t type,
+                             const uint8_t *payload, size_t n) {
+    pthread_mutex_lock(&ctx->lock);
+    int fd = ctx->have_hello ? fcntl(ctx->client_fd, F_DUPFD_CLOEXEC, 0) : -1;
+    pthread_mutex_unlock(&ctx->lock);
+    if (fd >= 0) {
+        send_msg_locked(ctx, fd, type, payload, (uint32_t)n);
+        close(fd);
+    }
+}
+
+static void cmd_text(hostpresent_ctx_t *ctx, const char *args) {
+    if (!ctx->allow_text) return;
+    isws_text_t text = { .kind = ISWS_TEXT_UNMARK };
+    uint8_t bytes[HP_TEXT_MAX], payload[ISWS_TEXT_PAYLOAD_MIN + HP_TEXT_MAX];
+    if (strcmp(args, "unmark") != 0) {
+        if (strncmp(args, "marked ", 7) == 0) text.kind = ISWS_TEXT_MARKED;
+        else if (strncmp(args, "commit ", 7) == 0) text.kind = ISWS_TEXT_COMMIT;
+        else return;
+        text.utf8_len = decode_text_hex(args + 7, bytes);
+        if (!text.utf8_len) return;
+        text.count = (uint32_t)text.utf8_len;
+        text.utf8 = bytes;
+    }
+    size_t n = isws_encode_text(payload, sizeof(payload), &text);
+    if (n) send_control_msg(ctx, ISWS_MSG_TEXT, payload, n);
+}
+
+static void cmd_docpicker(hostpresent_ctx_t *ctx, const char *args) {
+    if (!ctx->allow_docpicker) return;
+    isws_docpicker_reply_t rep;
+    memset(&rep, 0, sizeof(rep));
+    unsigned long long rid = 0;
+    char extra = '\0';
+    if (sscanf(args, "cancel %llu %c", &rid, &extra) == 1 && rid != 0) {
+        rep.request_id = (uint64_t)rid;
+        rep.status = ISWS_DOCPICKER_STATUS_CANCELLED;
+    } else if (sscanf(args, "error %llu %c", &rid, &extra) == 1 && rid != 0) {
+        rep.request_id = (uint64_t)rid;
+        rep.status = ISWS_DOCPICKER_STATUS_ERROR;
+    } else if (sscanf(args, "unsupported %llu %c", &rid, &extra) == 1 && rid != 0) {
+        rep.request_id = (uint64_t)rid;
+        rep.status = ISWS_DOCPICKER_STATUS_UNSUPPORTED;
+    } else if (strncmp(args, "ok ", 3) == 0 || strncmp(args, "ok-rw ", 6) == 0) {
+        bool readonly = (strncmp(args, "ok ", 3) == 0);
+        const char *p = args + (readonly ? 3 : 6);
+        char subdir[32];
+        int consumed = 0;
+        if (sscanf(p, "%llu %31s %n", &rid, subdir, &consumed) < 2 || rid == 0 || consumed <= 0)
+            return;
+        const char *leaf = p + consumed;
+        size_t slen = strlen(subdir);
+        size_t llen = strlen(leaf);
+        if (slen != ISWS_DOCPICKER_SUBDIR_LEN || llen == 0 || llen > ISWS_DOCPICKER_MAX_LEAF)
+            return;
+        rep.request_id = (uint64_t)rid;
+        rep.status = ISWS_DOCPICKER_STATUS_OK;
+        rep.flags = readonly ? ISWS_DOCPICKER_REPLY_FLAG_READONLY : 0u;
+        rep.subdir_len = (uint16_t)slen;
+        rep.leaf_len = (uint16_t)llen;
+        memcpy(rep.subdir, subdir, slen + 1);
+        memcpy(rep.leaf, leaf, llen + 1);
+    } else {
+        return;
+    }
+    (void)hostpresent_send_docpicker_reply(ctx, &rep);
+}
+
+static void cmd_safari(hostpresent_ctx_t *ctx, const char *args) {
+    if (!ctx->allow_safari) return;
+    isws_safari_closed_t msg;
+    memset(&msg, 0, sizeof(msg));
+    unsigned long long rid = 0;
+    char extra = '\0';
+    if (sscanf(args, "close %llu %c", &rid, &extra) == 1 && rid != 0) {
+        msg.request_id = (uint64_t)rid;
+        msg.status = ISWS_SAFARI_STATUS_CLOSED;
+    } else if (sscanf(args, "unavailable %llu %c", &rid, &extra) == 1 && rid != 0) {
+        msg.request_id = (uint64_t)rid;
+        msg.status = ISWS_SAFARI_STATUS_UNAVAILABLE;
+    } else if (sscanf(args, "error %llu %c", &rid, &extra) == 1 && rid != 0) {
+        msg.request_id = (uint64_t)rid;
+        msg.status = ISWS_SAFARI_STATUS_ERROR;
+    } else {
+        return;
+    }
+    (void)hostpresent_send_safari_closed(ctx, &msg);
+}
+
+static void cmd_auth(hostpresent_ctx_t *ctx, const char *args) {
+    if (!ctx->allow_auth) return;
+    isws_auth_done_t msg;
+    memset(&msg, 0, sizeof(msg));
+    unsigned long long rid = 0;
+    char extra = '\0';
+    if (strncmp(args, "ok ", 3) == 0) {
+        const char *p = args + 3;
+        while (*p == ' ' || *p == '\t') p++;
+        char *end = NULL;
+        errno = 0;
+        rid = strtoull(p, &end, 10);
+        if (errno != 0 || end == p || rid == 0 || (*end != ' ' && *end != '\t')) return;
+        p = end;
+        while (*p == ' ' || *p == '\t') p++;
+        size_t ulen = strlen(p);
+        if (ulen == 0 || ulen > ISWS_AUTH_MAX_URL) return;
+        msg.request_id = (uint64_t)rid;
+        msg.status = ISWS_AUTH_STATUS_OK;
+        msg.url_len = (uint16_t)ulen;
+        memcpy(msg.url, p, ulen);
+        msg.url[ulen] = '\0';
+    } else if (sscanf(args, "cancel %llu %c", &rid, &extra) == 1 && rid != 0) {
+        msg.request_id = (uint64_t)rid;
+        msg.status = ISWS_AUTH_STATUS_CANCELED;
+    } else if (sscanf(args, "unavailable %llu %c", &rid, &extra) == 1 && rid != 0) {
+        msg.request_id = (uint64_t)rid;
+        msg.status = ISWS_AUTH_STATUS_UNAVAILABLE;
+    } else if (sscanf(args, "error %llu %c", &rid, &extra) == 1 && rid != 0) {
+        msg.request_id = (uint64_t)rid;
+        msg.status = ISWS_AUTH_STATUS_ERROR;
+    } else {
+        return;
+    }
+    (void)hostpresent_send_auth_done(ctx, &msg);
 }
 
 static void ctl_process_line(hostpresent_ctx_t *ctx, char *line) {
@@ -914,12 +1274,66 @@ static void ctl_process_line(hostpresent_ctx_t *ctx, char *line) {
     while (*line == ' ' || *line == '\t') line++;
     if (*line == '\0' || *line == '#') return;
 
+    bool started = strcmp(line, "visibility started") == 0;
+    if (started || strcmp(line, "visibility stopped") == 0) {
+        uint32_t state = started ? ISWS_VISIBILITY_STARTED : ISWS_VISIBILITY_STOPPED;
+        pthread_mutex_lock(&ctx->send_lock);
+        if (isws_set_visibility(&ctx->visibility, state) > 0)
+            isws_flush_visibility_locked(ctx->client_fd, &ctx->visibility_peer, &ctx->visibility);
+        pthread_mutex_unlock(&ctx->send_lock);
+        return;
+    }
+    bool gained = strcmp(line, "focus gained") == 0;
+    if (gained || strcmp(line, "focus lost") == 0) {
+        isws_focus_t focus = {.focused = gained};
+        uint8_t payload[ISWS_FOCUS_PAYLOAD_SIZE];
+        size_t n = isws_encode_focus(payload, sizeof(payload), &focus);
+        send_control_msg(ctx, ISWS_MSG_FOCUS, payload, n);
+        return;
+    }
+    if (strncmp(line, "text ", 5) == 0) {
+        cmd_text(ctx, line + 5);
+        return;
+    }
+    if (strncmp(line, "docpicker ", 10) == 0) {
+        cmd_docpicker(ctx, line + 10);
+        return;
+    }
+    if (strncmp(line, "safari ", 7) == 0) {
+        cmd_safari(ctx, line + 7);
+        return;
+    }
+    if (strncmp(line, "auth ", 5) == 0) {
+        cmd_auth(ctx, line + 5);
+        return;
+    }
+    if (strcmp(line, "haptics-reset") == 0) {
+        cmd_haptics_reset(ctx);
+        return;
+    }
+    if (strcmp(line, "haptics") == 0) {
+        cmd_haptics_dump(ctx, NULL);
+        return;
+    }
+    if (strncmp(line, "haptics", 7) == 0 && (line[7] == ' ' || line[7] == '\t')) {
+        const char *path = line + 7 + strspn(line + 7, " \t");
+        if (strlen(path) >= sizeof(ctx->haptic_log_path)) {
+            fprintf(stderr, "[hostpresent] haptics path too long\n");
+            return;
+        }
+        cmd_haptics_dump(ctx, path);
+        return;
+    }
     if (strcmp(line, "shot") == 0) {
         cmd_shot(ctx, NULL);
         return;
     }
-    char path[480];
-    if (sscanf(line, "shot %479s", path) == 1) {
+    if (strncmp(line, "shot", 4) == 0 && (line[4] == ' ' || line[4] == '\t')) {
+        const char *path = line + 4 + strspn(line + 4, " \t");
+        if (strlen(path) >= sizeof(ctx->out_path)) {
+            fprintf(stderr, "[hostpresent] shot path too long\n");
+            return;
+        }
         cmd_shot(ctx, path);
         return;
     }
@@ -938,13 +1352,14 @@ static void ctl_process_line(hostpresent_ctx_t *ctx, char *line) {
         cmd_swipe(ctx, x1, y1, x2, y2, ms);
         return;
     }
-    fprintf(stderr, "[hostpresent] unknown ctl command: '%s'\n", line);
+    fprintf(stderr, "[hostpresent] unknown ctl command\n");
 }
 
 static void *ctl_thread(void *arg) {
     hostpresent_ctx_t *ctx = (hostpresent_ctx_t *)arg;
     char buf[1024];
     size_t fill = 0;
+    bool discard_line = false;
 
     for (;;) {
         struct pollfd pfds[2];
@@ -972,18 +1387,19 @@ static void *ctl_thread(void *arg) {
             }
             if (n == 0) break;
             fill += (size_t)n;
-            buf[fill] = '\0';
-
             char *start = buf;
             char *nl;
-            while ((nl = strchr(start, '\n')) != NULL) {
+            while ((nl = memchr(start, '\n', (size_t)(buf + fill - start))) != NULL) {
                 *nl = '\0';
-                ctl_process_line(ctx, start);
+                if (!discard_line && !memchr(start, '\0', (size_t)(nl - start)))
+                    ctl_process_line(ctx, start);
+                discard_line = false;
                 start = nl + 1;
             }
             size_t rem = (size_t)(buf + fill - start);
-            if (rem == sizeof(buf) - 1u) {
-                /* Line too long without newline: drop it to avoid stall. */
+            if (rem == sizeof(buf) - 1u || discard_line) {
+                /* Discard through newline; a suffix must not become a command. */
+                discard_line = true;
                 fill = 0;
             } else if (rem > 0) {
                 memmove(buf, start, rem);
@@ -1003,6 +1419,10 @@ static void *ctl_thread(void *arg) {
 hostpresent_ctx_t *hostpresent_start(const hostpresent_cfg_t *cfg) {
     hostpresent_ctx_t *ctx = (hostpresent_ctx_t *)calloc(1, sizeof(*ctx));
     if (!ctx) return NULL;
+    if (isws_init_visibility_epoch(&ctx->visibility) != 0) {
+        free(ctx);
+        return NULL;
+    }
 
     ctx->srv_fd = -1;
     ctx->ctl_rd_fd = -1;
@@ -1018,15 +1438,45 @@ hostpresent_ctx_t *hostpresent_start(const hostpresent_cfg_t *cfg) {
                         ? cfg->ctl_path : DEFAULT_CTL_PATH;
     const char *opath = (cfg && cfg->out_path && cfg->out_path[0])
                         ? cfg->out_path : DEFAULT_OUT_PATH;
+    const char *hpath = (cfg && cfg->haptic_log_path && cfg->haptic_log_path[0])
+                        ? cfg->haptic_log_path : "";
     if (strlen(sname) >= sizeof(ctx->socket_name) ||
         strlen(cpath) >= sizeof(ctx->ctl_path) ||
-        strlen(opath) >= sizeof(ctx->out_path)) {
+        strlen(opath) >= sizeof(ctx->out_path) ||
+        strlen(hpath) >= sizeof(ctx->haptic_log_path)) {
         free(ctx);
         return NULL;
     }
     snprintf(ctx->socket_name, sizeof(ctx->socket_name), "%s", sname);
     snprintf(ctx->ctl_path, sizeof(ctx->ctl_path), "%s", cpath);
     snprintf(ctx->out_path, sizeof(ctx->out_path), "%s", opath);
+    snprintf(ctx->haptic_log_path, sizeof(ctx->haptic_log_path), "%s", hpath);
+    ctx->disable_haptics = (cfg && cfg->disable_haptics) ? 1 : 0;
+    const char *text_env = getenv("HOSTPRESENT_TEXT");
+    ctx->allow_text = text_env && strcmp(text_env, "1") == 0;
+    const char *dp_env = getenv("HOSTPRESENT_DOCPICKER");
+    ctx->allow_docpicker = (cfg && cfg->enable_docpicker) ||
+                           (dp_env && strcmp(dp_env, "1") == 0);
+    const char *safari_env = getenv("HOSTPRESENT_SAFARI");
+    ctx->allow_safari = (cfg && cfg->enable_safari) ||
+                        (safari_env && strcmp(safari_env, "1") == 0);
+    const char *auth_env = getenv("HOSTPRESENT_AUTH");
+    ctx->allow_auth = (cfg && cfg->enable_auth) ||
+                      (auth_env && strcmp(auth_env, "1") == 0);
+    if (!ctx->disable_haptics) { /* legacy peer emulation keeps READY.flags = 0 */
+        uint32_t caps = cfg && cfg->haptic_caps_set ? cfg->haptic_caps : ISWS_READY_HAPTIC_CAPS_MASK;
+        ctx->ready_flags = ISWS_READY_FLAG_VISIBILITY | ISWS_READY_FLAG_HAPTICS |
+                           (caps & ISWS_READY_HAPTIC_CAPS_MASK);
+    }
+    if (ctx->allow_docpicker) {
+        ctx->ready_flags |= ISWS_READY_FLAG_DOCPICKER;
+    }
+    if (ctx->allow_safari) {
+        ctx->ready_flags |= ISWS_READY_FLAG_SAFARI;
+    }
+    if (ctx->allow_auth) {
+        ctx->ready_flags |= ISWS_READY_FLAG_AUTH_TAB;
+    }
     ctx->win_w = (cfg && cfg->win_w > 0) ? cfg->win_w : DEFAULT_WIN_W;
     ctx->win_h = (cfg && cfg->win_h > 0) ? cfg->win_h : DEFAULT_WIN_H;
     ctx->vsync_hz = (cfg && cfg->vsync_hz > 0) ? cfg->vsync_hz : DEFAULT_VSYNC_HZ;
@@ -1175,6 +1625,118 @@ void hostpresent_stop(hostpresent_ctx_t *ctx) {
     free(ctx);
 }
 
+uint64_t hostpresent_haptic_count(hostpresent_ctx_t *ctx) {
+    uint64_t n = 0;
+    if (!ctx) return 0;
+    pthread_mutex_lock(&ctx->lock);
+    n = ctx->haptic_total;
+    pthread_mutex_unlock(&ctx->lock);
+    return n;
+}
+
+int hostpresent_last_haptic(hostpresent_ctx_t *ctx, isws_haptic_t *out) {
+    int have = 0;
+    if (!ctx || !out) return 0;
+    pthread_mutex_lock(&ctx->lock);
+    if (ctx->haptic_total > 0 && ctx->haptic_ring_len > 0) {
+        uint32_t slot = (uint32_t)((ctx->haptic_total - 1u) % HP_HAPTIC_RING);
+        *out = ctx->haptic_ring[slot];
+        have = 1;
+    }
+    pthread_mutex_unlock(&ctx->lock);
+    return have;
+}
+
+uint64_t hostpresent_docpicker_req_count(hostpresent_ctx_t *ctx) {
+    uint64_t n = 0;
+    if (!ctx) return 0;
+    pthread_mutex_lock(&ctx->lock);
+    n = ctx->docpicker_req_total;
+    pthread_mutex_unlock(&ctx->lock);
+    return n;
+}
+
+int hostpresent_last_docpicker_req(hostpresent_ctx_t *ctx, isws_docpicker_req_t *out) {
+    int have = 0;
+    if (!ctx || !out) return 0;
+    pthread_mutex_lock(&ctx->lock);
+    if (ctx->docpicker_req_total > 0) {
+        *out = ctx->last_docpicker_req;
+        have = 1;
+    }
+    pthread_mutex_unlock(&ctx->lock);
+    return have;
+}
+
+int hostpresent_send_docpicker_reply(hostpresent_ctx_t *ctx, const isws_docpicker_reply_t *reply) {
+    if (!ctx || !reply || !ctx->allow_docpicker) return -1;
+    uint8_t payload[ISWS_DOCPICKER_REPLY_MAX_SIZE];
+    size_t n = isws_encode_docpicker_reply(payload, sizeof(payload), reply);
+    if (n == 0) return -1;
+    send_control_msg(ctx, ISWS_MSG_DOCPICKER_REPLY, payload, n);
+    return 0;
+}
+
+uint64_t hostpresent_safari_open_count(hostpresent_ctx_t *ctx) {
+    uint64_t n = 0;
+    if (!ctx) return 0;
+    pthread_mutex_lock(&ctx->lock);
+    n = ctx->safari_open_total;
+    pthread_mutex_unlock(&ctx->lock);
+    return n;
+}
+
+int hostpresent_last_safari_open(hostpresent_ctx_t *ctx, isws_safari_open_t *out) {
+    int have = 0;
+    if (!ctx || !out) return 0;
+    pthread_mutex_lock(&ctx->lock);
+    if (ctx->safari_open_total > 0) {
+        *out = ctx->last_safari_open;
+        have = 1;
+    }
+    pthread_mutex_unlock(&ctx->lock);
+    return have;
+}
+
+int hostpresent_send_safari_closed(hostpresent_ctx_t *ctx, const isws_safari_closed_t *closed) {
+    if (!ctx || !closed || !ctx->allow_safari) return -1;
+    uint8_t payload[ISWS_SAFARI_CLOSED_PAYLOAD_SIZE];
+    size_t n = isws_encode_safari_closed(payload, sizeof(payload), closed);
+    if (n == 0) return -1;
+    send_control_msg(ctx, ISWS_MSG_SAFARI_CLOSED, payload, n);
+    return 0;
+}
+
+uint64_t hostpresent_auth_open_count(hostpresent_ctx_t *ctx) {
+    uint64_t n = 0;
+    if (!ctx) return 0;
+    pthread_mutex_lock(&ctx->lock);
+    n = ctx->auth_open_total;
+    pthread_mutex_unlock(&ctx->lock);
+    return n;
+}
+
+int hostpresent_last_auth_open(hostpresent_ctx_t *ctx, isws_auth_open_t *out) {
+    int have = 0;
+    if (!ctx || !out) return 0;
+    pthread_mutex_lock(&ctx->lock);
+    if (ctx->auth_open_total > 0) {
+        *out = ctx->last_auth_open;
+        have = 1;
+    }
+    pthread_mutex_unlock(&ctx->lock);
+    return have;
+}
+
+int hostpresent_send_auth_done(hostpresent_ctx_t *ctx, const isws_auth_done_t *done) {
+    if (!ctx || !done || !ctx->allow_auth) return -1;
+    uint8_t payload[ISWS_AUTH_DONE_MAX_SIZE];
+    size_t n = isws_encode_auth_done(payload, sizeof(payload), done);
+    if (n == 0) return -1;
+    send_control_msg(ctx, ISWS_MSG_AUTH_DONE, payload, n);
+    return 0;
+}
+
 #ifndef HOSTPRESENT_LIB
 static volatile sig_atomic_t g_quit = 0;
 
@@ -1201,6 +1763,24 @@ int main(int argc, char **argv) {
     cfg.socket_name = getenv("HOSTPRESENT_SOCKET");
     cfg.ctl_path = getenv("HOSTPRESENT_CTL");
     cfg.out_path = getenv("HOSTPRESENT_OUT");
+    cfg.haptic_log_path = getenv("HOSTPRESENT_HAPTIC_LOG");
+    const char *no_hap_env = getenv("HOSTPRESENT_NO_HAPTICS");
+    if (no_hap_env && strcmp(no_hap_env, "1") == 0) {
+        cfg.disable_haptics = 1;
+    }
+    const char *hcaps_env = getenv("HOSTPRESENT_HAPTIC_CAPS");
+    if (hcaps_env && hcaps_env[0]) {
+        char *end = NULL;
+        errno = 0;
+        unsigned long v = strtoul(hcaps_env, &end, 0);
+        if (errno != 0 || end == hcaps_env || *end != '\0' || v > 0xfffffffful) {
+            fprintf(stderr, "[hostpresent] invalid HOSTPRESENT_HAPTIC_CAPS: %s\n",
+                    hcaps_env);
+            return 2;
+        }
+        cfg.haptic_caps_set = 1;
+        cfg.haptic_caps = (uint32_t)v;
+    }
     const char *dir = getenv("HOSTPRESENT_DIR");
     const char *vsync_env = getenv("HOSTPRESENT_VSYNC_HZ");
     if (vsync_env && vsync_env[0]) {
@@ -1233,9 +1813,24 @@ int main(int argc, char **argv) {
                         argv[i]);
                 return 2;
             }
+        } else if (strcmp(argv[i], "--haptic-log") == 0 && i + 1 < argc) {
+            cfg.haptic_log_path = argv[++i];
+        } else if (strcmp(argv[i], "--haptic-caps") == 0 && i + 1 < argc) {
+            char *end = NULL;
+            const char *val = argv[++i];
+            errno = 0;
+            unsigned long v = strtoul(val, &end, 0);
+            if (errno != 0 || end == val || *end != '\0' || v > 0xfffffffful) {
+                fprintf(stderr, "[hostpresent] invalid --haptic-caps: %s\n", val);
+                return 2;
+            }
+            cfg.haptic_caps_set = 1;
+            cfg.haptic_caps = (uint32_t)v;
+        } else if (strcmp(argv[i], "--no-haptics") == 0) {
+            cfg.disable_haptics = 1;
         } else {
             fprintf(stderr,
-                    "usage: %s [-s|--socket name] [--dir dir] [-c|--ctl ctl_fifo] [-o|--out out.png] [--vsync-hz N]\n",
+                    "usage: %s [-s|--socket name] [--dir dir] [-c|--ctl ctl_fifo] [-o|--out out.png] [--vsync-hz N] [--haptic-log path] [--haptic-caps mask] [--no-haptics]\n",
                     argv[0]);
             return 2;
         }

@@ -1,5 +1,5 @@
 /*
- * bsxpc.c: BSXPC coder layer for ioswine.
+ * bsxpc.c: BSXPC coder layer for ioswine (task 004, Part 1).
  *
  * See bsxpc.h for the API, the sources, and the [guess] list. All
  * helpers here are bs_ prefixed. No libc, no unaligned reads.
@@ -693,7 +693,7 @@ int bsxpc_handle_parse(xw_reader *r, const bsxpc_handle_keys *keys,
 }
 
 /* ------------------------------------------------------------------ */
-/* BSXPCServiceConnection message envelope (real keys).     */
+/* BSXPCServiceConnection message envelope (task 014, real keys).     */
 /* ------------------------------------------------------------------ */
 
 /* Zero value for a parsed context that is absent. Static storage
@@ -790,7 +790,7 @@ int bsxpc_message_parse(xw_reader *r, const bsxpc_envelope_keys *keys,
  * dict OPEN for the caller to add result fields at the TOP LEVEL,
  * then close it with ONE xw_dict_end. The reply msgh_id 0x20000000
  * is set by the caller in the Mach header, not by bsxpc. The
- * top-level result shape is [guess] (bsxpc-wire.md open question 2:
+ * top-level result shape is [guess] (the BSXPC wire observations:
  * the exact reply dict is unobserved); bsxpc_context is documented
  * as the handshake dict, not a general result container. Returns
  * XW_OK or a negative XW_ERR_*.

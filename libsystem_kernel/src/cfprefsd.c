@@ -1,5 +1,5 @@
 /*
- * cfprefsd.c: fake CFPreferences daemon (XPC service) for ioswine (S1).
+ * cfprefsd.c: fake CFPreferences daemon (XPC service) for ioswine (task 009, S1).
  *
  * See cfprefsd.h for the design decisions, the operation table and
  * the known limitations.
@@ -18,53 +18,59 @@
 #include "bsxpc.h"
 #include "cfprefs_names.h"
 #include "linux.h"
+#include "lsd.h"
 
-/* ------------------------------------------------------------------ */
-/* File I/O indirection (see cfprefsd.h). Defaults are the plain      */
-/* Darwin names bsd.c provides on target; the host test redirects     */
-/* them with -D to its own translators.                                */
-/* ------------------------------------------------------------------ */
+/* Private daemon descriptors, never registered with guest kqueue. Handlers
+ * run under ipc_lock; guest close takes kq_lock in the opposite order to
+ * EVFILT_MACHPORT registration. Do not enter the guest BSD API here. */
+#define CFP_CREATE_TRUNC (0100 | 01000) /* Linux O_CREAT | O_TRUNC */
+#define CFP_O_RDONLY 0
+#define CFP_O_WRONLY 1
+#define CFP_O_RDWR   2
+#if defined(__aarch64__)
+#define CFP_DIRECTORY 040000
+#define CFP_NOFOLLOW 0100000
+#else /* x86_64 Linux host tests */
+#define CFP_DIRECTORY 0200000
+#define CFP_NOFOLLOW 0400000
+#endif
+static int cfp_openat(int dir, const char *name, int flags, int mode) {
+    return (int)sys4(SYS_openat, dir, name, flags | 02000000 /* O_CLOEXEC */, mode);
+}
 
-#ifndef CFP_OPENAT
-#define CFP_OPENAT openat
-#endif
-#ifndef CFP_READ
-#define CFP_READ read
-#endif
-#ifndef CFP_WRITE
-#define CFP_WRITE write
-#endif
-#ifndef CFP_CLOSE
-#define CFP_CLOSE close
-#endif
-#ifndef CFP_RENAMEAT
-#define CFP_RENAMEAT renameat
-#endif
-#ifndef CFP_FCNTL
-#define CFP_FCNTL fcntl
-#endif
+static int cfp_close(int fd) {
+    return (int)sys1(SYS_close, fd);
+}
 
-extern int CFP_OPENAT(int dirfd, const char *path, int flags, int mode);
-extern long CFP_READ(int fd, void *buf, unsigned long count);
-extern long CFP_WRITE(int fd, const void *buf, unsigned long count);
-extern int CFP_CLOSE(int fd);
-extern int CFP_RENAMEAT(int oldfd, const char *oldpath,
-                        int newfd, const char *newpath);
-extern int CFP_FCNTL(int fd, int cmd, void *arg);
+static long cfp_unlinkat(int dirfd, const char *file) {
+#ifdef SYS_unlinkat
+    return sys3(SYS_unlinkat, dirfd, file, 0);
+#else
+    /* The Linux host shim runs the same file operations using libc. */
+    int rc = unlinkat(dirfd, file, 0);
+    return rc == 0 ? 0 : -(long)errno;
+#endif
+}
 
-/* Darwin flag values (bsd.c translates them to Linux on target). */
-#define CFP_O_RDONLY    0
-#define CFP_O_WRONLY    1
-#define CFP_O_RDWR      2
-#define CFP_O_CREAT     0x0200
-#define CFP_O_TRUNC     0x0400
-#define CFP_O_DIRECTORY 0x100000
-#define CFP_F_GETFL     3
-#define CFP_F_GETPATH   50
-#define CFP_AT_FDCWD    (-2)
-
-/* container.h provides the path translation. */
+/* container.h (S5 lane) provides the path translation; the
+ * signature is fixed by the service contract. */
 #include "container.h"
+
+/* Walk from the launcher-selected data root. A request cannot provide a
+ * container path, or redirect Library, Preferences or ByHost via symlinks. */
+static int cfp_open_preferences(int by_host) {
+    const int flags = CFP_O_RDONLY | CFP_DIRECTORY | CFP_NOFOLLOW;
+    const char *home = container_home();
+    if (!home) return -1;
+    int fd = cfp_openat(AT_FDCWD, home, flags, 0);
+    const char *parts[] = { CONTAINER_REL_LIBRARY, "Preferences", CFP_DIR_BYHOST };
+    for (unsigned i = 0; fd >= 0 && i < (by_host ? 3u : 2u); i++) {
+        int next = cfp_openat(fd, parts[i], flags, 0);
+        cfp_close(fd);
+        fd = next;
+    }
+    return fd;
+}
 
 /* ------------------------------------------------------------------ */
 /* Freestanding string / memory helpers.                               */
@@ -118,7 +124,8 @@ static int cf_strappend(char *buf, size_t cap, const char *s) {
 /* Static buffers (see the file header comment).                       */
 /* ------------------------------------------------------------------ */
 
-static uint8_t g_cfp_file_buf[CFP_MAX_PLIST_BYTES];
+/* One lookahead byte distinguishes a file exactly at the cap from overflow. */
+static uint8_t g_cfp_file_buf[CFP_MAX_PLIST_BYTES + 1];
 static uint8_t g_cfp_arena_buf[CFP_ARENA_BYTES];
 static int g_cfp_inited = 0;
 
@@ -134,8 +141,10 @@ static int g_cfp_inited = 0;
 #define CFP_SYS_MEMFD_CREATE (-1)
 #endif
 
+#define CFP_FILE_CAP (CFP_MAX_DOMAIN + 32)
+
 typedef struct {
-    char file[CFP_MAX_DOMAIN + 16];
+    char file[CFP_FILE_CAP];
 } cfp_shmem_slot_entry_t;
 
 static volatile uint32_t *g_cfp_shmem = NULL;
@@ -181,7 +190,7 @@ static int cfp_write_initial_shmem(int fd) {
         uint32_t want = (rem < sizeof(chunk)) ? rem : (uint32_t)sizeof(chunk);
         uint32_t done = 0;
         while (done < want) {
-            long n = CFP_WRITE(fd, (const uint8_t *)chunk + done,
+            long n = sys_write(fd, (const uint8_t *)chunk + done,
                                (unsigned long)(want - done));
             if (n <= 0) return -1;
             done += (uint32_t)n;
@@ -203,8 +212,7 @@ static void cfp_shmem_init(void) {
     shm_path[0] = '\0';
     if (cf_strappend(shm_path, sizeof(shm_path), CFP_DEV_SHM_DIR) == 0 &&
         cf_strappend(shm_path, sizeof(shm_path), g_cfp_shmem_name) == 0) {
-        fd = CFP_OPENAT(CFP_AT_FDCWD, shm_path,
-                        CFP_O_RDWR | CFP_O_CREAT | CFP_O_TRUNC, 0600);
+        fd = cfp_openat(AT_FDCWD, shm_path, CFP_O_RDWR | CFP_CREATE_TRUNC, 0600);
         if (fd >= 0) {
             if (cfp_write_initial_shmem(fd) == 0) {
                 mapped = sys_mmap(NULL, CFP_SHMEM_SIZE,
@@ -214,7 +222,7 @@ static void cfp_shmem_init(void) {
                     g_cfp_shmem_backed = 1;
                 }
             }
-            CFP_CLOSE(fd);
+            cfp_close(fd);
         }
     }
 
@@ -236,7 +244,7 @@ static void cfp_shmem_init(void) {
                     g_cfp_shmem_backed = 1;
                 }
             }
-            if (g_cfp_shmem == NULL) CFP_CLOSE(mfd);
+            if (g_cfp_shmem == NULL) cfp_close(mfd);
         }
     }
 
@@ -324,25 +332,15 @@ static int cfp_domain_ok(const char *domain, uint32_t len) {
     return 1;
 }
 
-/* Build the storage directory and plist path for a domain.
- * dir_out is the Preferences directory (plus "/ByHost" when
- * by_host); file_out is the file stem; path_out is dir + "/" + file.
+/* Build the relative filename and token validation path for a domain.
  * NSGlobalDomain maps to .GlobalPreferences[.hostid].plist, every
- * other domain to <domain>[.hostid].plist.
+ * other domain to <domain>[.hostid].plist [src: the preferences protocol].
  * Returns 0 or -1 (container lookup failed or a buffer too small). */
 static int cfp_domain_paths(const char *domain, int by_host,
-                            char *dir_out, size_t dir_cap,
                             char *file_out, size_t file_cap,
                             char *path_out, size_t path_cap) {
-    char prefs[CFP_MAX_PATH];
-    if (container_preferences(prefs, sizeof(prefs)) != 0) return -1;
-    dir_out[0] = '\0';
-    if (cf_strappend(dir_out, dir_cap, prefs) != 0) return -1;
-    if (by_host) {
-        if (cf_strappend(dir_out, dir_cap, "/") != 0) return -1;
-        if (cf_strappend(dir_out, dir_cap, CFP_DIR_BYHOST) != 0)
-            return -1;
-    }
+    if (container_preferences(path_out, path_cap) != 0) return -1;
+    if (by_host && cf_strappend(path_out, path_cap, "/" CFP_DIR_BYHOST) != 0) return -1;
     file_out[0] = '\0';
     if (cf_strcmp(domain, CFP_DOMAIN_GLOBAL) == 0 ||
         cf_strcmp(domain, CFP_DOMAIN_ANY_APP) == 0) {
@@ -358,8 +356,6 @@ static int cfp_domain_paths(const char *domain, int by_host,
     }
     if (cf_strappend(file_out, file_cap, CFP_FILE_SUFFIX) != 0)
         return -1;
-    path_out[0] = '\0';
-    if (cf_strappend(path_out, path_cap, dir_out) != 0) return -1;
     if (cf_strappend(path_out, path_cap, "/") != 0) return -1;
     if (cf_strappend(path_out, path_cap, file_out) != 0) return -1;
     return 0;
@@ -374,25 +370,49 @@ static int cfp_domain_paths(const char *domain, int by_host,
  * that path (F_GETFL access mode 2, F_GETPATH equal). Returns 0
  * when the token is present and valid, -1 otherwise. The fd number
  * comes from the Mach message descriptor (the XPC fd value consumes
- * one port descriptor, in wire order); on target that descriptor
- * carries a fileport port until ipc.c gains a fileport_makefd step,
- * so a token fails closed with -1 there (see cfprefsd.h). */
-static int cfp_validate_token(xw_reader *r, const xw_value *dict,
-                              const char *plist_path) {
+ * one port descriptor, in wire order). Target descriptors carry fileports. */
+#if defined(__aarch64__)
+extern int ipc_fileport_fd_locked(uint32_t port);
+#endif
+
+static int cfp_fd_path(int fd, char *path, size_t cap) {
+    char proc[sizeof("/proc/self/fd/") + 10] = "/proc/self/fd/";
+    unsigned number = (unsigned)fd;
+    size_t first = sizeof("/proc/self/fd/") - 1, end = first;
+    do {
+        proc[end++] = (char)('0' + number % 10);
+        number /= 10;
+    } while (number != 0);
+    for (size_t left = first, right = end - 1; left < right; left++, right--) {
+        char c = proc[left];
+        proc[left] = proc[right];
+        proc[right] = c;
+    }
+    long len = sys4(SYS_readlinkat, AT_FDCWD, proc, path, cap);
+    if (len <= 0 || (size_t)len >= cap) return -1;
+    path[len] = '\0';
+    return 0;
+}
+
+static int cfp_validate_token(xw_reader *r, const xw_value *dict, int dirfd, const char *file) {
     xw_value v;
-    uint32_t desc_idx = 0;
-    int fd = -1;
-    int flags = -1;
-    char fdpath[CFP_MAX_PATH];
-    if (xw_dict_find_v(dict, CFP_KEY_ACCESS_TOKEN, &v) != XW_OK)
-        return -1;
-    if (xw_as_fd(&v, &desc_idx) != XW_OK) return -1;
-    if (desc_idx >= r->ndescs) return -1;
-    fd = (int)r->descs[desc_idx].obj;
+    uint32_t desc_idx;
+    if (xw_dict_find_v(dict, CFP_KEY_ACCESS_TOKEN, &v) != XW_OK ||
+        xw_as_fd(&v, &desc_idx) != XW_OK || desc_idx >= r->ndescs) return -1;
+#if defined(__aarch64__)
+    int fd = ipc_fileport_fd_locked((uint32_t)r->descs[desc_idx].obj);
+#else
+    int fd = (int)r->descs[desc_idx].obj;
+#endif
     if (fd < 0) return -1;
-    flags = CFP_FCNTL(fd, CFP_F_GETFL, NULL);
+    long flags = sys3(SYS_fcntl, fd, 3 /* F_GETFL */, 0);
     if (flags < 0 || (flags & 3) != CFP_O_RDWR) return -1;
-    if (CFP_FCNTL(fd, CFP_F_GETPATH, fdpath) != 0) return -1;
+    /* Compare paths in the same Linux namespace. /proc resolves intermediate
+     * aliases and dot components in HOME; the launcher spelling need not. */
+    char fdpath[CFP_MAX_PATH], plist_path[CFP_MAX_PATH];
+    if (cfp_fd_path(fd, fdpath, sizeof(fdpath)) || cfp_fd_path(dirfd, plist_path, sizeof(plist_path)) ||
+        cf_strappend(plist_path, sizeof(plist_path), "/") || cf_strappend(plist_path, sizeof(plist_path), file))
+        return -1;
     /* Linux /proc readlink appends " (deleted)" when the file has
      * been replaced since the fd was opened. Our own temp-file plus
      * rename does exactly that between the sub-messages of a multi,
@@ -423,51 +443,43 @@ static int cfp_validate_token(xw_reader *r, const xw_value *dict,
  * BP_DICT (fresh and empty when the file is missing or zero-length)
  * and *existed_out is 1 when the file was present, 0 when it was
  * not. A missing directory fails with SVCHOST_ERR_BAD_MESSAGE (the
- * fake never creates directories, cfprefsd.md section 5.4); a
+ * fake never creates directories); a
  * non-empty file that is not a bplist00 dict fails the same way; a
  * file over CFP_MAX_PLIST_BYTES fails with SVCHOST_ERR_NO_MEMORY. */
-static int cfp_read_domain(const char *dir, const char *file,
+static int cfp_read_bytes(int fd, uint32_t *len) {
+    *len = 0;
+    for (;;) {
+        long n = sys3(SYS_read, fd, g_cfp_file_buf + *len, sizeof(g_cfp_file_buf) - *len);
+        if (n == -4 /* EINTR */) continue;
+        if (n < 0) return SVCHOST_ERR_BAD_MESSAGE;
+        if (!n) return 0;
+        *len += (uint32_t)n;
+        if (*len > CFP_MAX_PLIST_BYTES) return SVCHOST_ERR_NO_MEMORY;
+    }
+}
+
+static int cfp_read_domain(int dirfd, const char *file, int read_write,
                            bp_arena *arena, bp_value **root_out,
                            int *existed_out) {
-    int dirfd = -1;
     int fd = -1;
     uint32_t len = 0;
     bp_value *root = NULL;
     *root_out = NULL;
     *existed_out = 0;
     bp_arena_init(arena, g_cfp_arena_buf, sizeof(g_cfp_arena_buf));
-    dirfd = CFP_OPENAT(CFP_AT_FDCWD, dir, CFP_O_RDONLY, 0);
-    if (dirfd < 0) return SVCHOST_ERR_BAD_MESSAGE;
-    fd = CFP_OPENAT(dirfd, file, CFP_O_RDONLY, 0);
+    fd = cfp_openat(dirfd, file, (read_write ? CFP_O_RDWR : CFP_O_RDONLY) | CFP_NOFOLLOW | 04000 /* O_NONBLOCK */, 0);
     if (fd < 0) {
         /* No file yet, but the directory exists: fresh empty dict. */
-        CFP_CLOSE(dirfd);
+        if (fd != -2 /* ENOENT */) return SVCHOST_ERR_BAD_MESSAGE;
         root = bp_new(arena, BP_DICT);
         if (root == NULL) return SVCHOST_ERR_NO_MEMORY;
         *root_out = root;
         return 0;
     }
     *existed_out = 1;
-    for (;;) {
-        long n;
-        if (len >= CFP_MAX_PLIST_BYTES) {
-            /* One more byte would overflow: the file is too big. */
-            CFP_CLOSE(fd);
-            CFP_CLOSE(dirfd);
-            return SVCHOST_ERR_NO_MEMORY;
-        }
-        n = CFP_READ(fd, g_cfp_file_buf + len,
-                     (unsigned long)(CFP_MAX_PLIST_BYTES - len));
-        if (n < 0) {
-            CFP_CLOSE(fd);
-            CFP_CLOSE(dirfd);
-            return SVCHOST_ERR_BAD_MESSAGE;
-        }
-        if (n == 0) break;
-        len += (uint32_t)n;
-    }
-    CFP_CLOSE(fd);
-    CFP_CLOSE(dirfd);
+    int rc = cfp_read_bytes(fd, &len);
+    cfp_close(fd);
+    if (rc) return rc;
     if (len == 0) {
         root = bp_new(arena, BP_DICT);
         if (root == NULL) return SVCHOST_ERR_NO_MEMORY;
@@ -484,53 +496,50 @@ static int cfp_read_domain(const char *dir, const char *file,
 
 /* Write a domain dict: serialize to bplist00, write a temp file in
  * the same directory, rename it onto the target (never write the
- * target in place, cfprefsd.md section 5.3). Returns 0,
+ * target in place). Returns 0,
  * SVCHOST_ERR_NO_MEMORY (serialized dict over the cap) or
  * SVCHOST_ERR_BAD_MESSAGE (any I/O failure). A failed write may
- * leave the temp file behind; the next write overwrites it. */
-static int cfp_write_domain(const char *dir, const char *file,
+ * leave the temp name behind; a retry removes it before creating a file. */
+static int cfp_write_domain(int dirfd, const char *file,
                             const bp_value *root) {
     uint32_t wlen = 0;
-    int dirfd = -1;
     int tmpfd = -1;
-    char tmp[CFP_MAX_DOMAIN + 16];
+    char tmp[CFP_FILE_CAP];
     uint32_t done = 0;
-    if (bp_write(root, g_cfp_file_buf, sizeof(g_cfp_file_buf),
+    if (bp_write(root, g_cfp_file_buf, CFP_MAX_PLIST_BYTES,
                  &wlen) != 0)
         return SVCHOST_ERR_NO_MEMORY;
-    dirfd = CFP_OPENAT(CFP_AT_FDCWD, dir, CFP_O_RDONLY, 0);
-    if (dirfd < 0) return SVCHOST_ERR_BAD_MESSAGE;
     tmp[0] = '\0';
     if (cf_strappend(tmp, sizeof(tmp), file) != 0 ||
         cf_strappend(tmp, sizeof(tmp), CFP_TMP_SUFFIX) != 0) {
-        CFP_CLOSE(dirfd);
         return SVCHOST_ERR_BAD_MESSAGE;
     }
-    tmpfd = CFP_OPENAT(dirfd, tmp,
-                       CFP_O_WRONLY | CFP_O_CREAT | CFP_O_TRUNC, 0644);
+    /* A .cfptmp left over from an interrupted write is not a trusted
+     * inode. Unlink its name, then exclusively create a fresh file; never
+     * truncate a hard/symbolic link or anything outside this directory. */
+    long unlinked = cfp_unlinkat(dirfd, tmp);
+    if (unlinked < 0 && unlinked != -2 /* ENOENT */) return SVCHOST_ERR_BAD_MESSAGE;
+    tmpfd = cfp_openat(dirfd, tmp, CFP_O_WRONLY | 0100 /* O_CREAT */ | 0200 /* O_EXCL */, 0644);
     if (tmpfd < 0) {
-        CFP_CLOSE(dirfd);
         return SVCHOST_ERR_BAD_MESSAGE;
     }
     while (done < wlen) {
-        long n = CFP_WRITE(tmpfd, g_cfp_file_buf + done,
+        long n = sys_write(tmpfd, g_cfp_file_buf + done,
                            (unsigned long)(wlen - done));
+        if (n == -4 /* EINTR */) continue;
         if (n <= 0) {
-            CFP_CLOSE(tmpfd);
-            CFP_CLOSE(dirfd);
+            cfp_close(tmpfd);
             return SVCHOST_ERR_BAD_MESSAGE;
         }
         done += (uint32_t)n;
     }
-    if (CFP_CLOSE(tmpfd) != 0) {
-        CFP_CLOSE(dirfd);
+    if (cfp_close(tmpfd) != 0) {
         return SVCHOST_ERR_BAD_MESSAGE;
     }
-    if (CFP_RENAMEAT(dirfd, tmp, dirfd, file) != 0) {
-        CFP_CLOSE(dirfd);
+    if (sys4(SYS_renameat, dirfd, tmp, dirfd, file) != 0 &&
+        sys5(SYS_renameat2, dirfd, tmp, dirfd, file, 0) != 0) {
         return SVCHOST_ERR_BAD_MESSAGE;
     }
-    CFP_CLOSE(dirfd);
     return 0;
 }
 
@@ -576,58 +585,137 @@ static int cfp_read_scope(const xw_value *dict, const char **domain_out,
 /* Operation implementations.                                          */
 /* ------------------------------------------------------------------ */
 
-/* Op 1: set a single value. dict is the operation dict, token_dict
- * is the dict carrying the CFPreferencesAccessToken (the message
- * itself for a top-level set, the outer message for a sub-message
- * of a multi). The Value is stored as-is as a bplist DATA node
- * [guess: cfprefsd.md section 3.2]. */
+/* Grant only the ordinary current-user application source. The host bundle
+ * string is never an identity credential. lsd publishes the launcher's
+ * main executable's checked bundle record before the guest app runs. */
+static int cfp_own_source(const xw_value *dict, const char *domain, int by_host) {
+    const char *identity = lsd_main_bundle_id();
+    xw_value v;
+    const char *user;
+    uint32_t len;
+    int flag;
+    if (by_host || !identity || cf_strcmp(domain, identity) != 0 ||
+        cf_strcmp(domain, CFP_DOMAIN_GLOBAL) == 0 || cf_strcmp(domain, CFP_DOMAIN_ANY_APP) == 0)
+        return 0;
+    if (xw_dict_find_v(dict, CFP_KEY_CURRENT_APP_DOMAIN, &v) != XW_OK ||
+        xw_as_bool(&v, &flag) != XW_OK || !flag) return 0;
+    if (xw_dict_find_v(dict, CFP_KEY_USER, &v) != XW_OK ||
+        xw_as_string(&v, &user, &len) != XW_OK || cf_strcmp(user, CFP_USER_CURRENT) != 0) return 0;
+    /* A claimed host cannot grant access; a conflicting host is not the
+     * ordinary main-app source either. */
+    int host = xw_dict_find_v(dict, CFP_KEY_HOST_BUNDLE_ID, &v);
+    if (host != XW_ERR_NOT_FOUND) {
+        const char *name;
+        if (host != XW_OK || xw_as_string(&v, &name, &len) != XW_OK || cf_strcmp(name, identity) != 0) return 0;
+    }
+    int rc = xw_dict_find_v(dict, CFP_KEY_IS_MANAGED, &v);
+    return rc == XW_ERR_NOT_FOUND || (rc == XW_OK && xw_as_bool(&v, &flag) == XW_OK && !flag);
+}
+
+/* On success the caller owns one pinned Preferences directory fd through
+ * the write and rename. An explicit invalid token never becomes implicit
+ * authorization, including in nested requests. */
+static int cfp_prepare_write(xw_reader *r, const xw_value *dict, const xw_value *token_dict,
+                             const char *domain, int by_host, const char *file,
+                             int *dirfd, bp_arena *arena, bp_value **root) {
+    xw_value v;
+    if (dict != token_dict && xw_dict_find_v(dict, CFP_KEY_ACCESS_TOKEN, &v) != XW_ERR_NOT_FOUND)
+        return SVCHOST_ERR_BAD_MESSAGE;
+    int token = xw_dict_find_v(token_dict, CFP_KEY_ACCESS_TOKEN, &v);
+    int own = token == XW_ERR_NOT_FOUND && cfp_own_source(dict, domain, by_host);
+    *dirfd = cfp_open_preferences(by_host);
+    if (*dirfd < 0) return SVCHOST_ERR_BAD_MESSAGE;
+    if (token != XW_ERR_NOT_FOUND && (token != XW_OK || cfp_validate_token(r, token_dict, *dirfd, file) != 0)) {
+        cfp_close(*dirfd);
+        return SVCHOST_ERR_BAD_MESSAGE;
+    }
+    int existed = 0;
+    int rc = cfp_read_domain(*dirfd, file, own, arena, root, &existed);
+    if (rc == 0 && existed && token != XW_OK && !own) rc = SVCHOST_ERR_BAD_MESSAGE;
+    if (rc != 0) cfp_close(*dirfd);
+    return rc;
+}
+
+/* 23G90 sends strings and Booleans directly and other plist objects as
+ * serialized bplist00. Unframed data retains the older opaque-data semantics. */
+static int cfp_decode_set_value(bp_arena *arena, const xw_value *wire, bp_value **out) {
+    if (wire->type == XW_TYPE_STRING) {
+        const char *s;
+        uint32_t len;
+        if (xw_as_string(wire, &s, &len) != XW_OK) return SVCHOST_ERR_BAD_MESSAGE;
+        *out = bp_new_string(arena, s);
+    } else if (wire->type == XW_TYPE_BOOL) {
+        int value;
+        if (xw_as_bool(wire, &value) != XW_OK) return SVCHOST_ERR_BAD_MESSAGE;
+        *out = bp_new_bool(arena, value);
+    } else {
+        const uint8_t *bytes;
+        uint32_t len, desc;
+        if (xw_as_data(wire, &bytes, &len, &desc) != XW_OK || !bytes)
+            return SVCHOST_ERR_BAD_MESSAGE;
+        if (len >= 8 && cf_memcmp(bytes, CFP_BPLIST_MAGIC, 8) == 0) {
+            int rc = bp_parse(bytes, len, arena, out);
+            if (rc == XW_ERR_NOSPACE) return SVCHOST_ERR_NO_MEMORY;
+            return rc == XW_OK ? 0 : SVCHOST_ERR_BAD_MESSAGE;
+        }
+        *out = bp_new_data(arena, bytes, len);
+    }
+    return *out ? 0 : SVCHOST_ERR_NO_MEMORY;
+}
+
+/* A null XPC value is the 23G90 deletion marker. A missing Value is not. */
+static int cfp_update_key(bp_arena *arena, bp_value *root, const char *key, const xw_value *value) {
+    size_t len = cf_strlen(key);
+    if (!len || len > CFP_MAX_KEY) return SVCHOST_ERR_BAD_MESSAGE;
+    if (value->type == XW_TYPE_NULL) {
+        bp_value **link = &root->child;
+        while (*link && cf_strcmp((*link)->key, key)) link = &(*link)->next;
+        if (*link) *link = (*link)->next;
+        return 0;
+    }
+    bp_value *decoded = NULL;
+    int rc = cfp_decode_set_value(arena, value, &decoded);
+    if (rc) return rc;
+    return bp_dict_set(arena, root, key, decoded) ? SVCHOST_ERR_NO_MEMORY : 0;
+}
+
+/* Op 1 set. A NULL key denotes the MultiKeySet dictionary carried in Value.
+ * Decode the entire change set before publishing one replacement inode. */
 static int cfp_apply_set(xw_reader *r, const xw_value *dict,
-                         const xw_value *token_dict) {
+                         const xw_value *token_dict, const char *key) {
     const char *domain = NULL;
     uint32_t dlen = 0;
     int by_host = 0;
     xw_value v;
-    const char *key = NULL;
-    uint32_t klen = 0;
-    const uint8_t *val_ptr = NULL;
-    uint32_t val_len = 0;
-    uint32_t val_desc = XW_NO_DESC;
-    char dir[CFP_MAX_PATH];
-    char file[CFP_MAX_DOMAIN + 16];
+    char file[CFP_FILE_CAP];
     char path[CFP_MAX_PATH];
     bp_arena arena;
     bp_value *root = NULL;
-    int existed = 0;
+    int dirfd;
     int rc = 0;
-    bp_value *val = NULL;
     if (cfp_read_scope(dict, &domain, &dlen, &by_host) != 0)
-        return SVCHOST_ERR_BAD_MESSAGE;
-    if (xw_dict_find_v(dict, CFP_KEY_KEY, &v) != XW_OK)
-        return SVCHOST_ERR_BAD_MESSAGE;
-    if (xw_as_string(&v, &key, &klen) != XW_OK || key == NULL)
-        return SVCHOST_ERR_BAD_MESSAGE;
-    if (klen < 2 || klen - 1 > CFP_MAX_KEY)
         return SVCHOST_ERR_BAD_MESSAGE;
     if (xw_dict_find_v(dict, CFP_KEY_VALUE, &v) != XW_OK)
         return SVCHOST_ERR_BAD_MESSAGE;
-    if (xw_as_data(&v, &val_ptr, &val_len, &val_desc) != XW_OK ||
-        val_ptr == NULL)
+    if (cfp_domain_paths(domain, by_host, file, sizeof(file), path, sizeof(path)) != 0)
         return SVCHOST_ERR_BAD_MESSAGE;
-    if (cfp_domain_paths(domain, by_host, dir, sizeof(dir),
-                         file, sizeof(file), path, sizeof(path)) != 0)
-        return SVCHOST_ERR_BAD_MESSAGE;
-    rc = cfp_read_domain(dir, file, &arena, &root, &existed);
+    rc = cfp_prepare_write(r, dict, token_dict, domain, by_host, file, &dirfd, &arena, &root);
     if (rc != 0) return rc;
-    if (existed) {
-        /* An existing domain file always needs a valid token. */
-        if (cfp_validate_token(r, token_dict, path) != 0)
-            return SVCHOST_ERR_BAD_MESSAGE;
+    if (key) {
+        rc = cfp_update_key(&arena, root, key, &v);
+    } else {
+        xw_dict_iter it;
+        if (xw_dict_iter_init_v(&v, &it) != XW_OK) rc = SVCHOST_ERR_BAD_MESSAGE;
+        while (!rc) {
+            xw_value change;
+            const char *name;
+            int next = xw_dict_next(&it, &name, &change);
+            if (!next) break;
+            rc = next < 0 ? SVCHOST_ERR_BAD_MESSAGE : cfp_update_key(&arena, root, name, &change);
+        }
     }
-    val = bp_new_data(&arena, val_ptr, val_len);
-    if (val == NULL) return SVCHOST_ERR_NO_MEMORY;
-    if (bp_dict_set(&arena, root, key, val) != 0)
-        return SVCHOST_ERR_NO_MEMORY;
-    rc = cfp_write_domain(dir, file, root);
+    if (rc == 0) rc = cfp_write_domain(dirfd, file, root);
+    cfp_close(dirfd);
     if (rc == 0) cfp_shmem_bump(file);
     return rc;
 }
@@ -637,33 +725,11 @@ static int cfp_apply_set(xw_reader *r, const xw_value *dict,
  * one pair. String, int, uint, bool, double and inline data values
  * are converted to the matching bplist node; any other type fails
  * the whole operation with SVCHOST_ERR_BAD_MESSAGE. */
-static int cfp_apply_set_multiple(xw_reader *r, const xw_value *dict,
-                                  const xw_value *token_dict) {
-    const char *domain = NULL;
-    uint32_t dlen = 0;
-    int by_host = 0;
-    char dir[CFP_MAX_PATH];
-    char file[CFP_MAX_DOMAIN + 16];
-    char path[CFP_MAX_PATH];
-    bp_arena arena;
-    bp_value *root = NULL;
-    int existed = 0;
-    int rc = 0;
+static int cfp_merge_pairs(bp_arena *arena, bp_value *root, const xw_value *dict) {
     int pairs = 0;
     xw_dict_iter it;
     const char *key = NULL;
     xw_value v;
-    if (cfp_read_scope(dict, &domain, &dlen, &by_host) != 0)
-        return SVCHOST_ERR_BAD_MESSAGE;
-    if (cfp_domain_paths(domain, by_host, dir, sizeof(dir),
-                         file, sizeof(file), path, sizeof(path)) != 0)
-        return SVCHOST_ERR_BAD_MESSAGE;
-    rc = cfp_read_domain(dir, file, &arena, &root, &existed);
-    if (rc != 0) return rc;
-    if (existed) {
-        if (cfp_validate_token(r, token_dict, path) != 0)
-            return SVCHOST_ERR_BAD_MESSAGE;
-    }
     if (xw_dict_iter_init_v(dict, &it) != XW_OK)
         return SVCHOST_ERR_BAD_MESSAGE;
     for (;;) {
@@ -693,44 +759,60 @@ static int cfp_apply_set_multiple(xw_reader *r, const xw_value *dict,
             uint32_t slen = 0;
             if (xw_as_string(&v, &s, &slen) != XW_OK || s == NULL)
                 return SVCHOST_ERR_BAD_MESSAGE;
-            val = bp_new_string(&arena, s);
+            val = bp_new_string(arena, s);
         } else if (v.type == XW_TYPE_INT64) {
             int64_t n = 0;
             if (xw_as_int64(&v, &n) != XW_OK)
                 return SVCHOST_ERR_BAD_MESSAGE;
-            val = bp_new_int(&arena, n);
+            val = bp_new_int(arena, n);
         } else if (v.type == XW_TYPE_UINT64) {
             uint64_t n = 0;
             if (xw_as_uint64(&v, &n) != XW_OK)
                 return SVCHOST_ERR_BAD_MESSAGE;
-            val = bp_new_uint(&arena, n);
+            val = bp_new_uint(arena, n);
         } else if (v.type == XW_TYPE_BOOL) {
             int b = 0;
             if (xw_as_bool(&v, &b) != XW_OK)
                 return SVCHOST_ERR_BAD_MESSAGE;
-            val = bp_new_bool(&arena, b);
+            val = bp_new_bool(arena, b);
         } else if (v.type == XW_TYPE_DOUBLE) {
             double d = 0;
             if (xw_as_double(&v, &d) != XW_OK)
                 return SVCHOST_ERR_BAD_MESSAGE;
-            val = bp_new_real(&arena, d);
+            val = bp_new_real(arena, d);
         } else if (v.type == XW_TYPE_DATA) {
             const uint8_t *p = NULL;
             uint32_t dl = 0;
             uint32_t dd = XW_NO_DESC;
             if (xw_as_data(&v, &p, &dl, &dd) != XW_OK || p == NULL)
                 return SVCHOST_ERR_BAD_MESSAGE;
-            val = bp_new_data(&arena, p, dl);
+            val = bp_new_data(arena, p, dl);
         } else {
             return SVCHOST_ERR_BAD_MESSAGE;
         }
         if (val == NULL) return SVCHOST_ERR_NO_MEMORY;
-        if (bp_dict_set(&arena, root, key, val) != 0)
+        if (bp_dict_set(arena, root, key, val) != 0)
             return SVCHOST_ERR_NO_MEMORY;
         pairs++;
     }
-    if (pairs == 0) return SVCHOST_ERR_BAD_MESSAGE;
-    rc = cfp_write_domain(dir, file, root);
+    return pairs ? 0 : SVCHOST_ERR_BAD_MESSAGE;
+}
+
+static int cfp_apply_set_multiple(xw_reader *r, const xw_value *dict, const xw_value *token_dict) {
+    const char *domain;
+    uint32_t dlen;
+    int by_host, dirfd;
+    char file[CFP_FILE_CAP], path[CFP_MAX_PATH];
+    bp_arena arena;
+    bp_value *root;
+    if (cfp_read_scope(dict, &domain, &dlen, &by_host) != 0 ||
+        cfp_domain_paths(domain, by_host, file, sizeof(file), path, sizeof(path)) != 0)
+        return SVCHOST_ERR_BAD_MESSAGE;
+    int rc = cfp_prepare_write(r, dict, token_dict, domain, by_host, file, &dirfd, &arena, &root);
+    if (rc != 0) return rc;
+    rc = cfp_merge_pairs(&arena, root, dict);
+    if (rc == 0) rc = cfp_write_domain(dirfd, file, root);
+    cfp_close(dirfd);
     if (rc == 0) cfp_shmem_bump(file);
     return rc;
 }
@@ -739,47 +821,161 @@ static int cfp_apply_set_multiple(xw_reader *r, const xw_value *dict,
 /* Op 1 read: raw bplist loading and reply generation.                 */
 /* ------------------------------------------------------------------ */
 
+/* Per-batch read context for Op 5 multi messages (runs atomically under
+ * ipc_lock, never persisted across separate IPC calls). Caches the opened
+ * Preferences / ByHost directory fds, the most recently read raw plist in
+ * g_cfp_file_buf, and up to CFP_BATCH_MISS_CAP absent (by_host, file) pairs
+ * so launch-time batches (which repeat the same domains/absent ByHost files)
+ * avoid redundant directory walks and disk reads while preserving full
+ * external-change visibility across IPC calls. */
+#define CFP_BATCH_MISS_CAP 8u
+
+typedef struct {
+    int prefs_dirfd;   /* -4096 = unopened, negative errno = failed */
+    int byhost_dirfd;
+    int last_valid;
+    int last_by_host;
+    char last_file[CFP_FILE_CAP];
+    uint32_t last_raw_len;
+    uint32_t miss_count;
+    int miss_by_host[CFP_BATCH_MISS_CAP];
+    char miss_file[CFP_BATCH_MISS_CAP][CFP_FILE_CAP];
+} cfp_batch_ctx;
+
+static void cfp_batch_init(cfp_batch_ctx *b) {
+    b->prefs_dirfd = b->byhost_dirfd = -4096;
+    b->last_valid = 0;
+    b->last_by_host = 0;
+    b->last_file[0] = '\0';
+    b->last_raw_len = 0;
+    b->miss_count = 0;
+}
+
+static void cfp_batch_invalidate(cfp_batch_ctx *b) {
+    b->last_valid = 0;
+    b->miss_count = 0;
+}
+
+static void cfp_batch_close(cfp_batch_ctx *b) {
+    if (b->prefs_dirfd >= 0) {
+        cfp_close(b->prefs_dirfd);
+        b->prefs_dirfd = -4096;
+    }
+    if (b->byhost_dirfd >= 0) {
+        cfp_close(b->byhost_dirfd);
+        b->byhost_dirfd = -4096;
+    }
+}
+
+static int cfp_batch_dirfd(cfp_batch_ctx *b, int by_host) {
+    int *slot = by_host ? &b->byhost_dirfd : &b->prefs_dirfd;
+    if (*slot == -4096) *slot = cfp_open_preferences(by_host);
+    return *slot;
+}
+
 /* Read the raw bplist bytes of a domain plist file into g_cfp_file_buf.
- * *out_len is set to the byte length. Returns 0 on success (valid bplist00
- * loaded into g_cfp_file_buf), or -1 if the directory or file is missing,
- * empty, unreadable, or not a bplist00 file. */
-static int cfp_read_domain_raw(const char *dir, const char *file,
-                              uint32_t *out_len) {
+ * Absent and empty domains succeed with zero bytes. Preserve I/O and size
+ * failures so the caller does not cache them as an empty domain. */
+static int cfp_read_domain_raw(cfp_batch_ctx *bctx, int by_host,
+                               const char *file, uint32_t *out_len) {
     int dirfd = -1;
+    int own_dirfd = 0;
     int fd = -1;
     uint32_t len = 0;
     *out_len = 0;
-    dirfd = CFP_OPENAT(CFP_AT_FDCWD, dir, CFP_O_RDONLY, 0);
-    if (dirfd < 0) return -1;
-    fd = CFP_OPENAT(dirfd, file, CFP_O_RDONLY, 0);
+    if (bctx != NULL) {
+        if (bctx->last_valid && bctx->last_by_host == by_host &&
+            cf_strcmp(bctx->last_file, file) == 0) {
+            *out_len = bctx->last_raw_len;
+            return 0;
+        }
+        for (uint32_t i = 0; i < bctx->miss_count; i++) {
+            if (bctx->miss_by_host[i] == by_host &&
+                cf_strcmp(bctx->miss_file[i], file) == 0) {
+                return 0; /* cached missing file */
+            }
+        }
+        dirfd = cfp_batch_dirfd(bctx, by_host);
+    } else {
+        dirfd = cfp_open_preferences(by_host);
+        own_dirfd = 1;
+    }
+    if (dirfd < 0) return dirfd == -2 ? 0 : SVCHOST_ERR_BAD_MESSAGE;
+    fd = cfp_openat(dirfd, file, CFP_O_RDONLY | CFP_NOFOLLOW | 04000 /* O_NONBLOCK */, 0);
     if (fd < 0) {
-        CFP_CLOSE(dirfd);
-        return -1;
-    }
-    for (;;) {
-        long n;
-        if (len >= CFP_MAX_PLIST_BYTES) {
-            CFP_CLOSE(fd);
-            CFP_CLOSE(dirfd);
-            return -1;
+        if (own_dirfd) cfp_close(dirfd);
+        if (fd != -2 /* ENOENT */) return SVCHOST_ERR_BAD_MESSAGE;
+        if (bctx != NULL && bctx->miss_count < CFP_BATCH_MISS_CAP) {
+            size_t flen = cf_strlen(file);
+            if (flen + 1 <= CFP_FILE_CAP) {
+                bctx->miss_by_host[bctx->miss_count] = by_host;
+                cf_memcpy(bctx->miss_file[bctx->miss_count], file, flen + 1);
+                bctx->miss_count++;
+            }
         }
-        n = CFP_READ(fd, g_cfp_file_buf + len,
-                     (unsigned long)(CFP_MAX_PLIST_BYTES - len));
-        if (n < 0) {
-            CFP_CLOSE(fd);
-            CFP_CLOSE(dirfd);
-            return -1;
-        }
-        if (n == 0) break;
-        len += (uint32_t)n;
+        return 0;
     }
-    CFP_CLOSE(fd);
-    CFP_CLOSE(dirfd);
+    if (bctx) bctx->last_valid = 0;
+    int rc = cfp_read_bytes(fd, &len);
+    cfp_close(fd);
+    if (own_dirfd) cfp_close(dirfd);
+    if (rc || !len) return rc;
     if (len < 8 || cf_memcmp(g_cfp_file_buf, CFP_BPLIST_MAGIC, 8) != 0) {
-        return -1;
+        return SVCHOST_ERR_BAD_MESSAGE;
     }
     *out_len = len;
+    if (bctx != NULL) {
+        size_t flen = cf_strlen(file);
+        if (flen + 1 <= CFP_FILE_CAP) {
+            bctx->last_valid = 1;
+            bctx->last_by_host = by_host;
+            cf_memcpy(bctx->last_file, file, flen + 1);
+            bctx->last_raw_len = len;
+        } else {
+            bctx->last_valid = 0;
+        }
+    }
     return 0;
+}
+
+static int cfp_launch_flag(const char *name) {
+    const char *value = lsk_getenv(name);
+    return value && cf_strcmp(value, "1") == 0;
+}
+
+/* UIKit snapshots this suite before UIApplication starts its update scheduler,
+ * potentially even before the 50th Mach send installs the display-link IMPs.
+ * Supply the software display's default in the ordinary suite read, without
+ * writing the container or changing managed, ByHost or explicit preferences. */
+static int cfp_software_clock_source(const xw_value *dict, const char *domain, int by_host) {
+    if (by_host || cf_strcmp(domain, "com.apple.UIKit") != 0) return 0;
+    if (cfp_launch_flag("IOSWINE_NO_CADISPLAYLINK") ||
+        !(cfp_launch_flag("IOSWINE_SNAPSHOT") || cfp_launch_flag("IOSWINE_CARENDER") ||
+          cfp_launch_flag("IOSWINE_CA_LAYERS"))) return 0;
+    xw_value field;
+    int managed = 0;
+    if (xw_dict_find_v(dict, CFP_KEY_IS_MANAGED, &field) == XW_OK &&
+        (xw_as_bool(&field, &managed) != XW_OK || managed)) return 0;
+    if (xw_dict_find_v(dict, CFP_KEY_USER, &field) == XW_ERR_NOT_FOUND) return 1;
+    const char *user;
+    uint32_t len;
+    return xw_as_string(&field, &user, &len) == XW_OK && cf_strcmp(user, CFP_USER_CURRENT) == 0;
+}
+
+/* Keep the original bytes if the key exists or parsing/serialization fails.
+ * Only a successful overlay replaces the read reply. */
+static uint32_t cfp_add_clock_default(uint32_t raw_len, uint8_t *out, uint32_t cap) {
+    const char *key = "UpdateCycleEnabled";
+    bp_arena arena;
+    bp_value *root;
+    uint32_t len;
+    bp_arena_init(&arena, g_cfp_arena_buf, sizeof(g_cfp_arena_buf));
+    if (raw_len == 0) root = bp_new(&arena, BP_DICT);
+    else if (bp_parse(g_cfp_file_buf, raw_len, &arena, &root) != 0) return 0;
+    if (!root || root->type != BP_DICT || bp_dict_get(root, key)) return 0;
+    if (bp_dict_set(&arena, root, key, bp_new_bool(&arena, 0)) != 0 ||
+        bp_write(root, out, cap, &len) != 0) return 0;
+    return len;
 }
 
 /* Op 1 read: reply with domain plist data if present, or an empty dict.
@@ -788,12 +984,11 @@ static int cfp_read_domain_raw(const char *dir, const char *file,
  * succeeds with an empty dictionary {} (never error 22).
  * Returns 0 on success, or SVCHOST_ERR_BAD_MESSAGE if scope is invalid. */
 static int cfp_apply_read(xw_reader *r, const xw_value *dict,
-                          xw_builder *reply) {
+                          xw_builder *reply, cfp_batch_ctx *bctx) {
     const char *domain = NULL;
     uint32_t dlen = 0;
     int by_host = 0;
-    char dir[CFP_MAX_PATH];
-    char file[CFP_MAX_DOMAIN + 16];
+    char file[CFP_FILE_CAP];
     char path[CFP_MAX_PATH];
     uint32_t raw_len = 0;
     uint32_t slot = 0;
@@ -801,15 +996,33 @@ static int cfp_apply_read(xw_reader *r, const xw_value *dict,
     (void)r;
     if (cfp_read_scope(dict, &domain, &dlen, &by_host) != 0)
         return SVCHOST_ERR_BAD_MESSAGE;
-    if (cfp_domain_paths(domain, by_host, dir, sizeof(dir),
-                         file, sizeof(file), path, sizeof(path)) != 0)
+    if (cfp_domain_paths(domain, by_host, file, sizeof(file), path, sizeof(path)) != 0)
         return SVCHOST_ERR_BAD_MESSAGE;
     slot = cfp_shmem_slot_for(file);
     state = cfp_shmem_state(slot);
     if (xw_dict_begin(reply) != XW_OK) return SVCHOST_ERR_NO_MEMORY;
-    if (cfp_read_domain_raw(dir, file, &raw_len) == 0) {
+    int read_error = cfp_read_domain_raw(bctx, by_host, file, &raw_len);
+    if (read_error) return read_error;
+    const uint8_t *data = g_cfp_file_buf;
+    uint8_t overlay[SVCHOST_MAX_REPLY_BODY];
+    if (raw_len < sizeof(overlay) && cfp_software_clock_source(dict, domain, by_host)) {
+        /* xpcwire pads the key and data to four bytes, with two u32s for
+         * the data type and size. Don't displace a user's otherwise-fitting plist. */
+        const uint32_t framing = ((sizeof(CFP_KEY_PLIST_DATA) + 3u) & ~3u) + 8u;
+        uint32_t space = (reply->cap - reply->len) & ~3u;
+        if (space > framing) {
+            space -= framing;
+            if (space > sizeof(overlay)) space = sizeof(overlay);
+            uint32_t len = cfp_add_clock_default(raw_len, overlay, space);
+            if (len) {
+                data = overlay;
+                raw_len = len;
+            }
+        }
+    }
+    if (raw_len) {
         if (xw_dict_add_data(reply, CFP_KEY_PLIST_DATA,
-                             g_cfp_file_buf, raw_len) != XW_OK) {
+                             data, raw_len) != XW_OK) {
             return SVCHOST_ERR_NO_MEMORY;
         }
     }
@@ -831,6 +1044,24 @@ static int cfp_apply_read(xw_reader *r, const xw_value *dict,
     return 0;
 }
 
+static int cfp_op_one(xw_reader *r, const xw_value *dict, const xw_value *token_dict,
+                      xw_builder *reply, cfp_batch_ctx *batch) {
+    xw_value marker, k;
+    const char *key = NULL;
+    uint32_t len;
+    int multi = 0;
+    int m = xw_dict_find_v(dict, "MultiKeySet", &marker);
+    if (m != XW_ERR_NOT_FOUND && (m != XW_OK || xw_as_bool(&marker, &multi))) return SVCHOST_ERR_BAD_MESSAGE;
+    int found = xw_dict_find_v(dict, CFP_KEY_KEY, &k);
+    if (found != XW_ERR_NOT_FOUND && (found != XW_OK || multi || xw_as_string(&k, &key, &len)))
+        return SVCHOST_ERR_BAD_MESSAGE;
+    if (!multi && !key) return cfp_apply_read(r, dict, reply, batch);
+    int rc = cfp_apply_set(r, dict, token_dict, key);
+    if (rc) return rc;
+    if (batch) cfp_batch_invalidate(batch);
+    return xw_dict_begin(reply) || xw_dict_end(reply) ? SVCHOST_ERR_NO_MEMORY : 0;
+}
+
 /* Op 5: multi-message batch. Applies each element of
  * CFPreferencesMessages in order, with the access token taken from the
  * outer message, and builds a reply dictionary containing a
@@ -845,6 +1076,8 @@ static int cfp_handle_multi(xw_reader *r, const xw_value *root,
     xw_value arr;
     uint32_t n = 0;
     uint32_t i = 0;
+    cfp_batch_ctx bctx;
+    int out_rc = 0;
     if (xw_dict_find_v(root, CFP_KEY_MESSAGES, &arr) != XW_OK)
         return SVCHOST_ERR_BAD_MESSAGE;
     if (arr.type != XW_TYPE_ARRAY) return SVCHOST_ERR_BAD_MESSAGE;
@@ -853,48 +1086,65 @@ static int cfp_handle_multi(xw_reader *r, const xw_value *root,
     if (xw_dict_begin(reply) != XW_OK) return SVCHOST_ERR_NO_MEMORY;
     if (xw_dict_add_array_begin(reply, CFP_KEY_MESSAGES) != XW_OK)
         return SVCHOST_ERR_NO_MEMORY;
+    cfp_batch_init(&bctx);
     for (i = 0; i < n; i++) {
         xw_value elem;
-        if (xw_array_at_v(&arr, i, &elem) != XW_OK)
-            return SVCHOST_ERR_BAD_MESSAGE;
+        if (xw_array_at_v(&arr, i, &elem) != XW_OK) {
+            out_rc = SVCHOST_ERR_BAD_MESSAGE;
+            break;
+        }
         if (elem.type == XW_TYPE_NULL) {
             /* [src: 0x183571228] xpc_null_create */
-            if (xw_add_null(reply) != XW_OK) return SVCHOST_ERR_NO_MEMORY;
+            if (xw_add_null(reply) != XW_OK) {
+                out_rc = SVCHOST_ERR_NO_MEMORY;
+                break;
+            }
         } else if (elem.type == XW_TYPE_DICTIONARY) {
             xw_value opv;
             int64_t sub_op = 0;
             if (xw_dict_find_v(&elem, CFP_KEY_OPERATION, &opv) != XW_OK ||
                 xw_as_int64(&opv, &sub_op) != XW_OK) {
-                if (xw_add_null(reply) != XW_OK) return SVCHOST_ERR_NO_MEMORY;
-            } else if (sub_op == CFP_OP_SET) {
-                xw_value kv;
-                if (xw_dict_find_v(&elem, CFP_KEY_KEY, &kv) == XW_OK) {
-                    /* Sub-op 1 set */
-                    int rc = cfp_apply_set(r, &elem, root);
-                    if (rc != 0) return rc;
-                    if (xw_dict_begin(reply) != XW_OK) return SVCHOST_ERR_NO_MEMORY;
-                    if (xw_dict_end(reply) != XW_OK) return SVCHOST_ERR_NO_MEMORY;
-                } else {
-                    /* Sub-op 1 read [src: 0x183565818, 0x183569874] */
-                    int rc = cfp_apply_read(r, &elem, reply);
-                    if (rc != 0) return rc;
+                if (xw_add_null(reply) != XW_OK) {
+                    out_rc = SVCHOST_ERR_NO_MEMORY;
+                    break;
                 }
+            } else if (sub_op == CFP_OP_SET) {
+                out_rc = cfp_op_one(r, &elem, root, reply, &bctx);
+                if (out_rc) break;
             } else if (sub_op == CFP_OP_SET_MULTIPLE) {
                 int rc = cfp_apply_set_multiple(r, &elem, root);
-                if (rc != 0) return rc;
-                if (xw_dict_begin(reply) != XW_OK) return SVCHOST_ERR_NO_MEMORY;
-                if (xw_dict_end(reply) != XW_OK) return SVCHOST_ERR_NO_MEMORY;
+                cfp_batch_invalidate(&bctx);
+                if (rc != 0) {
+                    out_rc = rc;
+                    break;
+                }
+                if (xw_dict_begin(reply) != XW_OK ||
+                    xw_dict_end(reply) != XW_OK) {
+                    out_rc = SVCHOST_ERR_NO_MEMORY;
+                    break;
+                }
             } else if (sub_op == CFP_OP_NO_REPLY_A || sub_op == CFP_OP_NO_REPLY_B) {
-                if (xw_dict_begin(reply) != XW_OK) return SVCHOST_ERR_NO_MEMORY;
-                if (xw_dict_end(reply) != XW_OK) return SVCHOST_ERR_NO_MEMORY;
+                if (xw_dict_begin(reply) != XW_OK ||
+                    xw_dict_end(reply) != XW_OK) {
+                    out_rc = SVCHOST_ERR_NO_MEMORY;
+                    break;
+                }
             } else {
-                if (xw_dict_begin(reply) != XW_OK) return SVCHOST_ERR_NO_MEMORY;
-                if (xw_dict_end(reply) != XW_OK) return SVCHOST_ERR_NO_MEMORY;
+                if (xw_dict_begin(reply) != XW_OK ||
+                    xw_dict_end(reply) != XW_OK) {
+                    out_rc = SVCHOST_ERR_NO_MEMORY;
+                    break;
+                }
             }
         } else {
-            if (xw_add_null(reply) != XW_OK) return SVCHOST_ERR_NO_MEMORY;
+            if (xw_add_null(reply) != XW_OK) {
+                out_rc = SVCHOST_ERR_NO_MEMORY;
+                break;
+            }
         }
     }
+    cfp_batch_close(&bctx);
+    if (out_rc != 0) return out_rc;
     if (xw_array_end(reply) != XW_OK) return SVCHOST_ERR_NO_MEMORY;
     if (xw_dict_end(reply) != XW_OK) return SVCHOST_ERR_NO_MEMORY;
     return 0;
@@ -904,12 +1154,11 @@ static int cfp_handle_multi(xw_reader *r, const xw_value *root,
 /* svchost handler.                                                    */
 /* ------------------------------------------------------------------ */
 
-int cfprefsd_svchost_handler(xw_reader *msg, xw_builder *reply, void *ctx) {
+static int cfp_dispatch(xw_reader *msg, xw_builder *reply) {
     xw_value root;
     xw_value opv;
     int64_t op = 0;
     int rc = 0;
-    (void)ctx;
     /* Verbatim trace (no-op when tracing is off). */
     (void)bsxpc_log_dict(msg, CFP_TRACE_PREFIX);
     if (xw_reader_root(msg, &root) != XW_OK ||
@@ -920,20 +1169,8 @@ int cfprefsd_svchost_handler(xw_reader *msg, xw_builder *reply, void *ctx) {
     if (xw_as_int64(&opv, &op) != XW_OK)
         return SVCHOST_ERR_BAD_MESSAGE;
     switch (op) {
-    case CFP_OP_SET: {
-        xw_value kv;
-        if (xw_dict_find_v(&root, CFP_KEY_KEY, &kv) == XW_OK) {
-            /* Op 1 set single value */
-            rc = cfp_apply_set(msg, &root, &root);
-            if (rc != 0) return rc;
-            if (xw_dict_begin(reply) != XW_OK) return SVCHOST_ERR_NO_MEMORY;
-            if (xw_dict_end(reply) != XW_OK) return SVCHOST_ERR_NO_MEMORY;
-            return 0;
-        } else {
-            /* Op 1 read domain [src: 0x183565818, 0x183569874] */
-            return cfp_apply_read(msg, &root, reply);
-        }
-    }
+    case CFP_OP_SET:
+        return cfp_op_one(msg, &root, &root, reply, NULL);
     case CFP_OP_SET_MULTIPLE:
         rc = cfp_apply_set_multiple(msg, &root, &root);
         if (rc != 0) return rc;
@@ -955,6 +1192,19 @@ int cfprefsd_svchost_handler(xw_reader *msg, xw_builder *reply, void *ctx) {
          * device trace supplies the numbers. */
         return SVCHOST_ERR_UNKNOWN_MESSAGE;
     }
+}
+
+int cfprefsd_svchost_handler(xw_reader *msg, xw_builder *reply, void *ctx) {
+    (void)ctx;
+    int rc = cfp_dispatch(msg, reply);
+    if (!rc) return 0;
+    /* CFPrefsPlistSource tests this key before interpreting a missing plist
+     * as an empty domain. Preserve the numeric error for raw XPC callers. */
+    if (xw_builder_init(reply, reply->buf, reply->cap) || xw_dict_begin(reply) ||
+        xw_dict_add_int64(reply, CFP_KEY_ERROR, rc) ||
+        xw_dict_add_string(reply, "CFPreferencesErrorDescription", "Preference request failed") ||
+        xw_dict_end(reply)) return rc;
+    return 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1058,6 +1308,10 @@ int cfprefsd_process_msg(const mach_msg_header_t *hdr, uint32_t send_size,
 int cfprefsd_init(void) {
     int rc = 0;
     if (g_cfp_inited) return KERN_SUCCESS;
+    /* The guest launcher supplies CFFIXED_USER_HOME/HOME in the environment.
+     * Resolve that root before serving requests unless already configured.
+     * A bad home still fails domain I/O without disabling other services. */
+    if (!container_home()) (void)container_setup();
     cfp_shmem_init();
     rc = svchost_register(CFP_SVC_AGENT, cfprefsd_svchost_handler,
                           NULL, NULL);

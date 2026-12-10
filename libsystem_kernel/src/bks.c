@@ -1,5 +1,9 @@
 #include "bks.h"
+#include "screen_geometry.h"
+#include "launchd.h"
 #include "linux.h"
+#include "svchost.h"
+#include "xpcwire.h"
 #include <stdint.h>
 #include <stddef.h>
 
@@ -32,70 +36,6 @@ static void bks_print_uint(uint64_t val) {
     bks_print_str(&buf[idx + 1]);
 }
 
-/* Freestanding float parser */
-static float bks_parse_float(const char **str) {
-    const char *p = *str;
-    float val = 0.0f;
-    while (*p >= '0' && *p <= '9') {
-        val = val * 10.0f + (float)(*p - '0');
-        p++;
-    }
-    if (*p == '.') {
-        p++;
-        float factor = 0.1f;
-        while (*p >= '0' && *p <= '9') {
-            val += (float)(*p - '0') * factor;
-            factor *= 0.1f;
-            p++;
-        }
-    }
-    *str = p;
-    return val;
-}
-
-/* Parse screen configuration: default 1440x3200 @ 4.0 scale (019).
- * The device is a Xiaomi 12 Pro, 1440x3200 physical pixels, and the
- * window is 360x800 pt, so 4.0 is the true scale: it makes UIScreen
- * 360x800 pt @4, the snapshot frame 1440x3200, and the presenter
- * mapping 1:1. The old default 1080x2400 @3.0 reported a smaller
- * screen than the phone has, so every frame was upscaled 4/3x by
- * the presenter and any 1 px error became visible. Override with
- * IOSWINE_SCREEN=WxH@S (e.g. 1080x2400@3 restores the old geometry
- * for an A/B device check). */
-static void bks_get_screen_info(float *out_width, float *out_height, float *out_scale, float *out_rot) {
-    float width = 1440.0f;
-    float height = 3200.0f;
-    float scale = 4.0f;
-    float rot = 0.0f;
-
-    const char *env = lsk_getenv("IOSWINE_SCREEN");
-    if (env && *env) {
-        const char *p = env;
-        float w = bks_parse_float(&p);
-        if (*p == 'x' || *p == 'X') {
-            p++;
-            float h = bks_parse_float(&p);
-            float s = 0.0f;
-            if (*p == '@') {
-                p++;
-                s = bks_parse_float(&p);
-            }
-            if (w > 0.0f && h > 0.0f) {
-                width = w;
-                height = h;
-            }
-            if (s > 0.0f) {
-                scale = s;
-            }
-        }
-    }
-
-    if (out_width) *out_width = width;
-    if (out_height) *out_height = height;
-    if (out_scale) *out_scale = scale;
-    if (out_rot) *out_rot = rot;
-}
-
 /* 60-byte MIG reply structure for BKSDisplayGetMainScreenInfo */
 typedef struct {
     mach_msg_header_t Head;      /* 24 bytes */
@@ -108,6 +48,111 @@ typedef struct {
     uint32_t          flagE;     /* 4 bytes (offset 52) */
     uint32_t          flagF;     /* 4 bytes (offset 56) */
 } bks_display_reply_t;
+
+static int cas_env_on(const char *name) {
+    const char *v = lsk_getenv(name);
+    return v && v[0] == '1' && !v[1];
+}
+
+int cas_display_enabled(void) {
+    /* The snapshot launcher uses FrontBoard for the display and local UIKit
+     * contexts. Do not advertise a compositor to remote-context clients. */
+    int layers = cas_env_on("IOSWINE_CA_LAYERS");
+    return (layers || cas_env_on("IOSWINE_SNAPSHOT")) && cas_env_on("IOSWINE_RENDERS_LOCALLY") &&
+           cas_env_on("IOSWINE_FAKEBOARD") && (layers || !cas_env_on("IOSWINE_CARENDER")) &&
+           !lsk_getenv("CA_FORCE_LOCAL_SERVER");
+}
+
+/* Use launchd's existing dynamic bootstrap registry. Dispatch the internal
+ * registration directly while holding ipc_lock: no recursive ipc_msg, reply
+ * port or change to the send count that triggers snapshot_init. */
+int cas_display_register_locked(mach_port_name_t service) {
+    xw_builder b;
+    uint8_t dict[128];
+    union { mach_msg_header_t head; uint8_t bytes[192]; } msg;
+    xw_envelope env = {0};
+    uint32_t size;
+    if (xw_builder_init(&b, dict, sizeof(dict)) || xw_dict_begin(&b) ||
+        xw_dict_add_string(&b, "name", CAS_DISPLAY_SERVICE) ||
+        xw_dict_add_mach_send(&b, "port", service, MACH_MSG_TYPE_COPY_SEND) ||
+        xw_dict_end(&b) || xw_envelope_build_reply(&env, msg.bytes, sizeof(msg),
+            dict, xw_builder_len(&b), b.descs, b.ndescs, &size)) return 0;
+    msg.head.msgh_bits = MACH_MSGH_BITS_COMPLEX | MACH_MSG_TYPE_COPY_SEND;
+    msg.head.msgh_remote_port = SVCHOST_BOOTSTRAP_PORT;
+    msg.head.msgh_id = XW_MSGH_ID_XPC | LAUNCHD_ROUTINE_REGISTER;
+    union { mach_msg_header_t head; uint8_t bytes[96]; } reply;
+    uint32_t reply_size = 0;
+    xw_reader reader;
+    xw_value v;
+    int64_t error;
+    return launchd_process_msg(&msg.head, size, reply.bytes, sizeof(reply), &reply_size) &&
+           xw_envelope_parse(reply.bytes, reply_size, &env) == XW_OK &&
+           xw_reader_init(&reader, env.payload, env.payload_len, env.descs, env.ndescs) == XW_OK &&
+           xw_dict_find(&reader, "error", &v) == XW_OK && xw_as_int64(&v, &error) == XW_OK && !error;
+}
+
+/* bplist00: object 0 is an empty array at offset 8. One-byte offset and
+ * reference widths, one object, root 0, offset table at 9 (big endian). */
+static const uint8_t cas_empty_displays[42] = {
+    'b','p','l','i','s','t','0','0', 0xa0, 8,
+    [16] = 1, [17] = 1, [25] = 1, [41] = 9,
+};
+
+#pragma pack(push, 4)
+typedef struct {
+    mach_msg_base_t base;
+    mach_msg_ool_descriptor_t plist;
+    NDR_record_t ndr;
+    uint32_t byte_count;
+} cas_displays_reply_t;
+#pragma pack(pop)
+_Static_assert(offsetof(cas_displays_reply_t, plist) == 28 &&
+               offsetof(cas_displays_reply_t, ndr) == 44 &&
+               sizeof(cas_displays_reply_t) == 56, "23G90 _CASGetDisplays reply");
+
+int cas_display_process_msg(const mach_msg_header_t *hdr, uint32_t send_size,
+                            uint8_t *reply_buf, uint32_t max_reply_size,
+                            uint32_t *out_reply_size) {
+    if (!hdr || send_size < sizeof(*hdr) || !reply_buf || !out_reply_size) return 0;
+    mach_msg_header_t head = {
+        .msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0),
+        .msgh_remote_port = hdr->msgh_local_port,
+        .msgh_id = (uint32_t)hdr->msgh_id + 100u,
+    };
+    const NDR_record_t ndr = { .int_rep = 1 };
+    int error = -301; /* MIG_BAD_ID */
+    if (hdr->msgh_id == CAS_GET_DISPLAYS) {
+        /* mach_msg supplies the send size out of band. This client actually
+         * leaves msgh_size zero in the original userspace buffer. */
+        if (send_size != 36 || (hdr->msgh_bits & MACH_MSGH_BITS_COMPLEX)) {
+            error = -304; /* MIG_BAD_ARGUMENTS */
+        } else {
+            uint32_t selector;
+            __builtin_memcpy(&selector, (const uint8_t *)hdr + 32, sizeof(selector));
+            error = selector ? KERN_FAILURE : KERN_SUCCESS;
+        }
+    }
+    if (error) {
+        if (max_reply_size < sizeof(mig_reply_error_t)) return 0;
+        head.msgh_size = sizeof(mig_reply_error_t);
+        mig_reply_error_t reply = {head, ndr, error};
+        __builtin_memcpy(reply_buf, &reply, sizeof(reply));
+    } else {
+        if (max_reply_size < sizeof(cas_displays_reply_t)) return 0;
+        head.msgh_size = sizeof(cas_displays_reply_t);
+        head.msgh_bits |= MACH_MSGH_BITS_COMPLEX;
+        cas_displays_reply_t reply = {
+            .base = {head, {1}},
+            .plist = {.address = (uintptr_t)cas_empty_displays, .deallocate = 1,
+                      .copy = 1, .type = MACH_MSG_OOL_DESCRIPTOR, .size = sizeof(cas_empty_displays)},
+            .ndr = ndr, .byte_count = sizeof(cas_empty_displays),
+        };
+        __builtin_memcpy(reply_buf, &reply, sizeof(reply));
+        if (g_ipc_trace) bks_print_str("[cas] GetDisplays 40231 -> empty display list\n");
+    }
+    *out_reply_size = head.msgh_size;
+    return 1;
+}
 
 /* Process incoming message on com.apple.backboard.display.services kobject port */
 int bks_display_process_msg(const mach_msg_header_t *hdr, uint32_t send_size,
@@ -136,17 +181,21 @@ int bks_display_process_msg(const mach_msg_header_t *hdr, uint32_t send_size,
         rep->NDR.reserved2 = 0;
 
         rep->RetCode = 0;
-        bks_get_screen_info(&rep->width, &rep->height, &rep->scale, &rep->rotation);
+        screen_geometry_t g = screen_geometry(lsk_getenv("IOSWINE_SCREEN"));
+        rep->width = (float)g.width_px;
+        rep->height = (float)g.height_px;
+        rep->scale = (float)g.scale;
+        rep->rotation = FB_DISPLAY_ROTATION;
         rep->flagE = 0;
         rep->flagF = 0;
 
         if (g_ipc_trace) {
             bks_print_str("[bks] display_services msg id=6001012 width=");
-            bks_print_uint((uint64_t)rep->width);
+            bks_print_uint((uint64_t)g.width_px);
             bks_print_str(" height=");
-            bks_print_uint((uint64_t)rep->height);
+            bks_print_uint((uint64_t)g.height_px);
             bks_print_str(" scale=");
-            bks_print_uint((uint64_t)rep->scale);
+            bks_print_uint((uint64_t)g.scale);
             bks_print_str(" -> reply size=60\n");
         }
 

@@ -2,12 +2,12 @@
 # tools/extract-liquid-glass-sysroot.sh - Extract the iOS FeatureFlags
 # plist directory (and any other plist/data dirs the Solarium / Liquid
 # Glass decision needs) from a user-supplied IPSW into the ioswine
-# sysroot.
+# sysroot. Task 021 lane 11.
 #
-# Why this exists: Aidoku (built with SDK 27.1,
-# no UIDesignRequiresCompatibility) renders the iOS 18 legacy tab
-# bar instead of the iOS 26 floating Liquid Glass one when the runtime's
-# sysroot has no /System/Library/FeatureFlags (mksysroot.sh never
+# Why this exists: on the 021 device round Aidoku (built with SDK 27.1,
+# no UIDesignRequiresCompatibility) still renders the iOS 18 legacy tab
+# bar instead of the iOS 26 floating Liquid Glass one. The runtime's
+# sysroot has no /System/Library/FeatureFlags at all (mksysroot.sh never
 # extracted it), so whatever reads the Solarium feature flag finds
 # nothing.
 #
@@ -38,7 +38,8 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
 # Directories the Liquid Glass decision reads (plist/data only).
-# FeatureFlags is the Solarium flag store.
+# FeatureFlags is the Solarium flag store; the other entries are
+# optional and are empty until verified against the supplied firmware.
 FEATURE_DIRS=(
     "System/Library/FeatureFlags"
 )
@@ -279,4 +280,4 @@ fi
 
 echo "=== Liquid Glass sysroot extraction complete ==="
 echo "Next: rebuild/push the sysroot (tools/mksysroot.sh documents the"
-echo "adb push command) and relaunch the app on the device."
+echo "adb push command). See docs/do-it-yourself.md for device setup."

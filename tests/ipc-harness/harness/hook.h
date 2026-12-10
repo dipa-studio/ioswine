@@ -1,5 +1,6 @@
 /*
- * hook.h - mock g_enqueue_hook for the ipc.c host harness.
+ * hook.h - mock g_enqueue_hook for the ipc.c host harness
+ * (task 011, Wave 1, Lane C).
  *
  * ipc.c calls the installed hook (if any) on every enqueue: normal
  * sends, kobject replies, timer fires. The mock records (port name,

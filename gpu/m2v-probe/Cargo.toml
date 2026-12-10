@@ -1,0 +1,19 @@
+[package]
+name = "m2v-probe"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "GPL-2.0-or-later"
+
+[features]
+host-monotonic-timestamps = ["metal2vulkan-runtime/host-monotonic-timestamps"]
+
+# build-android.sh fetches the exact UniXNU revision into the worktree's build/.
+[dependencies]
+ash = { version = "0.38", default-features = false, features = ["std", "loaded"] }
+libloading = "0.8"
+metal2vulkan = { version = "=0.2.0", path = "../../build/m2v-src/crates/metal2vulkan" }
+metal2vulkan-runtime = { version = "=0.2.0", path = "../../build/m2v-src/crates/metal2vulkan-runtime" }
+
+[profile.release]
+strip = "debuginfo"

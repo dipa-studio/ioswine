@@ -1,0 +1,213 @@
+#!/usr/bin/env python3
+"""Run selected, locally staged iOS apps serially through qexplore."""
+
+import argparse
+from collections import Counter
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import plistlib
+import runpy
+import signal
+import subprocess
+import sys
+import tempfile
+from xml.parsers.expat import ExpatError
+
+from qhost_lock import acquire, legacy_owner, LOCK_FD
+
+REPO = Path(__file__).resolve().parent.parent
+APPS = {
+    "aidoku": ("aidoku-0.9-4/x/Payload/Aidoku.app", "app.aidoku.Aidoku"),
+    "yattee": ("yattee-1.5.1/x/Payload/Yattee.app", "stream.yattee.app"),
+    "feather": ("feather-2.9.0/x/Payload/Feather.app", "thewonderofyou.Feather"),
+}
+
+
+def arguments():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""Example: tools/qmatrix --seconds 120 --seed 68 aidoku yattee feather
+Uses vendor-local/apps/{aidoku-0.9-4,yattee-1.5.1,feather-2.9.0}/x/Payload.
+Stages nothing; qrun's PC runtime, hostpresent and extracted apps must exist.
+Each invocation creates a new directory with summary.json and raw logs per launch.
+Per-attempt polled_activity times the first frame/window records and their quiet
+suffix through the last pre-deadline poll (milliseconds; null for untimed logs).
+The matrix holds the host-wide qrun/qtap/qexplore lock and reserves QID=qmatrix.
+qexplore uses a fresh app home on each restart. --budget yattee=30 limits its retries.
+Exit: 0 all attempts survived their budget with verified window input; 1 fault,
+missing app or incomplete coverage; 75 busy; 128+signal interrupted.""")
+    p.add_argument("apps", nargs="+", choices=APPS, help="apps in launch order (no default set)")
+    p.add_argument("--seed", action="append", type=int, help="repeat for multiple seeds per app (default: 68)")
+    p.add_argument("--seconds", type=int, default=150, help="qexplore budget per app and seed (default: 150, minimum: 10)")
+    p.add_argument("--budget", metavar="APP=SECONDS", action="append", default=[], help="override --seconds for a selected app; repeatable")
+    p.add_argument("--out", type=Path, default=REPO / "build/qmatrix", help="parent for new result directories")
+    p.add_argument("--bundle", metavar="APP=PATH", action="append", default=[], help="override a selected .app or its executable; repeatable")
+    args = p.parse_args()
+    args.seed = args.seed or [68]
+    if args.seconds < 10 or any(seed < 0 for seed in args.seed):
+        p.error("--seconds must be >= 10 and each --seed must be >= 0")
+    paths = {app: REPO / "vendor-local/apps" / APPS[app][0] for app in args.apps}
+    args.budgets = dict.fromkeys(args.apps, args.seconds)
+    for spec in args.budget:
+        app, _, seconds = spec.partition("=")
+        if app not in paths or not seconds.isascii() or not seconds.isdecimal() or int(seconds) < 10:
+            p.error("--budget requires a selected APP=SECONDS (minimum 10)")
+        args.budgets[app] = int(seconds)
+    for spec in args.bundle:
+        app, sep, path = spec.partition("=")
+        if not sep or not path or app not in paths:
+            p.error("--bundle requires a selected APP=PATH")
+        paths[app] = Path(path).expanduser().absolute()
+    return args, paths
+
+
+def executable(app, path):
+    bundle = path if path.is_dir() or path.suffix == ".app" else path.parent
+    with (bundle / "Info.plist").open("rb") as f:
+        info = plistlib.load(f)
+    if not isinstance(info, dict) or info.get("CFBundleIdentifier") != APPS[app][1]:
+        raise ValueError(f"expected bundle identifier {APPS[app][1]} in {bundle}")
+    name = info.get("CFBundleExecutable")
+    if not isinstance(name, str) or name in ("", ".", "..") or Path(name).name != name:
+        raise ValueError(f"invalid CFBundleExecutable in {bundle}")
+    exe = bundle / name
+    if path not in (bundle, exe):
+        raise ValueError(f"{path} is not the declared executable {exe}")
+    if not exe.is_file():
+        raise FileNotFoundError(f"missing bundle executable: {exe}")
+    return exe
+
+
+def classify(record, log):
+    if record["outcome"] == "survived" and record["coverage"] == "exercised":
+        return "frames+verified-touches"
+    kind = record["kind"]
+    if kind == "stall":
+        return "boot-stall" if record["reason"].startswith("boot stall") else "frame-stall"
+    if kind == "budget":
+        return "frames-without-verified-touches" if record["frames"] else "no-presented-frame"
+    if not record["frames"] and kind in ("crash", "fatal"):
+        # Handoff is to dyld's bootstrap, before initializers. Its explicit
+        # 'boot: main' marker precedes the actual call to the app entry point.
+        loader_seen = False
+        with log.open("rb") as f:
+            for line in f:
+                if b"[loader] boot: main " in line:
+                    break
+                if b"[loader]" in line:
+                    loader_seen = True
+            else:
+                if loader_seen:
+                    return "pre-main-crash" if kind == "crash" else "pre-main-fatal"
+    return kind
+
+
+def save(path, data):
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def campaign(args, paths, lock):
+    tools = REPO / "tools"
+    parse = runpy.run_path(str(tools / "qexplore-report"))["parse_log"]
+    args.out.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ-")
+    root = Path(tempfile.mkdtemp(prefix=stamp, dir=args.out.absolute()))
+    summary = root / "summary.json"
+    data = dict(apps=args.apps, seeds=args.seed, budgets=args.budgets, status="running", jobs=[])
+    save(summary, data)
+    print(f"qmatrix: {summary}", flush=True)
+
+    interrupted = 0
+    child = None
+
+    def stop(signum, _frame):
+        nonlocal interrupted
+        interrupted = interrupted or signum
+        if child is not None:
+            # qexplore handles TERM and waits for its own qrun cleanup.
+            try:
+                child.terminate()
+            except ProcessLookupError:
+                pass
+
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, stop)
+    rc = 0
+    for app, seed in ((a, s) for a in args.apps for s in args.seed):
+        if interrupted:
+            break
+        directory = root / f"{len(data['jobs']) + 1:02}-{app}-{seed}"
+        directory.mkdir()
+        job = dict(app=app, seed=seed, seconds=args.budgets[app], bundle=str(paths[app]), directory=directory.name,
+                   explorer_rc=None, attempts=[], status="running")
+        data["jobs"].append(job)
+        save(summary, data)
+        try:
+            exe = executable(app, paths[app])
+        except (OSError, ValueError, plistlib.InvalidFileException, ExpatError) as e:
+            job.update(status="missing-bundle" if isinstance(e, FileNotFoundError) else "invalid-bundle", detail=str(e))
+        else:
+            job["executable"] = str(exe)
+            busy = legacy_owner()
+            if busy:
+                job.update(status="busy", detail=busy)
+                rc = 75
+            elif not interrupted:
+                env = dict(os.environ, QEXE=str(exe), QID="qmatrix", QEXPLORE_OUTDIR=str(directory))
+                env[LOCK_FD] = str(lock.fileno())
+                with (directory / "explorer.out").open("xb") as output:
+                    child = subprocess.Popen(["nice", "-n", "10", tools / "qexplore", str(seed), str(job["seconds"])],
+                        env=env, stdout=output, stderr=subprocess.STDOUT, start_new_session=True, pass_fds=(lock.fileno(),))
+                    if interrupted:  # signal during Popen
+                        stop(interrupted, None)
+                    job["explorer_rc"] = child.wait()
+                    child = None
+                for log in sorted(directory.glob(f"{seed}-*.log"), key=lambda p: int(p.stem.split("-")[-1])):
+                    record = parse(str(log))
+                    record.update(path=str(log.relative_to(root)), result=classify(record, log))
+                    job["attempts"].append(record)
+                job["unfinished"] = [p.name for p in directory.glob("*.qrun") if not p.with_suffix(".log").is_file()]
+                if job["explorer_rc"] != 0:
+                    job["status"] = "explorer-failed"
+                elif job["unfinished"] or not job["attempts"]:
+                    job["status"] = "missing-final-log"
+                elif all(r["result"] == "frames+verified-touches" for r in job["attempts"]):
+                    job["status"] = "passed"
+                else:
+                    job["status"] = "not-passed"
+        if interrupted:
+            job["status"] = "interrupted"
+        counts = Counter(r["result"] for r in job["attempts"])
+        frames = sum(r["frames"] for r in job["attempts"])
+        print(f"{app} seed={seed} {job['status']} frames={frames} {dict(counts)} -> {directory.name}", flush=True)
+        save(summary, data)
+        if rc == 75:
+            break
+        if job["status"] != "passed":
+            rc = 1
+    if interrupted:
+        rc = 128 + interrupted
+    data.update(status="interrupted" if interrupted else "busy" if rc == 75 else "not-passed" if rc else "passed", rc=rc)
+    save(summary, data)
+    print(f"qmatrix: {data['status']}; {len(data['jobs'])} jobs -> {summary}", flush=True)
+    return rc
+
+
+def main():
+    args, paths = arguments()
+    lock = acquire()
+    if lock is None:
+        print("qmatrix: another QEMU harness is active", file=sys.stderr)
+        return 75
+    with lock:
+        return campaign(args, paths, lock)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except OSError as e:
+        sys.exit(f"qmatrix: {e}")

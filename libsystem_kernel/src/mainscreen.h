@@ -1,5 +1,5 @@
 /*
- * mainscreen.h - hook for +[UIScreen mainScreen].
+ * mainscreen.h - hook for +[UIScreen mainScreen] (ioswine 067 lane 06).
  *
  * The boot race: +[UIScreen mainScreen] throws
  * NSInternalInconsistencyException "returning nil screen from

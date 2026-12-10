@@ -16,9 +16,11 @@ typedef struct AConfiguration AConfiguration;
 
 struct AConfiguration {
     int32_t orientation;
+    int32_t density;
 };
 
 int32_t AConfiguration_getOrientation(AConfiguration *config);
+int32_t AConfiguration_getDensity(AConfiguration *config);
 
 /* Test helper (implemented in test_server_stubs.c). */
 AConfiguration *test_config_create(int32_t orientation);

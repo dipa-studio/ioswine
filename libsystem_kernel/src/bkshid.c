@@ -1,11 +1,12 @@
 /*
  * bkshid.c: in-process fake for the BackBoardServices HID event
- * delivery service.
+ * delivery service (task 018, lane B).
  *
+ * Contract: lane-a-bks-hid.md section 8 (FIXED API CONTRACT).
  * Endpoint "com.apple.backboard.hid-services.xpc" [guess, strong].
  * Transport is BSXPC over svchost; no new kobject, no ipc.c branch.
  *
- * Reply rules:
+ * Reply rules (contract 8.2/8.3):
  *  - Every parseable message gets a benign success reply: the
  *    request CID echoed with CIDr=true. The connect handshake also
  *    carries "error": 0, mirroring fakeboard's connect reply.
@@ -20,7 +21,7 @@
  *    reply and returns 0 like any other message.
  *
  * Selector spellings for record save / transaction begin / end are
- * [open]: no spelling is asserted as fact. The
+ * [open] (lane A O2/O3): no spelling is asserted as fact. The
  * handler classifies selectors with substring heuristics for its
  * diagnostic flags only (see bkshid_classify), logs every selector
  * with its CID and its bsxpc_context keys, and replies success to
@@ -106,7 +107,7 @@ static void bh_print_hex(uint64_t val) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Envelope keys.          */
+/* Envelope keys (device-verified spellings).          */
 /* ------------------------------------------------------------------ */
 
 static const bsxpc_envelope_keys BKSHID_ENV_KEYS = {
@@ -118,9 +119,9 @@ static const bsxpc_envelope_keys BKSHID_ENV_KEYS = {
 };
 
 /* ------------------------------------------------------------------ */
-/* Server-side state. Single manager, single connection              */
-/* in practice; a second connect just re-marks the connection        */
-/* established and counts again.                                     */
+/* Server-side state (contract 8.3). Single manager, single          */
+/* connection in practice; a second connect (lane A O5) just          */
+/* re-marks the connection established and counts again.             */
 /* ------------------------------------------------------------------ */
 
 static int g_bkshid_inited = 0;
@@ -165,7 +166,7 @@ void bkshid_test_reset(void) {
 /* Selector classification ([guess] heuristics, diagnostics only).   */
 /* The flags never change the reply: every selector gets the same    */
 /* benign success shape. A wrong guess here mislabels a log line,   */
-/* it cannot re-create the failure.                                  */
+/* it cannot re-create the assertion this lane removes.              */
 /* ------------------------------------------------------------------ */
 
 #define BKSHID_CLS_OTHER      0
@@ -217,8 +218,8 @@ static const char *bkshid_cls_tag(int cls) {
 /* Logging. Gated on g_ipc_trace (the first device run adds          */
 /* IOSWINE_IPC_TRACE=1). One line per message: tag, selector, CID,   */
 /* transaction flag, record-save count, bsxpc_context keys, and the  */
-/* instance name when the context carries it (FrontBoard puts        */
-/* the service name at bsxpc_context.message.s).                    */
+/* instance name when the context carries it (lane A O1: FrontBoard */
+/* puts the service name at bsxpc_context.message.s).                */
 /* ------------------------------------------------------------------ */
 
 static void bh_log_append(char *buf, size_t *pos, size_t cap,
@@ -280,7 +281,7 @@ static void bkshid_log_msg(const bsxpc_message *m, const char *tag) {
             }
         }
         /* Instance name, FrontBoard shape: bsxpc_context.message.s
-         * [open: confirm from the first device trace]. */
+         * [open: confirm from the first device trace, lane A O1]. */
         {
             xw_value mv, sv;
             const char *inst = NULL;
@@ -370,7 +371,7 @@ int bkshid_svchost_handler(xw_reader *msg, xw_builder *reply, void *ctx) {
         /* Count the save and reply success regardless of the flag:
          * the client's assertion is about its transaction state,
          * which it manages once the manager is live; refusing here
-         * would re-create the failure. */
+         * would re-create the failure this lane removes. */
         g_record_saves++;
     }
 
@@ -379,7 +380,7 @@ int bkshid_svchost_handler(xw_reader *msg, xw_builder *reply, void *ctx) {
     /* Benign success reply for every parseable message. Connect
      * mirrors fakeboard's connect reply (CID, CIDr, "error": 0);
      * every other selector gets CID + CIDr only, with no "error"
-     * key (fallback). */
+     * key (contract 8.3 fallback). */
     r = bkshid_reply_begin(reply, &parsed);
     if (r == XW_OK && is_connect) {
         r = xw_dict_add_int64(reply, "error", 0);

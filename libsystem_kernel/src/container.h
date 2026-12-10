@@ -1,5 +1,6 @@
 /*
- * container.h: app container layout and path translation for ioswine.
+ * container.h: app container layout and path translation for ioswine
+ * (task 009, S5 lane).
  *
  * The data container root is HOME. Every path the app builds goes
  * through container_join and stays under HOME; the bundle container
@@ -14,20 +15,20 @@
  * and TMPDIR in the environment. container_home() returns NULL
  * until container_setup() or container_set_home() has run.
  *
- * Design decisions:
+ * Design decisions (S5 lane, 2026-11-12):
  *
- * 1. container_join is the sandbox-enforcement point: an absolute rel
- *    and any ".." component are rejected with XW_ERR_BAD_TYPE. "."
- *    and empty components (from "//") are skipped, so the result is
- *    normalized, and the result never has a trailing slash. A rel of
- *    "." yields HOME itself.
+ * 1. container_join is the sandbox-enforcement point: an absolute rel and any ".." component are
+ *    rejected with XW_ERR_BAD_TYPE. "." and empty components (from
+ *    "//") are skipped, so the result is normalized, and the result
+ *    never has a trailing slash. A rel of "." yields HOME itself.
  * 2. container_tmp() always returns <HOME>/tmp and never reads
- *    TMPDIR. TMPDIR is <container>/tmp/ at launch anyway,
- *    so reading it could only let a path escape HOME.
+ *    TMPDIR. TMPDIR is <container>/tmp/ at launch anyway, so reading it could only let a path
+ *    escape HOME.
  * 3. The bundle root is set by the launcher via
  *    container_set_bundle() (derived from argv[0] / the dyld image
- *    path, never from HOME). There is no env var for it.
- *    container_bundle() returns XW_ERR_NOT_FOUND until it is set.
+ *    path, never from HOME). There
+ *    is no env var for it. container_bundle() returns
+ *    XW_ERR_NOT_FOUND until it is set.
  * 4. Group containers are pre-registered by the launcher via the
  *    additive container_set_group() (the launcher resolves a group
  *    id to a path with its own metadata-plist scan of
@@ -37,9 +38,9 @@
  * 5. No mkdir anywhere in this file. container.h is pure path
  *    translation. On real iOS the installer creates the container
  *    directories; in ioswine the launcher plays installd's role and
- *    owns the fake filesystem tree, and any writing component creates a
- *    missing parent on first write without letting an absolute iOS path
- *    reach the Android mkdirat before the fake root is in place.
+ *    owns the fake filesystem tree, and a writing lane creates a
+ *    missing parent on first write, without letting an absolute iOS path reach
+ *    the Android mkdirat before the fake root is in place.
  * 6. Stored roots are normalized: trailing '/' characters are
  *    stripped at set time, so every path function returns an exact
  *    string with no trailing slash.
@@ -71,8 +72,7 @@
 #include "xpcwire.h"
 
 /* Limits. Container paths are long (two UUIDs, about 90 chars
- * before the subpath); 1024 leaves ample room for any subpath
- *. */
+ * before the subpath); 1024 exceeds the 512-byte minimum. */
 #define CONTAINER_MAX_PATH 1024     /* static home/bundle/group buffers */
 #define CONTAINER_MAX_GROUP_ID 128  /* longest group id we register */
 #define CONTAINER_MAX_GROUPS 8      /* pre-registered group containers */
@@ -89,8 +89,7 @@
 #define CONTAINER_HOME_MOBILE "/var/mobile"
 #define CONTAINER_HOME_ROOT "/var/root"
 
-/* Well-known relative paths inside the data container
- *. Single table: no path literal
+/* Well-known relative paths inside the data container. No path literal
  * appears in container.c. */
 #define CONTAINER_REL_DOCUMENTS "Documents"
 #define CONTAINER_REL_LIBRARY "Library"
@@ -143,8 +142,7 @@ int container_tmp(char *out, size_t cap);          /* tmp (TMPDIR ignored) */
 int container_set_bundle(const char *bundle_path);
 int container_bundle(char *out, size_t cap);
 
-/* Group container for group_id (additive, from container.md
- * section 5-7). Groups are pre-registered by the launcher with
+/* Group container for group_id. Groups are pre-registered by the launcher with
  * container_set_group(); container_group() looks the id up there
  * and returns XW_ERR_NOT_FOUND for an unregistered id. The group
  * container is outside HOME, so it is never built by joining a

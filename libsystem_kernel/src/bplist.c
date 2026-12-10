@@ -524,8 +524,9 @@ static bp_value *bp_parse_object(bp_reader *r, uint32_t idx,
         }
         secs = bp_bits_double(bp_read_be(r, off + 1u, 8u));
         ns = (secs + BP_APPLE_EPOCH_OFFSET) * 1000000000.0;
-        if (ns < -9223372036854775808.0 ||
-            ns >= 9223372036854775808.0) {
+        /* Negated so NaN (which fails every comparison) is rejected too. */
+        if (!(ns >= -9223372036854775808.0 &&
+              ns < 9223372036854775808.0)) {
             r->err = XW_ERR_BAD_TYPE;
             return NULL;
         }

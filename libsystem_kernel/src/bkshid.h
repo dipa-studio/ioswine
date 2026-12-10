@@ -1,6 +1,6 @@
 /*
  * bkshid.h: in-process fake for the BackBoardServices HID event
- * delivery service.
+ * delivery service (task 018, lane B).
  *
  * BKSHIDEventDeliveryManager (BackBoardServices) is the app-process
  * client through which UIKit tells backboardd how HID events should
@@ -8,8 +8,8 @@
  * BoardServices BSServiceConnection, so it speaks BSXPC (XPC
  * dictionaries over a Mach service), not the raw MIG protocol of
  * the display service (bks.c). The endpoint is
- * "com.apple.backboard.hid-services.xpc" [guess, strong]. The
- * BSXPC instance / interface name is [open]:
+ * "com.apple.backboard.hid-services.xpc" [guess, strong: lane A
+ * section 3.2]. The BSXPC instance / interface name is [open]:
  * this file never asserts one; the handler reads it from the
  * incoming bsxpc_context on connect and logs it.
  *
@@ -21,9 +21,8 @@
  * it; it makes the client's transaction open succeed by answering
  * every message benignly and never dropping a reply. It is about
  * key-window evaluation, not touch delivery: touches still enter
- * through -[UIEventFetcher _receiveHIDEventInternal:], and the raw
- * com.apple.backboard.hid.services event port is intentionally left
- * unanswered.
+ * through -[UIEventFetcher _receiveHIDEventInternal:], and the raw com.apple.backboard.hid.services
+ * event port is intentionally left unanswered.
  *
  * Transport: the service registers with svchost_register like
  * fakeboard does and rides the existing PORT_KOBJECT_SVCHOST branch
@@ -55,12 +54,12 @@ int bkshid_init(void);
  * Returns 0 after building a benign success reply for every
  * parseable message (never a bare {"error": ...} dict: an
  * error-shaped reply where the client expects a payload makes the
- * client throw). Returns SVCHOST_ERR_BAD_MESSAGE only
+ * client throw, cf. task 017). Returns SVCHOST_ERR_BAD_MESSAGE only
  * for input bsxpc_message_parse rejects (no CID exists to echo),
  * SVCHOST_ERR_NO_MEMORY only when the reply does not fit. */
 int bkshid_svchost_handler(xw_reader *msg, xw_builder *reply, void *ctx);
 
-/* Server-side state the deferring path needs.
+/* Server-side state the deferring path needs (contract section 8.3).
  * last_sel is the most recent bsxpc_SEL seen, NUL terminated (empty
  * when none arrived yet). The buffer is copied out; the caller owns
  * it. */

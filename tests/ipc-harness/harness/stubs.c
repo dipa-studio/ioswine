@@ -1,9 +1,9 @@
 /*
  * stubs.c - host-only stubs for the symbols ipc.c needs from the
- * rest of libsystem_kernel.
+ * rest of libsystem_kernel (task 011, Wave 1, Lane C).
  *
  * These are NOT the real implementations. They exist only so ipc.c
- * links on the host for the smoke test.
+ * links on the host for the Wave 1 smoke test.
  *
  * - launchd_process_msg / bks_display_process_msg /
  *   svchost_process_msg / iokit_process_msg: return 0, meaning
@@ -13,7 +13,7 @@
  *   So: sends to kobject ports (bootstrap 0x203, BKS display,
  *   service ports, IOKit ports) succeed in the harness but produce
  *   no reply. Do not wait on a reply port for one of those sends
- *   without a timeout. Service tests replace these stubs
+ *   without a timeout. Wave 2 service tests replace these stubs
  *   with the real dispatch files (launchd.c, bks.c, svchost.c,
  *   iokit.c) or with richer scripted stubs.
  * - mach_absolute_time: CLOCK_MONOTONIC nanoseconds. ipc.c pairs
@@ -132,7 +132,7 @@ int mach_vm_deallocate(uint32_t target, uint64_t address, uint64_t size) {
     return munmap((void *)(uintptr_t)address, size) == 0 ? 0 : -1;
 }
 
-/* Stubs for hooks added to ipc.c (2026-11-13). */
+/* Stubs for hooks added to ipc.c after task 011 (orchestrator, 2026-11-13). */
 #include <stdint.h>
 struct mach_msg_header_stub;
 int notifyd_process_msg(const void *hdr, uint32_t send_size, uint8_t *rep, uint32_t cap, uint32_t *out) {

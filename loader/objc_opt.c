@@ -1,5 +1,5 @@
 /* Lookups in the shared cache's prebuilt ObjC hash tables.
-   Implementation of loader/objc_opt.h. Freestanding, loader runtime only. */
+   Implementation of loader/objc_opt.h (task 008). Freestanding, loader runtime only. */
 #include "objc_opt.h"
 #include "rt.h"
 
@@ -57,7 +57,7 @@ static inline void mix64(uint64_t *a, uint64_t *b, uint64_t *c) {
     *c -= *a; *c -= *b; *c ^= (*b >> 22);
 }
 
-static uint64_t lookup8(const uint8_t *k, size_t length, uint64_t level) {
+uint64_t objc_opt_lookup8(const uint8_t *k, size_t length, uint64_t level) {
     uint64_t a = level;
     uint64_t b = level;
     uint64_t c = 0x9e3779b97f4a7c13ull;
@@ -113,7 +113,7 @@ static int find_table_index(const uint8_t *tbl, const char *name, uint32_t *out_
     if (hdr->capacity == 0) return 0;
 
     size_t len = strlen(name);
-    uint64_t h = lookup8((const uint8_t *)name, len, hdr->salt);
+    uint64_t h = objc_opt_lookup8((const uint8_t *)name, len, hdr->salt);
     uint32_t h_shift = (hdr->shift == 64) ? 0 : (uint32_t)(h >> hdr->shift);
     uint32_t tab_idx = (uint32_t)(h & hdr->mask);
 

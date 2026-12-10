@@ -1,0 +1,29 @@
+diff --git a/crates/metal2vulkan-runtime/src/instance.rs b/crates/metal2vulkan-runtime/src/instance.rs
+index 9dd320a..66b2eec 100644
+--- a/crates/metal2vulkan-runtime/src/instance.rs
++++ b/crates/metal2vulkan-runtime/src/instance.rs
+@@ -114,6 +114,24 @@ impl Instance {
+     ) -> Result<Instance, Error> {
+         // SAFETY: the loader at the caller's path is one, by the caller.
+         let entry = unsafe { load(loader) }.map_err(Error::Loader)?;
++        unsafe { Self::create_with_entry(entry, extensions, drivers, presentation) }
++    }
++
++    /// Open one offscreen ICD directly on a host without direct-driver loading.
++    ///
++    /// # Safety
++    /// The caller negotiated the ICD interface and keeps its library loaded until
++    /// all instances, devices and outstanding teardowns using it are gone.
++    pub unsafe fn from_offscreen_icd(entry: ash::Entry) -> Result<Instance, Error> {
++        unsafe { Self::create_with_entry(entry, &[], &[], false) }
++    }
++
++    unsafe fn create_with_entry(
++        entry: ash::Entry,
++        extensions: &[&CStr],
++        drivers: &[vk::PFN_vkGetInstanceProcAddr],
++        presentation: bool,
++    ) -> Result<Instance, Error> {
+         // SAFETY: the loader is loaded.
+         let loader = names(unsafe { entry.enumerate_instance_extension_properties(None) })?;
+         let mut offered = Vec::new();

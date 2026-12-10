@@ -1,5 +1,5 @@
 /* sim_test.c: host simulator test for the fake FrontBoard / RunningBoard
- * services on the REAL BSXPC wire.
+ * services on the REAL BSXPC wire (task 014).
  *
  * A fake "client" built with xpcwire replays the exact device messages
  * measured on 2026-11-12 against fakeboard + fakerb
@@ -7,7 +7,7 @@
  * prints a PASS line, and a TOTAL line at the end. The process returns
  * nonzero on any failed check.
  *
- * The device vectors (golden, measured on device 2026-11-12):
+ * The device vectors (golden, [src: device 2026-11-12]):
  *   (a) w00t (msgh_id 0x77303074, MOVE_RECEIVE of the client's
  *       connection port + MOVE_SEND of its endpoint, no XPC payload,
  *       consumed by ipc.c, no reply) then "connect" to
@@ -23,7 +23,7 @@
  *       identity "sceneID:<bundle>-default", settings 1440x3200
  *       @ scale 4.
  *
- * The "connect" reply rule (resolving a crash where
+ * The "connect" reply rule (the open crash in lsk-notes section 18:
  * libxpc crashes in its async-reply hook after fakeboard's reply to
  * "connect" arrives): reply ONLY when the incoming msgh_id is
  * 0x40000000 (expects a reply); NO reply for 0x10000000 (one-way
@@ -50,7 +50,7 @@
  * it only to assert its shape, and starts driving the fake from the
  * "connect" message that follows it.
  *
- * API used (bsxpc.h): bsxpc_envelope_keys (key_bsxpc, key_context, key_cid,
+ * Contract API from bsxpc.h: bsxpc_envelope_keys (key_bsxpc, key_context, key_cid,
  * key_cidr, key_sel), bsxpc_message / bsxpc_message_parse (tolerant:
  * a key that is absent clears its has_* flag and leaves the field
  * at its zero value; a key with the wrong type, or a root that is
@@ -65,7 +65,8 @@
  * "reply") and bsxpc_message_begin / begin_arguments / end are gone
  * and are not used anywhere in this file.
  *
- * Build (run from tests/host).
+ * Build the simulator with the sources listed by tools/host_tests.sh
+ * and run it from the repository root for the main bundle fixture.
  * The target linux.h is aarch64-only, so the build needs a host
  * shim. The shim lives in the tree at tests/host/host-shim/linux.h
  * (build scaffolding, not a deliverable). A plain -Ihost-shim does
@@ -77,20 +78,23 @@
  *   B=/tmp/fbw-build/src; mkdir -p $B
  *   Copy the tree's libsystem_kernel headers and sources into $B,
  *   then overwrite the aarch64 linux.h with the host shim:
- *   cp tests/host/host-shim/linux.h $B/linux.h
+ *   cp ~/workspace/ioswine/src-1112c/tests/host/host-shim/linux.h \
+ *      $B/linux.h
  *   cp ../../src/bsxpc.h ../../src/bsxpc.c ../../src/fakeboard.h \
  *      ../../src/fakeboard.c ../../src/fakerb.h ../../src/fakerb.c \
  *      ../../src/fakeboard_names.h $B/
  *   Plain:
  *     cc -std=c99 -Wall -Wextra -Werror -O1 -iquote $B \
  *        -o /tmp/sim_test sim_test.c \
- *        $B/bsxpc.c $B/fakeboard.c $B/fakerb.c $B/xpcwire.c $B/svchost.c
+ *        $B/bsxpc.c $B/fakeboard.c $B/fakerb.c $B/xpcwire.c $B/svchost.c \
+ *        $B/lsd.c $B/csops.c $B/bplist.c $B/container.c
  *     /tmp/sim_test
  *   ASan+UBSan (same command with sanitizers, run the same way):
  *     cc -std=c99 -Wall -Wextra -Werror -O1 -g \
  *        -fsanitize=address,undefined -fno-sanitize-recover=all \
  *        -iquote $B -o /tmp/sim_test_asan sim_test.c \
- *        $B/bsxpc.c $B/fakeboard.c $B/fakerb.c $B/xpcwire.c $B/svchost.c
+ *        $B/bsxpc.c $B/fakeboard.c $B/fakerb.c $B/xpcwire.c $B/svchost.c \
+ *        $B/lsd.c $B/csops.c $B/bplist.c $B/container.c
  *     /tmp/sim_test_asan
  *
  * No em dashes are used in this file.
@@ -100,6 +104,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <stdarg.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include "xpcwire.h"
@@ -109,6 +114,8 @@
 #include "fakerb.h"
 #include "fakeboard_names.h"
 #include "launchd.h"
+#include "lsd.h"
+#include "container.h"
 
 /* ------------------------------------------------------------------ */
 /* Test constants (fake client identity).                              */
@@ -116,6 +123,7 @@
 
 #define SIM_PID 4242u
 #define SIM_BUNDLE "com.example.Aidoku"
+#define SIM_PROFILE_BUNDLE "org.example.ProfileReader"
 #define SIM_CLIENT_PORT ((mach_port_name_t)0x4000)
 #define SIM_ENDPOINT_PORT ((mach_port_name_t)0x4002)
 #define SIM_FB_REPLY_PORT ((mach_port_name_t)0x3000)
@@ -123,13 +131,13 @@
 
 /* The w00t message id (0x77303074, ASCII "w00t"). */
 #define SIM_MSGH_ID_W00T 0x77303074u
-/* XPC message ids on connection ports (measured on device 2026-11-12). */
+/* XPC message ids on connection ports [src: device 2026-11-12]. */
 #define SIM_MSGH_ID_XPC_NO_REPLY 0x10000000u
 #define SIM_MSGH_ID_XPC_WANTS_REPLY 0x40000000u
 #define SIM_MSGH_ID_REPLY 0x20000000u
 
 /* RBS handshake argument keys. These are the argument names from the
- * protocol trace (RBSHandshakeRequest, _assertionDescriptors,
+ * task file (RBSHandshakeRequest, _assertionDescriptors,
  * _savedEndowments); they are client-side vector data, not entries
  * in the fakeboard names table, so they live here as literals. */
 #define SIM_RBS_KEY_REQUEST "RBSHandshakeRequest"
@@ -141,6 +149,25 @@
 /* ------------------------------------------------------------------ */
 
 int g_ipc_trace = 0;
+
+/* Darwin entry points used by the real LaunchServices profile reader. */
+uint32_t _getuid(void) {
+    return 501;
+}
+
+int _fcntl(int fd, int cmd, ...) {
+    if (cmd != 50 /* F_GETPATH */) return -1;
+    va_list args;
+    va_start(args, cmd);
+    char *path = va_arg(args, char *);
+    va_end(args);
+    char link[64];
+    snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(link, path, CONTAINER_MAX_PATH);
+    if (n < 0 || n >= CONTAINER_MAX_PATH) return -1;
+    path[n] = '\0';
+    return 0;
+}
 
 const char *lsk_getenv(const char *name) {
     return getenv(name);
@@ -306,7 +333,7 @@ static void put_u32le(uint8_t *p, uint32_t v) {
     p[3] = (uint8_t)((v >> 24) & 0xffu);
 }
 
-/* The real envelope keys, from the fakeboard names table. */
+/* The real envelope keys, from the fakeboard names table (Lane B). */
 static const bsxpc_envelope_keys g_env_keys = {
     .key_bsxpc = FB_BSXPC_KEY_BSXPC,
     .key_context = FB_BSXPC_KEY_CONTEXT,
@@ -348,7 +375,7 @@ static int sim_ctx_initialize(xw_builder *b) {
 /* RBS handshake context: RBSHandshakeRequest (the process identity),
  * _assertionDescriptors (empty: no assertions held yet) and
  * _savedEndowments (empty: endowments are saved later). The
- * argument names are from the protocol trace; the request dict shape
+ * argument names are from the task file; the request dict shape
  * (pid + bundle id) is [guess]. */
 static int sim_ctx_handshake(xw_builder *b) {
     int r = xw_dict_add_dict_begin(b, SIM_RBS_KEY_REQUEST);
@@ -368,7 +395,7 @@ static int sim_ctx_handshake(xw_builder *b) {
 /* Build a real BSXPC envelope dict:
  *   { "bsxpc": kind, "bsxpc_context": {...}, "bsxpc_CID": cid,
  *     "bsxpc_CIDr": cidr, "bsxpc_SEL": sel }
- * The key order follows the protocol trace listing. XPC dicts are
+ * The key order follows the task file's listing. XPC dicts are
  * unordered, so the order is cosmetic. */
 static int build_bsxpc_msg(uint8_t *body, uint32_t cap,
                            const char *kind, const char *sel,
@@ -682,8 +709,7 @@ static int find_obj_in_arr(const xw_value *arr, uint64_t id,
     return XW_ERR_NOT_FOUND;
 }
 
-/* Check an FBSSceneSettingsDiff dict for the 1440x3200 @ scale 4 shape. */
-static void check_settings_diff(const xw_value *diff, int fg) {
+static void check_settings_diff(const xw_value *diff, int fg, double width, double height, double scale) {
     xw_value main_diff, main_changes, bskeys, flags, objects;
     xw_value other_diff, other_changes;
     xw_value frame_val, disp_val, disp_mode, px_arr, bnd_arr, v;
@@ -725,7 +751,7 @@ static void check_settings_diff(const xw_value *diff, int fg) {
     CHECK(ptr != NULL && len == sizeof(rect));
     memcpy(rect, ptr, sizeof(rect));
     CHECK(rect[0] == 0.0 && rect[1] == 0.0 &&
-          rect[2] == 360.0 && rect[3] == 800.0);
+          rect[2] == width / scale && rect[3] == height / scale);
 
     /* displayConfiguration -> FBSDisplayConfiguration */
     CHECK_RC(find_obj_in_arr(&objects, FB_CORE_HASH_DISPLAY_CONFIG,
@@ -737,7 +763,7 @@ static void check_settings_diff(const xw_value *diff, int fg) {
     CHECK(n == 2);
     CHECK_RC(xw_array_at_v(&px_arr, 0, &v)); CHECK_RC(xw_as_double(&v, &d0));
     CHECK_RC(xw_array_at_v(&px_arr, 1, &v)); CHECK_RC(xw_as_double(&v, &d1));
-    CHECK(d0 == 1440.0 && d1 == 3200.0);
+    CHECK(d0 == width && d1 == height);
     CHECK_RC(xw_dict_find_v(&disp_val, FB_DISP_BOUNDS, &bnd_arr));
     CHECK_RC(xw_array_len_v(&bnd_arr, &n));
     CHECK(n == 4);
@@ -745,10 +771,21 @@ static void check_settings_diff(const xw_value *diff, int fg) {
     CHECK_RC(xw_array_at_v(&bnd_arr, 1, &v)); CHECK_RC(xw_as_double(&v, &d1));
     CHECK_RC(xw_array_at_v(&bnd_arr, 2, &v)); CHECK_RC(xw_as_double(&v, &d2));
     CHECK_RC(xw_array_at_v(&bnd_arr, 3, &v)); CHECK_RC(xw_as_double(&v, &d3));
-    CHECK(d0 == 0.0 && d1 == 0.0 && d2 == 360.0 && d3 == 800.0);
-    CHECK_RC(find_dict(&disp_val, FB_DISP_CURRENT_MODE, &disp_mode));
-    CHECK_RC(find_uint(&disp_mode, FB_DISPMODE_PREF_SCALE, &uv));
-    CHECK(uv == 4);
+    CHECK(d0 == 0.0 && d1 == 0.0 && d2 == width / scale && d3 == height / scale);
+    CHECK_RC(xw_dict_find_v(&disp_val, FB_DISP_NATIVE_BOUNDS, &bnd_arr));
+    CHECK_RC(xw_array_at_v(&bnd_arr, 2, &v)); CHECK_RC(xw_as_double(&v, &d2));
+    CHECK_RC(xw_array_at_v(&bnd_arr, 3, &v)); CHECK_RC(xw_as_double(&v, &d3));
+    CHECK(d2 == width && d3 == height);
+    const char *modes[] = {FB_DISP_CURRENT_MODE, FB_DISP_PREFERRED_MODE};
+    for (unsigned i = 0; i < 2; ++i) {
+        CHECK_RC(find_dict(&disp_val, modes[i], &disp_mode));
+        CHECK_RC(find_uint(&disp_mode, FB_DISPMODE_WIDTH, &uv)); CHECK(uv == (uint64_t)width);
+        CHECK_RC(find_uint(&disp_mode, FB_DISPMODE_HEIGHT, &uv)); CHECK(uv == (uint64_t)height);
+        CHECK_RC(find_uint(&disp_mode, FB_DISPMODE_PREF_SCALE, &uv));
+        CHECK_RC(xw_dict_find_v(&disp_mode, FB_DISPMODE_SCALE_OVERRIDE, &v));
+        CHECK_RC(xw_as_double(&v, &d0));
+        CHECK((d0 ? d0 : (double)uv) == scale);
+    }
 
     /* level + interfaceOrientation */
     CHECK_RC(find_obj_in_arr(&objects, FB_CORE_HASH_LEVEL, FB_CLS_NSNUMBER, &v));
@@ -764,6 +801,26 @@ static void check_settings_diff(const xw_value *diff, int fg) {
     CHECK_RC(find_dict(&other_diff, FB_DIFF_CHANGES, &other_changes));
     CHECK_RC(find_str(&other_changes, FB_BSX_KEY_CLASS, &s));
     CHECK(s != NULL && strcmp(s, FB_CLS_SETTINGS) == 0);
+
+    /* safeAreaInsetsPortrait (15) -> NSValue(UIEdgeInsets) {59, 0, 34, 0}
+     * and the status bar height (24, 25) of an iPhone 16. */
+    CHECK_RC(xw_dict_find_v(&other_changes, FB_SETTINGS_OBJECTS, &objects));
+    CHECK_RC(find_obj_in_arr(&objects, FB_UI_SET_SAFE_AREA_PORTRAIT, FB_CLS_NSVALUE,
+                             &frame_val));
+    CHECK_RC(find_str(&frame_val, FB_NSVALUE_TYPE, &s));
+    CHECK(s != NULL && strcmp(s, FB_OBJC_TYPE_UIEDGEINSETS) == 0);
+    CHECK_RC(xw_dict_find_v(&frame_val, FB_NSVALUE_DATA, &v));
+    CHECK_RC(xw_as_data(&v, &ptr, &len, &desc));
+    CHECK(ptr != NULL && len == sizeof(rect));
+    if (ptr != NULL && len == sizeof(rect)) memcpy(rect, ptr, sizeof(rect));
+    CHECK(rect[0] == 59.0 && rect[1] == 0.0 && rect[2] == 34.0 && rect[3] == 0.0);
+    CHECK_RC(find_obj_in_arr(&objects, FB_UI_SET_STATUS_BAR_HEIGHT, FB_CLS_NSNUMBER, &v));
+    CHECK_RC(xw_as_double(&v, &d0));
+    CHECK(d0 == 54.0);
+    CHECK_RC(find_obj_in_arr(&objects, FB_UI_SET_DEFAULT_STATUS_BAR_HEIGHT_PORTRAIT,
+                             FB_CLS_NSNUMBER, &v));
+    CHECK_RC(xw_as_double(&v, &d0));
+    CHECK(d0 == 54.0);
 }
 
 /* Expected scene identifier "sceneID:<bundle>-default". */
@@ -811,9 +868,10 @@ static void scen_1_connect_oneway(void) {
      * 0x10000000) with a reply port present: the fake must process
      * it (and learn the endpoint from the "endpoint" port in the
      * context, rule 1, persistent) but build NO reply. This is the
-     * rule that prevents the libxpc async-reply crash. Delivered
-     * with the endpoint port descriptor (COPY_SEND) that the
-     * mach_send value in the context requires. */
+     * rule that the libxpc async-reply crash (lsk-notes section
+     * 18) turns on. Delivered with the endpoint port descriptor
+     * (COPY_SEND) that the mach_send value in the context
+     * requires. */
     CHECK_RC(build_connect_initialize(body, sizeof(body), &body_len));
     ret = deliver(fakeboard_process_msg, g_ws_port, SIM_FB_REPLY_PORT,
                   SIM_MSGH_ID_XPC_NO_REPLY, body, body_len,
@@ -855,7 +913,7 @@ static void scen_2_connect_initialize_reply(void) {
 /* Scenario 3: RBS handshakeWithRequest:.                              */
 /* ------------------------------------------------------------------ */
 
-static void scen_3_rbs_handshake(void) {
+static void check_rbs_handshakes(const char *expected_bundle) {
     uint8_t body[2048];
     uint8_t reply[2048];
     uint32_t body_len = 0, reply_size = 0;
@@ -865,9 +923,9 @@ static void scen_3_rbs_handshake(void) {
     int cidr = -1;
     xw_envelope env;
     xw_reader rd;
-    xw_value handle;
+    xw_value handle = {0}, result = {0}, identity = {0};
+    xw_builder b;
     const char *s = NULL;
-    SCEN_BEGIN(3, "RBS handshakeWithRequest:");
     CHECK_RC(build_rbs_handshake(body, sizeof(body), &body_len));
     ret = deliver(fakerb_process_msg, g_rb_port, SIM_RB_REPLY_PORT,
                   SIM_MSGH_ID_XPC_WANTS_REPLY, body, body_len,
@@ -887,7 +945,30 @@ static void scen_3_rbs_handshake(void) {
     CHECK_RC(find_uint(&handle, FB_BSXPC_KEY_HANDLE_PID, &pid));
     CHECK(pid == SIM_PID);
     CHECK_RC(find_str(&handle, FB_BSXPC_KEY_HANDLE_BUNDLE_ID, &s));
-    CHECK(s != NULL && strcmp(s, SIM_BUNDLE) == 0);
+    CHECK(s != NULL && strcmp(s, expected_bundle) == 0);
+
+    /* The native client reaches a different encoder via the registered port. */
+    CHECK_RC(xw_builder_init(&b, body, sizeof(body)));
+    CHECK_RC(xw_dict_begin(&b));
+    CHECK_RC(xw_dict_add_string(&b, "rbs_selector", FAKERB_MSG_HANDSHAKE));
+    CHECK_RC(xw_dict_end(&b));
+    CHECK(deliver(svchost_process_msg, g_rb_port, SIM_RB_REPLY_PORT,
+                  SIM_MSGH_ID_XPC_WANTS_REPLY, body, xw_builder_len(&b),
+                  0, 0, reply, sizeof(reply), &reply_size) == 1);
+    CHECK_RC(parse_reply(reply, reply_size, &env, &rd));
+    CHECK_RC(xw_dict_find(&rd, "return-value", &result));
+    CHECK_RC(find_dict(&result, "_handle", &handle));
+    CHECK_RC(find_dict(&handle, "_identity", &identity));
+    s = NULL;
+    CHECK_RC(find_str(&identity, "_embeddedApplicationIdentifier", &s));
+    CHECK(s != NULL && strcmp(s, expected_bundle) == 0);
+}
+
+static void scen_3_rbs_handshake(void) {
+    SCEN_BEGIN(3, "RBS main bundle identity and explicit Aidoku override");
+    check_rbs_handshakes(SIM_PROFILE_BUNDLE);
+    fakerb_set_self_bundle_id(SIM_BUNDLE);
+    check_rbs_handshakes(SIM_BUNDLE);
     SCEN_END(3);
 }
 
@@ -960,7 +1041,7 @@ static void scen_4_scene_create_callout(void) {
     CHECK_RC(find_str(&params, FB_ENV_SPECIFICATION, &s));
     CHECK(s != NULL && strcmp(s, FB_SPEC_UIAPPLICATION_SCENE) == 0);
     CHECK_RC(find_dict(&params, FB_ENV_SETTINGS, &settings));
-    check_settings_diff(&settings, 1);
+    check_settings_diff(&settings, 1, 1179, 2556, 3);
 
     /* "3": UIApplicationSceneTransitionContext */
     CHECK_RC(xw_dict_find(&rd, FB_BSXPC_ARG_3, &tctx));
@@ -997,7 +1078,8 @@ static int action_fields(const xw_value *dict, char *kind, size_t kind_cap,
 
 /* Parse a lifecycle action out of a parsed callout. Tries the
  * bsxpc_context dict first (enveloped action), then the root (bare
- * action dict). The kind and target values are pinned either way. */
+ * action dict, the task-004 shape). The shape is Lane C's choice;
+ * the kind and target values are pinned either way. */
 static int callout_action(xw_reader *r, char *kind, size_t kind_cap,
                           char *target, size_t target_cap,
                           uint64_t *timeout_out) {
@@ -1051,7 +1133,7 @@ static void scen_5_lifecycle_callouts(void) {
     CHECK_RC(find_str(&identity, FB_ID_KEY_I, &s));
     CHECK(s != NULL && strcmp(s, want_id) == 0);
     CHECK_RC(xw_dict_find(&rd, FB_BSXPC_ARG_2, &settings));
-    check_settings_diff(&settings, 1);
+    check_settings_diff(&settings, 1, 1000, 1875, 2.5);
     /* Second drained callout: the bare activate action. */
     ret = fakeboard_next_callout(callout, sizeof(callout), &callout_len,
                                  &callout_id);
@@ -1126,7 +1208,7 @@ static void scen_5_lifecycle_callouts(void) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Scenario 6: BSXPC API self-check (parse + reply build).             */
+/* Scenario 6: contract API self-check (parse + reply build).          */
 /* ------------------------------------------------------------------ */
 
 static void scen_6_contract_api(void) {
@@ -1631,8 +1713,12 @@ static void scen_9_fuzz(void) {
 
 int main(void) {
     int rc = 0;
+    const char *apple[] = { "executable_path=tests/host/fixtures/ProfileReader.app/Reader", NULL };
     printf("sim_test: fake FrontBoard / RunningBoard host simulator "
-           "(real BSXPC wire)\n");
+           "(real BSXPC wire, task 014)\n");
+    /* Match init.c: load the main bundle and register LS before the boards. */
+    lsd_load_main_bundle(apple);
+    CHECK(lsd_init() == KERN_SUCCESS);
     rc = fakeboard_init();
     CHECK(rc == KERN_SUCCESS);
     if (rc != KERN_SUCCESS) {
@@ -1649,7 +1735,6 @@ int main(void) {
     }
     fakeboard_set_self_pid(SIM_PID);
     fakerb_set_self_pid(SIM_PID);
-    fakerb_set_self_bundle_id(SIM_BUNDLE);
     g_ws_port = svchost_lookup_port(FB_SVC_SYSTEMAPP_SERVICES);
     g_rb_port = svchost_lookup_port(FAKERB_SERVICE_NAME);
     g_workspace_port = svchost_lookup_port(FB_SVC_WORKSPACE_SERVICE);
@@ -1663,11 +1748,14 @@ int main(void) {
         printf("TOTAL: %d checks, %d failures\n", g_checks, g_failures);
         return 1;
     }
+    unsetenv("IOSWINE_SCREEN");
     scen_1_connect_oneway();
     scen_2_connect_initialize_reply();
     scen_3_rbs_handshake();
     scen_4_scene_create_callout();
+    setenv("IOSWINE_SCREEN", "1000x1875@2.5", 1);
     scen_5_lifecycle_callouts();
+    unsetenv("IOSWINE_SCREEN");
     scen_6_contract_api();
     scen_7_errors();
     scen_8_trace();

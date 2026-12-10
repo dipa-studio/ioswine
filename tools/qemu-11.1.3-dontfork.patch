@@ -1,0 +1,210 @@
+linux-user: apply and track MADV_DONTFORK on passthrough mappings
+
+For the 64-bit qemu-user PC runner: forward the advice to the real Linux
+kernel for ordinary mappings with matching host/guest page sizes and no
+reserved guest VA space. Record only pages the host accepted, report dc
+in guest smaps, and discard the child's stale translations after fork.
+Thread clones share the parent's VM as before. Unsupported DONTFORK
+requests continue to fail. Linux-user's single-flags mremap cannot move
+mixed inheritance on recent Linux kernels; reject it before the syscall.
+
+Apply on top of the local 11.1.3 PAC prctl change:
+  patch -p1 < /path/to/ioswine/tools/qemu-11.1.3-dontfork.patch
+  ninja -C b qemu-aarch64
+
+diff --git a/include/exec/page-protection.h b/include/exec/page-protection.h
+--- a/include/exec/page-protection.h
++++ b/include/exec/page-protection.h
+@@ -38,5 +38,7 @@
+ /* Target-specific bits that will be used via page_get_flags().  */
+ #define PAGE_TARGET_1  0x0200
+ #define PAGE_TARGET_2  0x0400
++/* linux-user: host MADV_DONTFORK was applied to this guest page. */
++#define PAGE_DONTFORK  0x0800
+ 
+ #endif
+diff --git a/include/user/page-protection.h b/include/user/page-protection.h
+--- a/include/user/page-protection.h
++++ b/include/user/page-protection.h
+@@ -38,6 +38,11 @@
+ void page_set_flags(vaddr start, vaddr last, int set_flags, int clr_flags);
+ 
+ void page_reset_target_data(vaddr start, vaddr last);
++
++/* Drop guest translations of host pages not inherited by the child. */
++void page_drop_dontfork(void);
++/* Holding mmap_lock, can a single mremap result represent this range? */
++bool page_fork_flags_uniform(vaddr start, vaddr len);
+ 
+ /**
+  * page_check_range
+diff --git a/accel/tcg/user-exec.c b/accel/tcg/user-exec.c
+--- a/accel/tcg/user-exec.c
++++ b/accel/tcg/user-exec.c
+@@ -167,6 +167,7 @@
+ } PageFlagsNode;
+ 
+ static IntervalTreeRoot pageflags_root;
++static bool have_dontfork;
+ 
+ static PageFlagsNode *pageflags_find(vaddr start, vaddr last)
+ {
+@@ -470,6 +471,10 @@
+     assert(last <= guest_addr_max);
+     assert_memory_lock();
+ 
++    if (set_flags & PAGE_DONTFORK) {
++        have_dontfork = true;
++    }
++
+     start &= TARGET_PAGE_MASK;
+     last |= ~TARGET_PAGE_MASK;
+ 
+@@ -491,6 +496,45 @@
+     if (pageflags_set_clear(start, last, set_flags, clear_flags)) {
+         tb_invalidate_phys_range(NULL, start, last);
+     }
++}
++
++bool page_fork_flags_uniform(vaddr start, vaddr len)
++{
++    assert_memory_lock();
++    if (have_dontfork) {
++        vaddr last = start + len - 1;
++        int initial = page_get_flags(start) & PAGE_DONTFORK;
++        for (PageFlagsNode *p = pageflags_find(start, last); p;
++             p = pageflags_next(p, start, last)) {
++            if ((p->flags & PAGE_DONTFORK) != initial) {
++                return false;
++            }
++        }
++    }
++    return true;
++}
++
++void page_drop_dontfork(void)
++{
++    mmap_lock();
++    if (have_dontfork) {
++        PageFlagsNode *p = pageflags_find(0, guest_addr_max);
++
++        while (p) {
++            vaddr last = p->itree.last;
++            if (p->flags & PAGE_DONTFORK) {
++                /* The host already unmapped this at fork. Only clear guest
++                 * state, including cached code. Clearing can free p. */
++                page_set_flags(p->itree.start, last, 0, PAGE_VALID);
++                p = last == guest_addr_max ? NULL
++                    : pageflags_find(last + 1, guest_addr_max);
++            } else {
++                p = pageflags_next(p, 0, guest_addr_max);
++            }
++        }
++        have_dontfork = false;
++    }
++    mmap_unlock();
+ }
+ 
+ bool page_check_range(vaddr start, vaddr len, int flags)
+diff --git a/linux-user/mmap.c b/linux-user/mmap.c
+--- a/linux-user/mmap.c
++++ b/linux-user/mmap.c
+@@ -1179,6 +1179,14 @@
+     }
+ 
+     mmap_lock();
++    /* Older kernels reject multi-VMA moves; newer ones can move ranges
++     * with different inheritance. The page_set_flags below copies only
++     * the first mapping's flags. Reject before changing either address. */
++    if (!page_fork_flags_uniform(old_addr, old_size)) {
++        mmap_unlock();
++        errno = EFAULT;
++        return -1;
++    }
+ 
+     if (flags & MREMAP_FIXED) {
+         host_addr = mremap(g2h_untagged(old_addr), old_size, new_size,
+@@ -1312,7 +1320,6 @@
+     case MADV_RANDOM:
+     case MADV_SEQUENTIAL:
+     case MADV_WILLNEED:
+-    case MADV_DOFORK:
+     case MADV_FREE:
+     case MADV_COLD:
+     case MADV_PAGEOUT:
+@@ -1340,6 +1347,45 @@
+         }
+         break;
+     case MADV_DONTFORK:
++    case MADV_DOFORK: {
++        abi_ulong done;
++
++        /* The host may remove only whole guest pages. Do not punch holes in
++         * QEMU's reserved address space; shmat and emulated mappings also
++         * require separate bookkeeping and are not passthrough mappings. */
++        if (reserved_va || qemu_real_host_page_size() != TARGET_PAGE_SIZE) {
++            ret = advice == MADV_DOFORK ? 0 : -TARGET_EINVAL;
++            break;
++        }
++        if (!page_check_range(start, len, PAGE_VALID)) {
++            ret = -TARGET_ENOMEM;
++            break;
++        }
++        if (advice == MADV_DONTFORK &&
++            !page_check_range(start, len, PAGE_PASSTHROUGH)) {
++            ret = -TARGET_EINVAL;
++            break;
++        }
++        /* madvise can change a prefix and then fail. Track exactly what
++         * the host accepted even when the guest range spans several VMAs. */
++        for (done = 0; done < len; done += TARGET_PAGE_SIZE) {
++            if (advice == MADV_DOFORK &&
++                !(page_get_flags(start + done) & PAGE_DONTFORK)) {
++                continue; /* Inherits already, including non-passthrough VMAs. */
++            }
++            ret = get_errno(madvise(g2h_untagged(start + done),
++                                    TARGET_PAGE_SIZE, advice));
++            if (ret) {
++                break;
++            }
++        }
++        if (done) {
++            page_set_flags(start, start + done - 1,
++                           advice == MADV_DONTFORK ? PAGE_DONTFORK : 0,
++                           advice == MADV_DOFORK ? PAGE_DONTFORK : 0);
++        }
++        break;
++    }
+     case MADV_HWPOISON:
+     case MADV_MERGEABLE:
+     case MADV_UNMERGEABLE:
+diff --git a/linux-user/syscall.c b/linux-user/syscall.c
+--- a/linux-user/syscall.c
++++ b/linux-user/syscall.c
+@@ -7157,6 +7157,7 @@
+             /* Child Process.  */
+             cpu_clone_regs_child(env, newsp, flags);
+             fork_end(ret);
++            page_drop_dontfork();
+             /* There is a race condition here.  The parent process could
+                theoretically read the TID in the child process before the child
+                tid is set.  This would require using either ptrace
+@@ -8562,7 +8563,7 @@
+                 "SwapPss:               0 kB\n"
+                 "Locked:                0 kB\n"
+                 "THPeligible:    0\n"
+-                "VmFlags:%s%s%s%s%s%s%s%s\n",
++                "VmFlags:%s%s%s%s%s%s%s%s%s\n",
+                 size_kb, page_size_kb, page_size_kb,
+                 (flags & PAGE_ANON ? size_kb : 0),
+                 (flags & PAGE_READ) ? " rd" : "",
+@@ -8572,7 +8573,8 @@
+                 (flags & PAGE_READ) ? " mr" : "",
+                 (flags & PAGE_WRITE_ORG) ? " mw" : "",
+                 (flags & PAGE_EXEC) ? " me" : "",
+-                mi->is_priv ? "" : " ms");
++                mi->is_priv ? "" : " ms",
++                (flags & PAGE_DONTFORK) ? " dc" : "");
+     }
+ }
+ 

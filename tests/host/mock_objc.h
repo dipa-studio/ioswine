@@ -25,7 +25,7 @@
 #include "metaldev.h"
 
 #define MOCK_OBJC_MAX_CLASSES 16
-#define MOCK_OBJC_MAX_METHODS 32
+#define MOCK_OBJC_MAX_METHODS 64
 
 struct mock_method {
     const char *sel;

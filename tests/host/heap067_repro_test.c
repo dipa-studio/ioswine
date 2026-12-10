@@ -1,15 +1,17 @@
 /*
- * heap067_repro_test.c - End-to-end host repro
+ * heap067_repro_test.c - End-to-end host repro for ioswine task 067
  * (heap corruption under random tapping).
  *
- * This is the touch-pipeline half of the repro (the $P build:
+ * This is the touch-pipeline half of the 067 repro (the $P build:
  * touch.c / present.c need the present-shim linux.h with the socket
  * syscalls, so this file builds under -iquote $B/srcp; the VM /
  * locks / render half lives in heap067_repro_vm_locks_test.c, which
- * builds under the $S shim).
+ * builds under the $S shim). Build recipes are in BUILD.txt next to
+ * this file; the integrator wires this test explicitly in
+ * run_suite with the same F swap device_log_replay_021_test uses.
  *
- * Device crash signatures targeted (plus the new TUIKB evidence
- * forwarded 2026-11-18):
+ * Device crash signatures targeted (lane 08 the 067 device trace
+ * section 3.1, plus the new TUIKB evidence forwarded 2026-11-18):
  *   S1 objc_retain+16 from -[__NSArrayM insertObject:atIndex:]
  *   S2 objc_retain+16 from -[UITouch _setResponder:]
  *   S3 AG::Graph::add_input+416 / add_output_edge+80 /
@@ -41,8 +43,7 @@
  *      selftest. Invariants: every accepted phase delivers exactly
  *      one sendEvent:, no silent loss, fingers end at 0, the tab
  *      flips, created == released.
- *   S2 route C storm (direct route on device,
- *      IOSWINE_TOUCH_DIRECT=1): same producers, KIF path. RED GATE
+ *   S2 route C storm (IOSWINE_TOUCH_DIRECT=1): same producers, KIF path. RED GATE
  *      on base: touch_direct_inject retains the HID event TWICE
  *      (touch.c, KIF branch) but touch_inject releases the parent
  *      once, so every phase leaks the parent plus its children.
@@ -344,7 +345,7 @@ typedef struct {
     uint64_t orphaned;
 } producer_arg_t;
 
-static _Atomic uint64_t g_wire_ts = 1000000;
+static uint64_t g_wire_ts = 1000000;
 
 static int inject_phase(uint32_t action, uint32_t pointer_id, float x, float y) {
     isws_touch_t t;
@@ -427,7 +428,8 @@ static void run_taps(uint32_t pointer_id, int n_taps, uint64_t seed,
          * against the stale finger, which breaks the strict
          * accepted-orphaned == sendevent accounting. The overload
          * behaviour itself (dropped UP -> stuck finger) is a real
-         * finding; the storm pins the clean-regime delivery path. */
+         * finding, recorded in FINDINGS.md; the storm pins the
+         * clean-regime delivery path. */
         usleep(1000);
     }
 }
@@ -661,7 +663,7 @@ static void test_route_c_storm(void) {
      * balances the release, so created == released and every
      * accepted phase delivers. */
     CHECK_EQ_U64((uint64_t)g_created_count, (uint64_t)g_released_count);
-    /* Correction (2026-11-19): the old gate asserted
+    /* Integrator correction (2026-11-19): the old gate asserted
      * accepted == sendevent with no orphan adjustment. Orphaned
      * follow-ons (a tap whose DOWN was dropped, so touch_inject
      * skips the MOVE/UP for a finger that never went down) are

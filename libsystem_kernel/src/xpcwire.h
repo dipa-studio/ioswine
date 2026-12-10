@@ -47,7 +47,7 @@
 #define XW_MAGIC_CPX   0x40585043U  /* bytes "CPX@" on the wire */
 #define XW_VERSION     5U
 
-/* XPC value type codes. Codes marked [unverified] in xpc-wire.md could
+/* XPC value type codes. Codes marked [unverified] in the XPC wire layout could
  * not be confirmed against a live source; the reader accepts them and
  * the builder emits them, but a real libxpc peer may use another code.
  */
@@ -244,6 +244,13 @@ typedef struct {
 int xw_reader_init(xw_reader *r, const uint8_t *buf, uint32_t len,
                    const xw_desc *descs, uint32_t ndescs);
 
+/* Trust-bridge reader: validates 23G90 data-only memory-entry descriptors
+ * (dlen > 16384), records each descriptor's logical length into
+ * data_lengths[0..ndescs-1], and rejects port/FD/endpoint descriptors.
+ */
+int xw_reader_init_data_lengths(xw_reader *r, const uint8_t *buf, uint32_t len,
+                                uint32_t ndescs, uint32_t *data_lengths);
+
 /* The root value (dictionary, array, or endpoint). */
 int xw_reader_root(xw_reader *r, xw_value *out);
 
@@ -346,3 +353,13 @@ int xw_envelope_build_reply(const xw_envelope *req, uint8_t *out, uint32_t cap,
                             const uint8_t *body, uint32_t body_len,
                             const xw_desc *descs, uint32_t ndescs,
                             uint32_t *out_len);
+
+/* In-place variant for a reply whose XPC body was already built at
+ * out + 24 (svchost / fakerb build straight into the reply buffer):
+ * moves the body up past a descriptor block for descs, writes the
+ * block and the same header as xw_envelope_build_reply (remote = the
+ * request's reply port). With ndescs == 0 the body stays in place and
+ * the message is simple. Returns 0 or a negative XW_ERR_*. */
+int xw_envelope_finish_reply(uint32_t reply_port, uint8_t *out, uint32_t cap,
+                             uint32_t body_len, const xw_desc *descs,
+                             uint32_t ndescs, uint32_t *out_len);

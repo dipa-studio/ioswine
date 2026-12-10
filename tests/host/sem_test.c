@@ -1,5 +1,5 @@
 /*
- * sem_test.c -- host test for POSIX named semaphores in libsystem_kernel/src/sem.c.
+ * sem_test.c -- host test for POSIX named semaphores in libsystem_kernel/src/sem.c (task 060).
  */
 #include <pthread.h>
 #include <stdint.h>

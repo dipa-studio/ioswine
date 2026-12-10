@@ -28,18 +28,25 @@ typedef enum {
 typedef enum {
     UI_ACT_NONE = 0,
     UI_ACT_LAUNCH,
+    UI_ACT_IMPORT,
     UI_ACT_STOP,
     UI_ACT_REFRESH,
     UI_ACT_VIEW_LOG,
     UI_ACT_LOG_BACK,
     UI_ACT_OVERLAY_STOP,
     UI_ACT_OVERLAY_HIDE,
+    /* Each picker button has its own DOWN/UP action, indexed by isws_app_t. */
+    UI_ACT_SELECT_FIRST,
+    UI_ACT_SELECT_LAST = UI_ACT_SELECT_FIRST + ISWS_APP_COUNT - 1,
 } ui_action_t;
 
 typedef struct {
     const isws_sysinfo_t *sys;
     ui_view_t view;
+    isws_app_t selected_app;
+    int32_t bottom_inset_px; /* Android navigation / gesture area inside the surface. */
     bool launching;
+    bool importing;
     bool stopping;
     const char *status_msg;
     bool have_session_stats;
@@ -58,8 +65,10 @@ typedef struct {
 } ui_overlay_state_t;
 
 typedef struct {
+    ui_rect_t btn_app[ISWS_APP_COUNT];
     ui_rect_t btn_primary;
-    bool primary_is_stop;
+    ui_rect_t btn_import;
+    ui_action_t primary_action;
     ui_rect_t btn_refresh;
     ui_rect_t btn_log;
     ui_rect_t btn_log_back;

@@ -1,0 +1,12 @@
+--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-ios ]
+install-name: '/usr/lib/libSystem.B.dylib'
+exports:
+  - targets: [ arm64-ios ]
+    symbols: [ _getpid, _getenv, _strcmp, _memcmp, _printf, _fflush, __NSConcreteGlobalBlock, __NSConcreteStackBlock,
+               __Block_object_assign, __Block_object_dispose, __Unwind_Resume, _bootstrap_port, _bootstrap_look_up,
+               _mach_task_self_, _mach_port_deallocate,
+               _socket, _connect, _getsockopt, _sendto, _recvfrom, _poll, _close, _fcntl,
+               _mach_absolute_time, _mach_timebase_info, ___error ]
+...

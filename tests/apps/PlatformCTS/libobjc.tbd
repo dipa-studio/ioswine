@@ -1,0 +1,12 @@
+--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-ios ]
+install-name: '/usr/lib/libobjc.A.dylib'
+exports:
+  - targets: [ arm64-ios ]
+    objc-classes: [ NSObject ]
+    symbols: [ ___objc_personality_v0, __objc_empty_cache, _objc_alloc, _objc_msgSend,
+               _objc_autoreleasePoolPush, _objc_autoreleasePoolPop, _objc_claimAutoreleasedReturnValue,
+               _objc_retainAutoreleasedReturnValue, _objc_retain, _objc_release, _objc_storeStrong,
+               _objc_retainBlock, _objc_getProperty, _objc_setProperty_atomic_copy, _objc_unsafeClaimAutoreleasedReturnValue ]
+...

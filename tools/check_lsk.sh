@@ -6,7 +6,8 @@ fail() {
     exit 1
 }
 
-DYLIB="build/libsystem_kernel.dylib"
+if (( $# > 1 )); then fail 'usage: tools/check_lsk.sh [path-to-dylib]'; fi
+DYLIB=${1:-build/libsystem_kernel.dylib}
 TSV="gen/data/libsystem_kernel.exports.tsv"
 
 [ -f "$DYLIB" ] || fail "$DYLIB not found"
@@ -76,5 +77,9 @@ WRITE_DISASM=$(llvm-objdump -d --disassemble-symbols=_write "$DYLIB")
 if echo "$WRITE_DISASM" | grep -q "___iosw_unimplemented"; then
     fail "_write branches to ___iosw_unimplemented (it is a stub)"
 fi
+
+echo "=== Verifying the lsk has no dyld binds (the loader has no resolver for them) ==="
+BINDS=$(llvm-objdump --macho --bind --weak-bind --lazy-bind "$DYLIB" | grep -vE '^(Bind table|Weak bind table|Lazy bind table|segment|$)' | grep -v "^$DYLIB" || true)
+[ -z "$BINDS" ] || fail "lsk has dyld binds (weak/extern self-references?): $(echo "$BINDS" | head -n 5 | tr '\n' ' ')"
 
 echo "LSK OK"

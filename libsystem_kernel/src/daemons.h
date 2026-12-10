@@ -1,5 +1,5 @@
 /*
- * daemons.h: in-process fake system services for ioswine.
+ * daemons.h: in-process fake system services for ioswine (task 009).
  *
  * daemons_init() starts every daemon service the app needs before
  * UIApplicationMain reaches didFinishLaunching: cfprefsd, notifyd,
@@ -7,8 +7,10 @@
  * layout and the code-signature/entitlement answers have no service
  * of their own, so they have no init call here.
  *
- * The service entry points are declared here and defined in
- * their own <svc>.c files.
+ * The service entry points are declared here and defined by the
+ * wave-2 service lanes in their own <svc>.c files. The host test
+ * defines test stubs for them (clearly marked) until the real
+ * services land.
  *
  * No em dashes are used in this file.
  */
@@ -23,7 +25,7 @@
  * safe. Returns KERN_SUCCESS or the first registration error. */
 int daemons_init(void);
 
-/* Service entry points. */
+/* Service entry points (wave-2 service lanes define these). */
 int cfprefsd_init(void);
 int notifyd_init(void);
 int mg_init(void);

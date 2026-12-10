@@ -15,7 +15,9 @@ import re
 import subprocess
 import sys
 
-NDK = os.environ.get("ANDROID_NDK_HOME", "/opt/android-ndk")
+NDK = os.environ.get('ANDROID_NDK_HOME') or os.environ.get('NDK')
+if not NDK:
+    raise SystemExit('Set ANDROID_NDK_HOME to the Android NDK used to build the driver.')
 SYSROOT = os.path.join(
     NDK, "toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/34"
 )

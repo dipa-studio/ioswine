@@ -1,10 +1,10 @@
 /*
- * container.c: app container layout and path translation for ioswine.
+ * container.c: app container layout and path translation for ioswine
  * Implements the container.h API.
  *
  * Pure path translation: no filesystem access, no service, no
  * allocation. All state lives in static buffers. The launcher
- * calls container_setup() once at startup; callers invoke the
+ * calls container_setup() once at startup; service lanes call the
  * path functions after that.
  *
  * String helpers are file-local (ct_ prefix), following the

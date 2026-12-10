@@ -19,7 +19,7 @@
 # so they are fetched as .debs and extracted into ./tools instead).
 set -euo pipefail
 
-NDK="${NDK:-$HOME/workspace/tools/android-ndk-r28c}"
+NDK="${NDK:-${ANDROID_NDK_HOME:-$HOME/workspace/tools/android-ndk-r28c}}"
 MESA_VERSION="26.2.7"
 MESA_TARBALL="mesa-${MESA_VERSION}.tar.xz"
 MESA_URL="https://archive.mesa3d.org/${MESA_TARBALL}"
@@ -149,7 +149,7 @@ EOF
 # requires libdrm at configure time, which is not available for Android
 # aarch64 here (no pkg-config cross libdrm, wrapdb downloads time out).
 # The runtime path is KGSL either way; the known kgsl-only SIGBUS was at
-# first present, and this build is offscreen-first.
+# first present, and this build is offscreen-first. See build-log.md.
 if [ ! -d build-android-aarch64 ]; then
   echo "== meson setup"
   venv/bin/meson setup build-android-aarch64 "mesa-${MESA_VERSION}" \

@@ -69,6 +69,7 @@ static const char *g_env_snapshot;
 static const char *g_env_png;
 static const char *g_env_backdrop_mode;
 static const char *g_env_backdrop_fill;
+static const char *g_env_glass_approx;
 static uint64_t g_now_ns;
 static char g_log_buf[8192];
 static size_t g_log_len;
@@ -92,6 +93,7 @@ static const char *test_getenv(const char *name) {
     if (strcmp(name, "IOSWINE_SNAPSHOT_PNG") == 0) return g_env_png;
     if (strcmp(name, "IOSWINE_BACKDROP_MODE") == 0) return g_env_backdrop_mode;
     if (strcmp(name, "IOSWINE_BACKDROP_FILL") == 0) return g_env_backdrop_fill;
+    if (strcmp(name, "IOSWINE_SNAPSHOT_GLASS_APPROX") == 0) return g_env_glass_approx;
     return NULL;
 }
 
@@ -143,8 +145,24 @@ enum {
     KIND_TRAIT,
 };
 
+typedef struct {
+    uint32_t pixel;
+    unsigned refs;
+} mock_color_t;
+
+static void *mock_cf_retain(void *obj) {
+    if (obj) ((mock_color_t *)obj)->refs++;
+    return obj;
+}
+
+static void mock_color_release(void *obj) {
+    mock_color_t *color = obj;
+    if (color && --color->refs == 0) free(color);
+}
+
 typedef struct mock_obj {
     int kind;
+    void *cls;
     void *items[16];
     uint64_t count;
     uint8_t hidden;
@@ -160,9 +178,12 @@ typedef struct mock_obj {
     struct mock_obj *legacy_windows;
     int tag;
     uint32_t fill_pixel;
-    /* Backdrop extensions. */
+    /* Backdrop extensions (021 lane 07). */
     struct mock_obj *sublayers_arr;
     int is_backdrop;
+    int normal_blend;
+    mock_color_t *background;
+    void *contents;
     /* Absolute point rect this layer paints, and how. */
     test_rect_t paint_rect;
     int has_paint_rect;
@@ -196,6 +217,8 @@ static mock_obj_t g_cls_uiapp = { .kind = KIND_CLASS_UIAPP };
 static mock_obj_t g_cls_uiscreen = { .kind = KIND_CLASS_UISCREEN };
 static mock_obj_t g_cls_catxn = { .kind = KIND_CLASS_CATXN };
 static int g_cls_backdrop_dummy;
+static int g_cls_effects_window, g_cls_keyboard_backdrop;
+static mock_obj_t g_normal_blend_filter;
 static mock_obj_t *g_shared_app = NULL;
 static mock_obj_t *g_main_screen = NULL;
 
@@ -256,6 +279,8 @@ static void *mock_objc_getClass(const char *name) {
     if (strcmp(name, "UIScreen") == 0) return &g_cls_uiscreen;
     if (strcmp(name, "CATransaction") == 0) return &g_cls_catxn;
     if (strcmp(name, "CABackdropLayer") == 0) return &g_cls_backdrop_dummy;
+    if (strcmp(name, "UITextEffectsWindow") == 0) return &g_cls_effects_window;
+    if (strcmp(name, "UIKBBackdropView") == 0) return &g_cls_keyboard_backdrop;
     return NULL;
 }
 
@@ -270,6 +295,8 @@ static int sel_eq(void *sel, const char *name) {
 static uint8_t mock_responds(void *obj, void *sel) {
     mock_obj_t *o = (mock_obj_t *)obj;
     if (!o) return 0;
+    if (sel_eq(sel, "isKindOfClass:")) return 1;
+    if (o == &g_normal_blend_filter) return sel_eq(sel, "UTF8String");
     switch (o->kind) {
     case KIND_CLASS_UIAPP:
         return sel_eq(sel, "sharedApplication");
@@ -296,12 +323,16 @@ static uint8_t mock_responds(void *obj, void *sel) {
     case KIND_SCREEN:
         return sel_eq(sel, "scale");
     case KIND_LAYER:
+        if (sel_eq(sel, "backgroundColor") || sel_eq(sel, "setBackgroundColor:")) return 1;
+        if (sel_eq(sel, "compositingFilter")) return o->normal_blend;
+        if (sel_eq(sel, "contents")) return 1;
         if (sel_eq(sel, "sublayers")) return o->sublayers_arr != NULL;
         if (sel_eq(sel, "delegate")) return o->delegate != NULL;
         return sel_eq(sel, "renderInContext:") || sel_eq(sel, "frame") ||
                sel_eq(sel, "isKindOfClass:") || sel_eq(sel, "setHidden:") ||
                sel_eq(sel, "isHidden");
     case KIND_VIEW:
+        if (sel_eq(sel, "layer")) return o->layer != NULL;
         if (sel_eq(sel, "superview")) return o->superview != NULL;
         if (sel_eq(sel, "effect")) return o->effect != NULL;
         if (sel_eq(sel, "traitCollection")) return o->trait != NULL;
@@ -431,6 +462,11 @@ static void mock_render_layer(mock_obj_t *o, mock_cg_ctx_t *ctx) {
     uint64_t i;
     if (!o || o->hidden) return;
     if (g_render_seq_n < 64) g_render_seq[g_render_seq_n++] = o->tag;
+    if (o->background && o->background->pixel >> 24) {
+        paint_rect_pt(ctx, o->paint_rect.origin.x, o->paint_rect.origin.y,
+                      o->paint_rect.origin.x + o->paint_rect.size.width,
+                      o->paint_rect.origin.y + o->paint_rect.size.height, o->background->pixel);
+    }
     if (o->has_paint_rect) {
         if (o->paint_streaks) {
             paint_streaks_pt(ctx, o->paint_rect.origin.x, o->paint_rect.origin.y,
@@ -463,6 +499,13 @@ static void mock_render_layer(mock_obj_t *o, mock_cg_ctx_t *ctx) {
 static void *mock_objc_msgSend_id(void *obj, void *sel, ...) {
     mock_obj_t *o = (mock_obj_t *)obj;
     if (!o) return NULL;
+    if (sel_eq(sel, "isKindOfClass:")) {
+        __builtin_va_list ap;
+        __builtin_va_start(ap, sel);
+        void *cls = __builtin_va_arg(ap, void *);
+        __builtin_va_end(ap);
+        return (void *)(uintptr_t)(cls == o->cls || (cls == &g_cls_backdrop_dummy && o->is_backdrop));
+    }
     if (sel_eq(sel, "respondsToSelector:")) {
         __builtin_va_list ap;
         __builtin_va_start(ap, sel);
@@ -506,15 +549,20 @@ static void *mock_objc_msgSend_id(void *obj, void *sel, ...) {
         if (sel_eq(sel, "layoutIfNeeded")) return NULL;
     }
     if (o->kind == KIND_LAYER) {
+        if (sel_eq(sel, "compositingFilter")) return o->normal_blend ? &g_normal_blend_filter : NULL;
+        if (sel_eq(sel, "contents")) return o->contents;
         if (sel_eq(sel, "isHidden")) return (void *)(uintptr_t)o->hidden;
         if (sel_eq(sel, "sublayers")) return o->sublayers_arr;
         if (sel_eq(sel, "delegate")) return o->delegate;
-        if (sel_eq(sel, "isKindOfClass:")) {
+        if (sel_eq(sel, "backgroundColor")) return o->background;
+        if (sel_eq(sel, "setBackgroundColor:")) {
             __builtin_va_list ap;
             __builtin_va_start(ap, sel);
-            void *cls = __builtin_va_arg(ap, void *);
+            mock_color_t *new_color = mock_cf_retain(__builtin_va_arg(ap, void *));
             __builtin_va_end(ap);
-            return (void *)(uintptr_t)(cls == &g_cls_backdrop_dummy && o->is_backdrop);
+            mock_color_release(o->background);
+            o->background = new_color;
+            return NULL;
         }
         if (sel_eq(sel, "setHidden:")) {
             __builtin_va_list ap;
@@ -533,7 +581,9 @@ static void *mock_objc_msgSend_id(void *obj, void *sel, ...) {
             return NULL;
         }
     }
+    if (o == &g_normal_blend_filter && sel_eq(sel, "UTF8String")) return (void *)"normalBlendMode";
     if (o->kind == KIND_VIEW) {
+        if (sel_eq(sel, "layer")) return o->layer;
         if (sel_eq(sel, "superview")) return o->superview;
         if (sel_eq(sel, "effect")) return o->effect;
         if (sel_eq(sel, "traitCollection")) return o->trait;
@@ -591,6 +641,17 @@ static void *mock_cg_cs_create(void) {
 }
 
 static void mock_cg_cs_release(void *cs) { (void)cs; }
+
+static void *mock_cg_color_create(void *space, const double *components) {
+    (void)space;
+    mock_color_t *color = malloc(sizeof(*color));
+    color->pixel = ((uint32_t)(components[3] * 255 + 0.5) << 24) |
+                   ((uint32_t)(components[0] * 255 + 0.5) << 16) |
+                   ((uint32_t)(components[1] * 255 + 0.5) << 8) |
+                   (uint32_t)(components[2] * 255 + 0.5);
+    color->refs = 1;
+    return color;
+}
 
 static void *mock_cg_ctx_create(void *data, size_t w, size_t h, size_t bpc,
                                 size_t bpr, void *cs, uint32_t bitmapInfo) {
@@ -689,6 +750,9 @@ static void *mock_dlsym(const char *name) {
     if (strcmp(name, "objc_autoreleasePoolPop") == 0) return (void *)mock_pool_pop;
     if (strcmp(name, "CGColorSpaceCreateDeviceRGB") == 0) return (void *)mock_cg_cs_create;
     if (strcmp(name, "CGColorSpaceRelease") == 0) return (void *)mock_cg_cs_release;
+    if (strcmp(name, "CGColorCreate") == 0) return (void *)mock_cg_color_create;
+    if (strcmp(name, "CGColorRelease") == 0) return (void *)mock_color_release;
+    if (strcmp(name, "CFRetain") == 0) return (void *)mock_cf_retain;
     if (strcmp(name, "CGBitmapContextCreate") == 0) return (void *)mock_cg_ctx_create;
     if (strcmp(name, "CGContextRelease") == 0) return (void *)mock_cg_ctx_release;
     if (strcmp(name, "CGContextTranslateCTM") == 0) return (void *)mock_cg_translate;
@@ -722,6 +786,7 @@ static void reset_all(void) {
     g_env_png = NULL;
     g_env_backdrop_mode = NULL;
     g_env_backdrop_fill = NULL;
+    g_env_glass_approx = NULL;
     g_now_ns = 0;
     g_dlsym_calls = 0;
     g_dispatch_after_calls = 0;
@@ -929,7 +994,77 @@ static void check_glyph_edges(uint32_t fill) {
     CHECK(n_edge == 816u);
 }
 
+static void check_keyboard_backdrop(const char *mode) {
+    reset_all();
+    g_env_snapshot = "1";
+    g_env_backdrop_mode = mode;
+    BUILD_SCENE(1, 1);
+    /* An opaque app tab with a black glyph directly behind the keyboard. */
+    l_beneath.paint_rect.size.height = 800;
+    arr_subs.items[1] = &l_text;
+    arr_subs.count = 2;
+
+    mock_obj_t kb = {.kind = KIND_VIEW, .cls = &g_cls_keyboard_backdrop, .trait = &trait};
+    mock_obj_t capture = {.kind = KIND_LAYER, .is_backdrop = 1,
+                          .frame = {{0, 0}, {300, 80}}};
+    mock_obj_t effects = {.kind = KIND_ARRAY, .count = 1, .items = {&capture}};
+    mock_obj_t backing = {.kind = KIND_LAYER, .delegate = &kb, .normal_blend = 1,
+                          .frame = {{20, 720}, {300, 80}}, .sublayers_arr = &effects};
+    backing.paint_rect = backing.frame;
+    kb.layer = &backing;
+    mock_obj_t key = {.kind = KIND_LAYER, .frame = {{80, 735}, {24, 20}},
+                      .has_paint_rect = 1, .paint_px = PX_WHITE};
+    key.paint_rect = key.frame;
+    mock_obj_t subs = {.kind = KIND_ARRAY, .count = 2, .items = {&backing, &key}};
+    mock_obj_t root = {.kind = KIND_LAYER, .sublayers_arr = &subs};
+    mock_obj_t win = w_main;
+    win.cls = &g_cls_effects_window;
+    win.layer = &root;
+    win.level = 10;
+    wins.items[wins.count++] = &win;
+
+    snapshot_init();
+    snapshot_test_tick();
+    CHECK(count_color_in_pt_rect(0xFFD1D5DB, 40, 740, 60, 756, 2, 1600) == 1280);
+    CHECK(count_color_in_pt_rect(PX_BLUE, 0, 750, 10, 760, 2, 1600) == 400);
+    CHECK(count_color_in_pt_rect(PX_WHITE, 80, 735, 104, 755, 2, 1600) == 1920);
+    CHECK(!backing.background && !backing.hidden && !capture.hidden);
+
+    /* No CABackdropLayer required. Re-read the trait and restore a non-nil color. */
+    effects.count = 0;
+    mock_color_t *old = mock_cg_color_create(NULL, (double[]){0, 0, 0, 0});
+    backing.background = old;
+    trait.ui_style_val = 2;
+    snapshot_test_tick();
+    CHECK(count_color_in_pt_rect(0xFF2C2C2E, 40, 740, 60, 756, 2, 1600) == 1280);
+    CHECK(backing.background == old && old->refs == 1);
+    CHECK(!capture.hidden);
+
+    backing.hidden = 1;
+    snapshot_test_tick();
+    CHECK(count_color_in_pt_rect(PX_GLYPH, 41, 741, 59, 755, 2, 1600) == 1008);
+    CHECK(backing.hidden && backing.background == old);
+    backing.hidden = 0;
+
+    /* Neither an ordinary effect in the text-effects window nor a keyboard
+     * class in an app window qualifies. A dismissed keyboard paints nothing. */
+    kb.cls = NULL;
+    snapshot_test_tick();
+    CHECK(count_color_in_pt_rect(PX_GLYPH, 41, 741, 59, 755, 2, 1600) == 1008);
+    kb.cls = &g_cls_keyboard_backdrop;
+    win.cls = NULL;
+    snapshot_test_tick();
+    CHECK(count_color_in_pt_rect(PX_GLYPH, 41, 741, 59, 755, 2, 1600) == 1008);
+    win.cls = &g_cls_effects_window;
+    win.hidden = 1;
+    snapshot_test_tick();
+    check_glyphs_exact();
+    mock_color_release(old);
+}
+
 int main(void) {
+    check_keyboard_backdrop("plain");
+    check_keyboard_backdrop("sample");
     /* 1. Plain mode, light style (UIBlurEffectStyleLight = 1). */
     reset_all();
     g_env_snapshot = "1";
@@ -949,6 +1084,57 @@ int main(void) {
         CHECK(count_tag_in_seq(20) == 0);
         CHECK(g_render_seq_n == 3);
         CHECK(g_render_seq[0] == 1 && g_render_seq[1] == 10 && g_render_seq[2] == 30);
+    }
+
+    /* A filtered container may hold the page content as well as a backdrop.
+     * The backdrop must stay out of the bitmap without taking the body and
+     * text siblings with it. A dedicated effects-only wrapper stays hidden. */
+    reset_all();
+    g_env_snapshot = "1";
+    {
+        BUILD_SCENE(1, 1);
+        l_root.normal_blend = 1;
+        snapshot_init();
+        snapshot_test_tick();
+        CHECK(count_color_in_pt_rect(PX_BLUE, 10, 10, 20, 20, 2.0, 1600) == 400);
+        check_glyphs_exact();
+        CHECK(count_tag_in_seq(20) == 0);
+        CHECK(!l_root.hidden && !l_backdrop.hidden);
+
+        arr_subs.count = 1;
+        arr_subs.items[0] = &l_backdrop;
+        g_render_seq_n = 0;
+        snapshot_test_tick();
+        CHECK(count_tag_in_seq(1) == 0);
+        CHECK(!l_root.hidden && !l_backdrop.hidden);
+
+        /* Also keep a wrapper that has its own image and no content siblings. */
+        l_root.contents = &l_root;
+        l_root.has_paint_rect = 1;
+        l_root.paint_rect = l_beneath.paint_rect;
+        l_root.paint_px = PX_BLUE;
+        g_render_seq_n = 0;
+        snapshot_test_tick();
+        CHECK(count_color_in_pt_rect(PX_BLUE, 10, 10, 20, 20, 2.0, 1600) == 400);
+        CHECK(count_tag_in_seq(20) == 0);
+    }
+
+    /* Disabling only the CPU glass approximation keeps the normal
+     * backdrop handling: the wrapper paints, but the backdrop doesn't. */
+    reset_all();
+    g_env_snapshot = "1";
+    g_env_glass_approx = "0";
+    {
+        BUILD_SCENE(1, 1);
+        l_root.normal_blend = 1;
+        arr_subs.count = 1;
+        arr_subs.items[0] = &l_backdrop;
+        snapshot_init();
+        snapshot_test_tick();
+        CHECK(strstr(g_log_buf, "CPU glass approximation disabled") != NULL);
+        CHECK(count_tag_in_seq(1) == 1);
+        CHECK(count_tag_in_seq(20) == 0);
+        CHECK(!l_backdrop.hidden);
     }
 
     /* 2. Plain mode, dark style (UIBlurEffectStyleDark = 2). */

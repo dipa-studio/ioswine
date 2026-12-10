@@ -1,6 +1,6 @@
 /*
- * hook.c - mock g_enqueue_hook for the ipc.c host harness.
- * See hook.h for details.
+ * hook.c - mock g_enqueue_hook for the ipc.c host harness
+ * (task 011, Wave 1, Lane C). See hook.h for the contract.
  *
  * No em dashes are used in this file.
  */

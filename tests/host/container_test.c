@@ -1,6 +1,7 @@
-/* container_test.c: host test for container.{c,h}.
+/* container_test.c: host test for the task 009 S5 lane
+ * (container.{c,h}).
  *
- * What it covers:
+ * Cases covered:
  *   1. Unset state: container_home() is NULL and every path
  *      function returns XW_ERR_NOT_FOUND before any set/setup.
  *   2. set_home + well-known dirs: exact strings, no trailing
@@ -55,8 +56,9 @@
  * line; main prints a TOTAL line and returns nonzero on any
  * failed check.
  *
- * Build: The -I tests/host/host-shim entry is kept first for consistency;
- * container.c does not include linux.h, so the
+ * Build (run from ~/workspace/ioswine/daemons). The -I
+ * tests/host/host-shim entry is kept first for consistency with
+ * the other lanes; container.c does not include linux.h, so the
  * shim is not strictly needed here.
  *
  *   Plain:
@@ -198,7 +200,7 @@ static int count_dir_entries(const char *dir) {
     return n;
 }
 
-/* The canonical fake home for container test cases. */
+/* Canonical home for this test container. */
 #define TEST_HOME \
     "/var/mobile/Containers/Data/Application/11111111-2222-3333-4444-555555555555"
 #define TEST_BUNDLE \
@@ -863,7 +865,7 @@ int main(void) {
     char sentinel_buf[64];
     FILE *f;
     int rc;
-    printf("container_test: host test\n");
+    printf("container_test: task 009 S5 lane host test\n");
     /* Temp dir under /tmp with one sentinel file; main verifies
      * it is unchanged after the fuzz and removes it. */
     if (mkdtemp(tmpl) == NULL) {

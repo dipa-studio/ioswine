@@ -1,0 +1,10 @@
+--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-ios ]
+install-name: '/System/Library/Frameworks/WebKit.framework/WebKit'
+exports:
+  - targets: [ arm64-ios ]
+    objc-classes: [ WKNavigation, WKPreferences, WKProcessPool, WKUserContentController,
+                    WKWebView, WKWebViewConfiguration, WKWebsiteDataStore ]
+    symbols: [ _WKXPCServiceMain, _ExtensionEventHandler ]
+...

@@ -1,0 +1,172 @@
+diff --git a/crates/metal2vulkan-runtime/Cargo.toml b/crates/metal2vulkan-runtime/Cargo.toml
+index 95e7e64..cd63f8e 100644
+--- a/crates/metal2vulkan-runtime/Cargo.toml
++++ b/crates/metal2vulkan-runtime/Cargo.toml
+@@ -18,6 +18,10 @@ autoexamples = false
+ name = "metal2vulkan_runtime"
+ path = "src/lib.rs"
+ 
++[features]
++# Offscreen Linux/Android only: allow host command times when the EXT clock is absent.
++host-monotonic-timestamps = []
++
+ [dependencies]
+ # The Vulkan API. Nothing is linked at build time: the instance opens the loader with `dlopen`.
+ ash = { workspace = true, features = ["std", "loaded"] }
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index 93a9b44..2f748d5 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -874,6 +874,7 @@ impl CommandBuffer {
+     /// hold no commands, no event wait and no event signal writes no timestamp: its start and end
+     /// are one time, the latest GPU end of its queue's command buffers before it, or its kernel
+     /// end where that is later, as Metal reports for a command buffer that does no work.
++    /// With the offscreen host-clock fallback, a nonempty buffer reports host scheduling time.
+     pub fn gpu_start_time(&self) -> u64 {
+         self.state().times.gpu_start
+     }
+@@ -889,6 +890,7 @@ impl CommandBuffer {
+     /// ([`Metrics::runtime_command_buffer_gpu_nanos`](crate::Metrics::runtime_command_buffer_gpu_nanos)).
+     /// 0 until it completes, and for one that ended with an error; its start time for one that
+     /// writes no timestamp.
++    /// With the offscreen host-clock fallback, its end is the host observation at retirement.
+     pub fn gpu_end_time(&self) -> u64 {
+         self.state().times.gpu_end
+     }
+@@ -1008,10 +1010,12 @@ impl Building {
+         let command = recorder.next(&core.device)?;
+         if !self.started {
+             self.started = true;
+-            self.stamps = core.stamps.take(&core.device, &core.counters);
+-            match self.stamps {
+-                Some(pair) => times::write_start(&core.device, command, pair.pool, pair.first),
+-                None => self.tally.count(Metric::UntimedCommandBuffers),
++            if core.calibrated.is_some() {
++                self.stamps = core.stamps.take(&core.device, &core.counters);
++                match self.stamps {
++                    Some(pair) => times::write_start(&core.device, command, pair.pool, pair.first),
++                    None => self.tally.count(Metric::UntimedCommandBuffers),
++                }
+             }
+         }
+         self.last().command = Some(command);
+@@ -1794,6 +1798,11 @@ pub(crate) fn retire(
+             state.times.gpu_start = start;
+             state.times.gpu_end = end;
+             inner.queue.last_end.fetch_max(end, Relaxed);
++        } else if core.calibrated.is_none() && error.is_none() {
++            // Host observations only; do not feed this interval to GPU metrics or scheduling.
++            state.times.gpu_start = state.times.kernel_end;
++            state.times.gpu_end = retiring;
++            inner.queue.last_end.fetch_max(retiring, Relaxed);
+         }
+         let stages = (gpu_times.filter(|_| error.is_none()))
+             .map(|(start, end)| (state.times.kernel_end, start, end));
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 744ff59..3ceb79a 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -258,8 +258,8 @@ pub(crate) struct Core {
+     pub(crate) counters: Counters,
+     /// What the device's timestamps count.
+     pub(crate) ticks: Ticks,
+-    /// `VK_EXT_calibrated_timestamps`, the floor's: the GPU's clock read with the host's.
+-    pub(crate) calibrated: ash::ext::calibrated_timestamps::Device,
++    /// GPU-to-host clock calibration, only when the device enabled the extension.
++    pub(crate) calibrated: Option<ash::ext::calibrated_timestamps::Device>,
+     /// Device creation enabled the attachment feedback loop (`floor::Capabilities::feedback_loop`):
+     /// every render pipeline takes its colour flag, and a draw reads an attachment of its pass
+     /// with the image in the feedback layout.
+@@ -715,7 +715,8 @@ impl Device {
+             properties.properties.limits.timestamp_period,
+             families[family as usize].timestamp_valid_bits,
+         );
+-        let calibrated = ash::ext::calibrated_timestamps::Device::new(vk_instance, &device);
++        let calibrated = enabled(ash::ext::calibrated_timestamps::NAME)
++            .then(|| ash::ext::calibrated_timestamps::Device::new(vk_instance, &device));
+         // SAFETY: the device was made from `raw` with `capabilities.extensions`.
+         let imports = unsafe {
+             Imports::new(
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index f907ed1..a9040b7 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -1319,16 +1319,19 @@ pub(crate) fn decide_for(device: &Queried, presentation: bool) -> Result<Capabil
+             missing: vec![Missing::Version(device.version)],
+         });
+     }
+-    let mut missing = Vec::new();
+-    for &extension in DEVICE_EXTENSIONS
+-        .iter()
++    let listed =
++        |extension: &CStr| (device.extensions.iter()).any(|name| name.as_c_str() == extension);
++    let clock = ash::ext::calibrated_timestamps::NAME;
++    let host_timestamps = cfg!(all(
++        feature = "host-monotonic-timestamps",
++        any(target_os = "linux", target_os = "android")
++    )) && !presentation && !listed(clock);
++    let required_extensions = DEVICE_EXTENSIONS.iter()
+         .filter(|&&extension| presentation || extension != ash::khr::swapchain::NAME)
+-    {
+-        if !device
+-            .extensions
+-            .iter()
+-            .any(|name| name.as_c_str() == extension)
+-        {
++        .filter(|&&extension| !host_timestamps || extension != clock);
++    let mut missing = Vec::new();
++    for &extension in required_extensions.clone() {
++        if !listed(extension) {
+             missing.push(Missing::Extension(extension));
+         }
+     }
+@@ -1379,7 +1382,7 @@ pub(crate) fn decide_for(device: &Queried, presentation: bool) -> Result<Capabil
+         missing.extend(lacking);
+     }
+     for domain in TIME_DOMAINS {
+-        if !device.time_domains.contains(&domain) {
++        if !host_timestamps && !device.time_domains.contains(&domain) {
+             missing.push(Missing::TimeDomain(time_domain_name(domain)));
+         }
+     }
+@@ -1395,8 +1398,6 @@ pub(crate) fn decide_for(device: &Queried, presentation: bool) -> Result<Capabil
+     {
+         *(feature.field)(&mut features) = *(feature.field)(&mut reported);
+     }
+-    let listed =
+-        |extension: &CStr| (device.extensions.iter()).any(|name| name.as_c_str() == extension);
+     let attachment_reads = second_elements_fit(device);
+     let feedback_loop = attachment_reads
+         && ATTACHMENT_READ_EXTENSIONS.iter().all(|&name| listed(name))
+@@ -1448,9 +1449,7 @@ pub(crate) fn decide_for(device: &Queried, presentation: bool) -> Result<Capabil
+         attachment_reads,
+         feedback_loop,
+         features,
+-        extensions: DEVICE_EXTENSIONS
+-            .iter()
+-            .filter(|&&extension| presentation || extension != ash::khr::swapchain::NAME)
++        extensions: required_extensions
+             .chain(
+                 OPTIONAL_EXTENSIONS
+                     .iter()
+diff --git a/crates/metal2vulkan-runtime/src/times.rs b/crates/metal2vulkan-runtime/src/times.rs
+index 2d703c9..c1c75b2 100644
+--- a/crates/metal2vulkan-runtime/src/times.rs
++++ b/crates/metal2vulkan-runtime/src/times.rs
+@@ -167,6 +167,7 @@ pub(crate) struct Calibration {
+ impl Calibration {
+     /// Reads the two clocks in one call, or None where the call fails.
+     pub(crate) fn read(core: &Core) -> Option<Calibration> {
++        let calibrated = core.calibrated.as_ref()?;
+         let infos = [
+             vk::CalibratedTimestampInfoKHR::default().time_domain(vk::TimeDomainKHR::DEVICE),
+             vk::CalibratedTimestampInfoKHR::default().time_domain(HOST_DOMAIN),
+@@ -174,7 +175,7 @@ impl Calibration {
+         // The call's own time, counted with it (`Metrics::calibrations`): two clock reads.
+         let began = host_time();
+         // SAFETY: the device enables the extension (the floor's), and calibrates both domains.
+-        let read = unsafe { core.calibrated.get_calibrated_timestamps(&infos) };
++        let read = unsafe { calibrated.get_calibrated_timestamps(&infos) };
+         core.counters.calibrated(host_time().saturating_sub(began));
+         let (values, _) = read.ok()?;
+         let host = host_nanos(values[1])?;

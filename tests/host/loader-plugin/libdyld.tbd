@@ -1,0 +1,8 @@
+--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-ios ]
+install-name: '/usr/lib/system/libdyld.dylib'
+exports:
+  - targets: [ arm64-ios ]
+    symbols: [ _dlopen, _dlopen_preflight, _dlclose, _dlsym ]
+...

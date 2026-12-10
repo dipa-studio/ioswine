@@ -1,12 +1,34 @@
 #!/bin/sh
 # qrun - run an iOS binary under qemu-aarch64 on the PC (crash repro without the phone).
-# usage: tools/qrun [seconds] [exe]   (default: 150 s, Aidoku). Log: /data/local/tmp/ioswine/q.log
-# Optional QID=n isolates socket, ctl/png/log files (-qN), HOME (home/aidoku-qN), and PID tracking.
-T=${1:-150}; EXE=${2:-Aidoku.app/Aidoku}
+# usage: tools/qrun [seconds [exe [guest_arg ...]]]   (default: 150 s, Aidoku). Log: /data/local/tmp/ioswine/q.log
+# Optional QID=n isolates socket, ctl/png/log files (-qN), the app home, and PID tracking.
+# Optional QLOADER=path overrides the guest loader (default: $REPO/build/ioswine-loader if built, else ./ioswine-loader).
+# QSTAGE overrides the absolute runtime/scratch directory, QHOSTPRESENT the host presenter.
 SCRIPT=$(readlink -f "$0" 2>/dev/null || echo "$0")
 REPO=$(cd "$(dirname "$SCRIPT")/.." && pwd)
-D=/data/local/tmp/ioswine
+case "${QID:-}" in *[!A-Za-z0-9._-]*) echo 'qrun: invalid QID' >&2; exit 2;; esac
+. "$REPO/tools/qsession.sh"
+# The lock re-execs qrun with the original argv; consume our fields only now.
+T=${1:-150}; EXE=${2:-Aidoku.app/Aidoku}
+if [ "$#" -ge 2 ]; then shift 2; else set --; fi
+# The guest retains the socket, but cannot accidentally authorize a nested run.
+unset IOSWINE_QLOCK_FD
+if [ -n "${QLOADER:-}" ]; then
+  LOADER="$QLOADER"
+  case "$LOADER" in
+    /*) ;;
+    *) [ ! -e "$LOADER" ] || LOADER=$(readlink -f "$LOADER") ;;
+  esac
+elif [ -f "$REPO/build/ioswine-loader" ] && [ -x "$REPO/build/ioswine-loader" ]; then
+  LOADER="$REPO/build/ioswine-loader"
+else
+  LOADER=./ioswine-loader
+fi
 cd "$D" || exit 1
+if [ -n "${QLOADER:-}" ] && { [ ! -f "$LOADER" ] || [ ! -x "$LOADER" ]; }; then
+  echo "qrun: QLOADER not executable: $LOADER" >&2
+  exit 1
+fi
 
 if [ -n "${QID:-}" ]; then
   SFX="-q${QID}"
@@ -15,7 +37,6 @@ if [ -n "${QID:-}" ]; then
   PNG="$D/host-frame${SFX}.png"
   HP_LOG="$D/hostpresent${SFX}.log"
   Q_LOG="$D/q${SFX}.log"
-  APP_HOME="$D/home/aidoku${SFX}"
   HP_PIDFILE="$D/hostpresent${SFX}.pid"
   Q_PIDFILE="$D/qemu${SFX}.pid"
   TMOUT_PIDFILE="$D/timeout${SFX}.pid"
@@ -26,92 +47,135 @@ else
   PNG="$D/host-frame.png"
   HP_LOG="$D/hostpresent.log"
   Q_LOG="$D/q.log"
-  APP_HOME="$D/home/aidoku"
   HP_PIDFILE=""
   Q_PIDFILE=""
   TMOUT_PIDFILE=""
 fi
 
-# fresh app container each run (CoreData needs Application Support; empty homes broke the store)
-if [ -n "$QID" ]; then rm -rf "$APP_HOME"; fi
-mkdir -p "$APP_HOME/tmp" "$APP_HOME/Documents" "$APP_HOME/Library/Application Support" "$APP_HOME/Library/Caches" "$APP_HOME/Library/Preferences"
-
-kill_pidfile() {
-  pf=$1; expected=$2
-  [ -n "$pf" ] && [ -f "$pf" ] || return 0
-  p=$(cat "$pf" 2>/dev/null)
-  rm -f "$pf"
-  [ -n "$p" ] || return 0
-  if kill -0 "$p" 2>/dev/null; then
-    if [ -z "$expected" ] || grep -qa "$expected" "/proc/$p/comm" 2>/dev/null || grep -qa "$expected" "/proc/$p/cmdline" 2>/dev/null; then
-      kill "$p" 2>/dev/null
-      sleep 0.2
-      kill -9 "$p" 2>/dev/null
+local_keyboard=0
+if [ -d "$EXE" ]; then plist="${EXE%/}/Info.plist"; else plist="$(dirname "$EXE")/Info.plist"; fi
+if [ -f "$plist" ]; then
+  bundle_info=$(python3 - "$plist" "$EXE" <<'PY'
+import plistlib, re, shutil, subprocess, sys
+from pathlib import Path
+with open(sys.argv[1], 'rb') as f:
+    info = plistlib.load(f)
+app_id = info.get('CFBundleIdentifier')
+if not isinstance(app_id, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9.-]*', app_id):
+    sys.exit('qrun: missing or invalid CFBundleIdentifier')
+bundle = Path(sys.argv[1]).parent
+exe = Path(sys.argv[2])
+name = info.get('CFBundleExecutable') or bundle.stem
+main = bundle / name if isinstance(name, str) and Path(name).name == name else None
+# A CLI fixture can also be an APPL bundle. Older programmatic UI apps
+# may declare no launch UI at all; their main executable imports the entry point.
+ui_keys = ('UIApplicationSceneManifest', 'UIMainStoryboardFile', 'NSMainNibFile',
+           'UILaunchScreen', 'UILaunchStoryboardName', 'UILaunchImages', 'UISupportedInterfaceOrientations')
+ui = False
+if bundle.suffix == '.app' and main and exe in (bundle, main) and main.is_file():
+    ui = any(k.split('~')[0] in ui_keys for k in info)
+    if not ui and shutil.which('llvm-nm'):
+        symbols = subprocess.run(['llvm-nm', '--undefined-only', '--format=just-symbols', str(main.absolute())],
+                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        entry_points = {b'_UIApplicationMain', b'_$s7SwiftUI3AppPAAE4mainyyFZ'}
+        ui = symbols.returncode == 0 and not entry_points.isdisjoint(symbols.stdout.splitlines())
+print('ui:' + app_id if ui else app_id)
+PY
+  ) || exit 1
+  case "$bundle_info" in ui:*) local_keyboard=${IOSWINE_LOCAL_KEYBOARD:-1} ;; esac
+  app_id=${bundle_info#ui:}
+  if [ "$app_id" = app.aidoku.Aidoku ]; then
+    APP_HOME="$D/home/aidoku${SFX}"  # Preserve existing Aidoku data.
+    export IOSWINE_SNAPSHOT_NAV_RECOVERY="${IOSWINE_SNAPSHOT_NAV_RECOVERY:-1}"
+  else
+    APP_HOME="$D/home/apps/$app_id/${QID:+run-}${QID:-default}"
+    if [ "$bundle_info" = ui:thewonderofyou.Feather ]; then
+      export IOSWINE_SNAPSHOT_NAV_RECOVERY="${IOSWINE_SNAPSHOT_NAV_RECOVERY:-sheet}"
     fi
   fi
-}
-
-# never share the socket with leftovers of an earlier run
-if [ -n "${QID:-}" ]; then
-  kill_pidfile "$HP_PIDFILE" "hostpresent"
-  kill_pidfile "$Q_PIDFILE" "qemu"
-  kill_pidfile "$TMOUT_PIDFILE" "timeout"
 else
-  kill $(pidof hostpresent qemu-aarch64-ios) 2>/dev/null; sleep 0.5
+  APP_HOME="$D/home/tests/test-$(basename "$EXE")/${QID:+run-}${QID:-default}"
 fi
+
+if [ "$local_keyboard" = 1 ]; then
+  if [ -z "${FEATUREFLAGS_ENABLED+x}${FEATUREFLAGS_DISABLED+x}" ]; then
+    if [ "${IOSWINE_LIQUID_GLASS:-0}" = 1 ]; then
+      export FEATUREFLAGS_ENABLED=SwiftUI/Solarium
+    else
+      export FEATUREFLAGS_DISABLED=SwiftUI/Solarium
+    fi
+  fi
+  case ":$FEATUREFLAGS_DISABLED:$FEATUREFLAGS_ENABLED:" in
+    *:UIKit/keyboard_oop:*) ;;
+    *) export FEATUREFLAGS_DISABLED="${FEATUREFLAGS_DISABLED:+$FEATUREFLAGS_DISABLED:}UIKit/keyboard_oop" ;;
+  esac
+  case ":$FEATUREFLAGS_DISABLED:$FEATUREFLAGS_ENABLED:" in
+    *:UIKit/UIPreferences:*) ;;
+    *) export FEATUREFLAGS_ENABLED="${FEATUREFLAGS_ENABLED:+$FEATUREFLAGS_ENABLED:}UIKit/UIPreferences" ;;
+  esac
+  export IOSWINE_KEYBOARD_LOCAL_TOUCH="${IOSWINE_KEYBOARD_LOCAL_TOUCH:-1}"
+fi
+
+# fresh app container each run (CoreData needs Application Support; empty homes broke the store)
+if [ -n "$QID" ]; then rm -rf "$APP_HOME"; fi
+mkdir -p "$APP_HOME/tmp" "$APP_HOME/Documents" "$APP_HOME/Library/Application Support" "$APP_HOME/Library/Caches" "$APP_HOME/Library/Preferences" "$APP_HOME/Library/SharedResources" || exit 1
+export IPHONE_SHARED_RESOURCES_DIRECTORY="${IPHONE_SHARED_RESOURCES_DIRECTORY:-$APP_HOME/Library/SharedResources}"
 
 HP_PID=
 TPID=
-CLEANED=0
-cleanup_hp() {
-  [ "$CLEANED" -eq 1 ] && return 0
-  CLEANED=1
+report_guest() {
+  frames=$(grep -acE '\[(snapshot|carender)\] frame ' "$Q_LOG" 2>/dev/null || true)
+  echo "rc=$1 frames=${frames:-0}"
+  grep -av 'api slot' "$Q_LOG" | grep -aE 'FATAL|CRASH|reason:|unimplemented' | sort | uniq -c | sort -rn | head -15
+}
+
+cleanup_run() {
+  trap '' INT TERM HUP
+  # GNU timeout forwards TERM to its guest and enforces the -k grace period.
   if [ -n "$TPID" ]; then
     kill "$TPID" 2>/dev/null
     wait "$TPID" 2>/dev/null
-    TPID=
-  fi
-  if [ -n "${QID:-}" ]; then
-    kill_pidfile "$Q_PIDFILE" "qemu"
-    kill_pidfile "$TMOUT_PIDFILE" "timeout"
-    rm -f "$CTL"
+    rc=$?
+    # Preserve the default qtap footer; qexplore's QID runs distinguish
+    # a harness interrupt (no rc= line) from a natural guest exit.
+    [ -n "${QID:-}" ] || report_guest "$rc"
   fi
   if [ -n "$HP_PID" ]; then
     kill "$HP_PID" 2>/dev/null
     wait "$HP_PID" 2>/dev/null
-    HP_PID=
+    rm -f "$CTL"
   fi
   if [ -n "$HP_PIDFILE" ]; then
-    rm -f "$HP_PIDFILE"
+    rm -f "$HP_PIDFILE" "$TMOUT_PIDFILE" "$Q_PIDFILE"
   fi
 }
-trap cleanup_hp EXIT
-trap 'cleanup_hp; exit 130' INT
-trap 'cleanup_hp; exit 143' TERM
+trap cleanup_run EXIT
+defer_run_signals
 
 if [ "${QPRESENT:-0}" = "1" ]; then
-  HP="$REPO/build/hostpresent"
+  HP=${QHOSTPRESENT:-$REPO/build/hostpresent}
   if [ ! -x "$HP" ]; then
     echo "qrun: $HP not found (run: make hostpresent)" >&2
     exit 1
   fi
-  HP_VSYNC=""
-  [ -n "${QVSYNC_HZ:-}" ] && HP_VSYNC="--vsync-hz $QVSYNC_HZ"
   rm -f "$CTL"
-  if [ -n "${QID:-}" ]; then
-    "$HP" --socket "$SOCK" -c "$CTL" -o "$PNG" $HP_VSYNC > "$HP_LOG" 2>&1 &
-    HP_PID=$!
-    echo "$HP_PID" > "$HP_PIDFILE"
-  else
-    "$HP" $HP_VSYNC > "$HP_LOG" 2>&1 &
-    HP_PID=$!
-  fi
+  (
+    set --
+    if [ -n "${QID:-}" ]; then
+      set -- --socket "$SOCK" -c "$CTL" -o "$PNG"
+    fi
+    [ -z "${QVSYNC_HZ:-}" ] || set -- "$@" --vsync-hz "$QVSYNC_HZ"
+    exec "$HP" "$@"
+  ) > "$HP_LOG" 2>&1 &
+  HP_PID=$!
+  [ -z "$HP_PIDFILE" ] || echo "$HP_PID" > "$HP_PIDFILE"
   i=0
-  while [ $i -lt 40 ] && [ ! -p "$CTL" ]; do
+  while [ "$pending_exit" -eq 0 ] && [ $i -lt 40 ] && [ ! -p "$CTL" ]; do
     kill -0 "$HP_PID" 2>/dev/null || break
     sleep 0.05
     i=$((i + 1))
   done
+  [ "$pending_exit" -eq 0 ] || exit "$pending_exit"
 fi
 
 CARENDER_ENV=""
@@ -119,28 +183,29 @@ if [ "${QCARENDER:-0}" = "1" ]; then
   CARENDER_ENV="IOSWINE_CARENDER=1"
 fi
 
+if [ "$local_keyboard" = 1 ]; then
+  set -- -_UIRemoteKeyboardsEnabled NO "$@"
+fi
+# QID isolates the transport and home. It must not select a different touch
+# or pthread implementation when replaying the phone's interactions.
+set -- QEMU_CPU=max IOSWINE_RENDERS_LOCALLY=1 \
+  HOME="$APP_HOME" CFFIXED_USER_HOME="$APP_HOME" TMPDIR="$APP_HOME/tmp/" \
+  IOSWINE_IOKIT=1 IOSWINE_TOUCH=1 IOSWINE_TOUCH_DIRECT=1 IOSWINE_TOUCH_TRACE=1 \
+  IOSWINE_TOUCH_TAP_HACK="${IOSWINE_TOUCH_TAP_HACK:-0}" PTHREAD_MUTEX_USE_ULOCK="${PTHREAD_MUTEX_USE_ULOCK:-1}" \
+  IOSWINE_SNAPSHOT=1 IOSWINE_SNAPSHOT_MS=50 IOSWINE_SNAPSHOT_SCALE=2 \
+  IOSWINE_NO_ANIM=1 IOSWINE_FAKEBOARD=1 IOSWINE_DSC="$D/dsc/dyld_shared_cache_arm64e" $CARENDER_ENV $QENV \
+  "${QEMU:-$HOME/bin/qemu-aarch64-ios}" "$LOADER" "$EXE" "$@"
 if [ -n "${QID:-}" ]; then
   rm -f "$Q_PIDFILE"
-  timeout -k 5 "$T" sh -c 'echo $$ > "$1"; shift; exec "$@"' _ "$Q_PIDFILE" \
-    env QEMU_CPU=max IOSWINE_SURFACE_SOCKET="$SOCK" IOSWINE_RENDERS_LOCALLY=1 \
-    HOME="$APP_HOME" CFFIXED_USER_HOME="$APP_HOME" TMPDIR="$APP_HOME/tmp/" \
-    IOSWINE_IOKIT=1 IOSWINE_TOUCH=1 IOSWINE_TOUCH_DIRECT=1 IOSWINE_TOUCH_TRACE=1 \
-    IOSWINE_SNAPSHOT=1 IOSWINE_SNAPSHOT_MS=50 IOSWINE_SNAPSHOT_SCALE=2 \
-    IOSWINE_NO_ANIM=1 IOSWINE_FAKEBOARD=1 IOSWINE_DSC="$D/dsc/dyld_shared_cache_arm64e" $CARENDER_ENV $QENV \
-    ${QEMU:-$HOME/bin/qemu-aarch64-ios} ./ioswine-loader "$EXE" > "$Q_LOG" 2>&1 &
-  TPID=$!
-  echo "$TPID" > "$TMOUT_PIDFILE"
-  wait "$TPID"
-  rc=$?
-  TPID=
+  set -- sh -c 'echo $$ > "$1" || exit 1; shift; exec "$@"' _ "$Q_PIDFILE" env IOSWINE_SURFACE_SOCKET="$SOCK" "$@"
 else
-  timeout -k 5 "$T" env QEMU_CPU=max IOSWINE_RENDERS_LOCALLY=1 HOME=$D/home/aidoku CFFIXED_USER_HOME=$D/home/aidoku \
-    TMPDIR=$D/home/aidoku/tmp/ IOSWINE_IOKIT=1 IOSWINE_TOUCH=1 IOSWINE_TOUCH_DIRECT=1 IOSWINE_TOUCH_TRACE=1 IOSWINE_TOUCH_TAP_HACK=1 PTHREAD_MUTEX_USE_ULOCK=1 IOSWINE_SNAPSHOT=1 IOSWINE_SNAPSHOT_MS=50 IOSWINE_SNAPSHOT_SCALE=2 \
-    IOSWINE_NO_ANIM=1 IOSWINE_FAKEBOARD=1 IOSWINE_DSC=$D/dsc/dyld_shared_cache_arm64e $CARENDER_ENV $QENV \
-    ${QEMU:-$HOME/bin/qemu-aarch64-ios} ./ioswine-loader "$EXE" > q.log 2>&1
-  rc=$?
+  set -- env "$@"
 fi
-cleanup_hp
-frames=$(grep -acE '\[(snapshot|carender)\] frame ' "$Q_LOG" 2>/dev/null || true)
-echo "rc=$rc frames=${frames:-0}"
-grep -av 'api slot' "$Q_LOG" | grep -aE 'FATAL|CRASH|reason:|unimplemented' | sort | uniq -c | sort -rn | head -15
+timeout -k 5 "$T" "$@" > "$Q_LOG" 2>&1 &
+TPID=$!
+[ -z "$TMOUT_PIDFILE" ] || echo "$TPID" > "$TMOUT_PIDFILE"
+handle_run_signals
+wait "$TPID"
+rc=$?
+TPID=
+report_guest "$rc"

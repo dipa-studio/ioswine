@@ -364,6 +364,10 @@ int csops_parse(const uint8_t *superblob, uint32_t len,
         out->code_directory = cd;
         out->code_directory_len = cd_len;
     }
+    if (ent7 != NULL) {
+        out->der_entitlements_blob = ent7;
+        out->der_entitlements_blob_len = ent7_blob_len;
+    }
     /* Slot 5 is preferred over slot 7 whatever the index order. */
     if (ent5 != NULL) {
         out->has_entitlements = 1;

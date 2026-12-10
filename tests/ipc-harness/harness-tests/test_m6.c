@@ -1,16 +1,16 @@
 /* test_m6.c - M6 regression: a right for a DESTROYED port must not be delivered.
  *
- * Replicates the demonstrated hazard: a message carrying a
+ * Replicates the harness lane's demonstrated hazard: a message carrying a
  * port is queued, the port is destroyed, then the message is received. The
  * base code delivered a live SEND right for the destroyed port (name
  * 0x40b, disp 17). The fix must deliver MACH_PORT_NULL instead.
  *
  * Three destroy paths are covered: ipc_port_destroy, ipc_port_mod_refs
- * (RECEIVE, -1) - the mod_refs path is the gap where mod_refs
- * cleared has_receive_right with no generation bump - and a
+ * (RECEIVE, -1) - the mod_refs path is the gap the patch lane found and
+ * fixed (it cleared has_receive_right with no generation bump) - and a
  * positive case where the port stays alive and the right is delivered.
  *
- * Regression test adopted into
+ * Written by the patch lane as a regression test; adopted into
  * harness-tests/ (built and run by build.sh, same as the other tests).
  * No em dashes are used in this file.
  */

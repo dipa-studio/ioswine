@@ -1,7 +1,7 @@
 /* webkit_test.c: host test for the WebKit launch-failure diagnostic
+ * (ioswine 021, lane 08).
  *
- *
- * Background: WKWebView needs a
+ * WKWebView needs a
  * separate WebContent process, launched on iOS 26 through
  * BrowserEngineKit/ExtensionKit (BEWebContentProcess, bundle id
  * com.apple.WebKit.WebContent) or, failing that, through
@@ -11,11 +11,11 @@
  * which libxpc maps to BOOTSTRAP_UNKNOWN_SERVICE (1102). The
  * WebProcessProxy then gets XPC_ERROR_CONNECTION_INVALID and the web
  * view stays white. There is no single-process mode in current
- * WebKit to select instead, so this test does
+ * WebKit to select instead (see the research doc), so this lane does
  * not fake a fix: it makes the failure diagnosed. launchd.c prints
  * one always-on [webkit] line per WebKit service lookup that fails,
  * so the white view is explained on device even though g_ipc_trace
- * is off there (the device logs carry no [launchd] lines at
+ * is off there (the 021 device logs carry no [launchd] lines at
  * all).
  *
  * What it covers:
@@ -80,6 +80,13 @@ int g_ipc_trace = 0;
 
 struct ipc_port *ipc_get_bks_display_port(void) { return NULL; }
 struct ipc_port *ipc_get_hidsys_port(void) { return NULL; }
+struct launchd_listener launchd_listeners[LAUNCHD_LISTENERS];
+void ipc_init(void) {}
+void ipc_lock(void) {}
+void ipc_unlock(void) {}
+mach_port_name_t ipc_launchd_copyout_listener_locked(struct launchd_listener *listener) { (void)listener; return 0; }
+struct ipc_port *ipc_named_listener_lookup_locked(const struct launchd_listener *listener) { (void)listener; return NULL; }
+struct ipc_port *ipc_desc_load_port(const uint8_t *desc_ptr) { (void)desc_ptr; return NULL; }
 struct ipc_port *ipc_port_from_name(mach_port_name_t name) {
     (void)name;
     return NULL;

@@ -1,6 +1,6 @@
-/* render_kq_concurrent_test.c - frames + kq events driven concurrently.
+/* render_kq_concurrent_test.c - frames + kq events driven concurrently (020 lane 09).
  *
- * A previous crash occurred in the workloop worker thread while
+ * The 019 device round crashed in the workloop worker thread while
  * frames were flowing and IPC trace was on. The render path must
  * provably not depend on workloop timing: its waits are a Linux
  * ppoll on the presenter socket (carender engine thread), a 1 s
@@ -127,7 +127,7 @@ void set_errno(int err) {
     (void)err;
 }
 
-/* The real carender.c is built with
+/* 024 lane 08: the real carender.c is built with
  * CARENDER_HOST_TEST=1 here, which compiles carender_init out, but
  * the real ipc.c calls it from the 50-send lazy arm. Count calls;
  * no assertion here (this test is concurrent, counts are racy). */

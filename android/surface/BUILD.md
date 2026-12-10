@@ -1,14 +1,14 @@
-# ioswine-surface: build & run
+# ioswine-surface — build & run
 
 ## Prerequisites
 
 | Tool | Expected location / version |
 |---|---|
-| Android NDK | r28c, at `~/workspace/tools/android-ndk-r28c` (set `ANDROID_NDK_HOME` to override). **Do not download it yourself if it is still downloading: the build commands below assume it is there.** |
+| Android NDK | r28c, at `~/workspace/tools/android-ndk-r28c` (set `ANDROID_NDK_HOME` to override). **Do not download it yourself if it is still downloading — the build commands below assume it is there.** |
 | Android SDK build-tools | 34.0.0 or newer, at `$ANDROID_SDK_ROOT/build-tools/<ver>/` (`aapt2`, `zipalign`, `apksigner`). `platforms/android-34/android.jar` is also needed. |
 | JDK | any JDK with `keytool` (17+ is fine) for the debug keystore |
 | Host compiler | `cc` (gcc/clang) for the unit test and the loopback client |
-| adb | with the phone reachable; use `DEV_SERIAL` if several devices are attached |
+| adb | with the zeus reachable; use `DEV_SERIAL` if several devices are attached |
 
 ### If the SDK / build-tools are missing
 
@@ -43,7 +43,7 @@ cc -std=c11 -Wall -Wextra -I src/common \
 ## Host loopback client (no device, no NDK)
 
 Exercises the whole client: HELLO + memfd via SCM_RIGHTS, PRESENT
-pacing, FRAME_DONE latency, synthetic touches, INFO mapping: against
+pacing, FRAME_DONE latency, synthetic touches, INFO mapping — against
 an in-process fake server over a socketpair.
 
 ```sh
@@ -57,7 +57,7 @@ IOSWINE_LOOPBACK=1 /tmp/ioswine-client-host --width 640 --height 480 --fps 30 --
 ```
 
 Note: at 1080x2400 the loopback client only reaches ~18 fps on this
-VM: that is the test pattern's own per-pixel cost (a `sin`/`fmod`
+VM — that is the test pattern's own per-pixel cost (a `sin`/`fmod`
 per pixel over 2.6 M pixels), not a protocol limit; the
 PRESENT→FRAME_DONE latency stays ~0.1 ms in loopback.
 
@@ -117,25 +117,25 @@ $ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/clang \
 No `-lpthread` on the Android build: bionic carries pthread in libc and
 the NDK linker has no `libpthread.a` (adding it fails the link).
 `-lpthread` is only for the host builds above, where it is correct.
-`package.sh` also exports `ANDROID_NDK_HOME` before running CMake,
-because `src/server/CMakeLists.txt` reads `$ENV{ANDROID_NDK_HOME}`
-for the `native_app_glue` source: without the export the .so build
-fails to find it.
+`package.sh` also exports the resolved `ANDROID_NDK_HOME` before running
+CMake. The presenter no longer uses `native_app_glue`: `presenter_jni.c`
+connects the Java Activity to `server.c`. `aapt2 compile` packages the
+launch theme in `src/server/res/`; every other view is built in Java.
 
 ### Experimental EGL path
 
 Off by default. To try it (see the warning in `src/server/server_egl.c`
-: it is written but not compiled or tested on device):
+— it is written but not compiled or tested on device):
 
 ```sh
 cmake -S src/server -B build/server-cmake -DIOSWINE_USE_EGL=ON ...
 ```
 
 Note: enabling the flag only compiles `server_egl.c` into the .so;
-the call sites in `server.c` are intentionally not wired yet: see the
+the call sites in `server.c` are intentionally not wired yet — see the
 header comment in `server_egl.c` for what to hook up.
 
-## Install & run on the phone
+## Install & run on zeus
 
 ```sh
 adb install -r build/ioswine-surface.apk
@@ -191,7 +191,7 @@ ioswine-surface: stats: presented=1234 dropped=0 copied=123456789 bytes
 
 Which presentation path is active: the `window ... CPU swizzle
 BGRA->RGBA active` line means the primary `ANativeWindow_lock` path.
-There is no other path in the default build: if you enabled the EGL
+There is no other path in the default build — if you enabled the EGL
 path you will see `egl: initialised ...` instead (and only after
 wiring the call sites, see above).
 
@@ -206,8 +206,8 @@ stats line and that the client is not stuck waiting for READY.
 |---|---|
 | `aapt2: command not found` | build-tools not on PATH; set `ANDROID_SDK_ROOT` (see §1) |
 | `android.jar` missing | `sdkmanager "platforms;android-34"` |
-| APK installs but crashes on launch | check `adb logcat --pid=$(adb shell pidof org.ioswine.surface)` for a `dlopen` failure: usually a missing `lib_name` meta-data or an ABI mismatch (must be `arm64-v8a`) |
-| Client: `connect failed` | presenter app not in the foreground; Android may have killed it: relaunch it |
+| APK installs but crashes on launch | check `adb logcat --pid=$(adb shell pidof org.ioswine.surface)` for a `dlopen` failure — usually a missing `lib_name` meta-data or an ABI mismatch (must be `arm64-v8a`) |
+| Client: `connect failed` | presenter app not in the foreground; Android may have killed it — relaunch it |
 | Client: `no READY from server` | server rejected the HELLO (see logcat for the reason) or the socket thread died |
 | Frames present but touch does nothing | touch coordinates are mapped with the latest INFO; check the client printed an `info:` line |
-| `dropped=` climbing in server stats | client is presenting faster than the server acks (ignoring max-in-flight): the client paces on acks, so this should stay at 0 with the test client |
+| `dropped=` climbing in server stats | client is presenting faster than the server acks (ignoring max-in-flight) — the client paces on acks, so this should stay at 0 with the test client |

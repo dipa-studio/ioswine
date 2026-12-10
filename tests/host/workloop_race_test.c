@@ -1,7 +1,7 @@
 /* workloop_race_test.c - Drive the kq/wq state machine through the
- * device crash sequence.
+ * 019 device crash sequence (task 053).
  *
- * Device facts:
+ * Device observations:
  *   [thread] wq-create tid=0x694d prio=0x644005 workloop id=0x50694c800
  *   wq_trampoline: slot=0 wlh=0x50694c800 flags=0x464005 nevents=1
  *   [lsk CRASH] sig=0x0000000000000004 pc=0x00000001be0214ec
@@ -23,11 +23,11 @@
  * host). It pins the exact flag values and the dispatch / busy /
  * ownership / return invariants. The libdispatch trap itself is
  * NOT reproducible on host (no libdispatch here): most of this
- * test is a conformance pin and regression guard, not a
+ * test is a conformance pin and a guard for lane 03's fix, not a
  * red/green gate for the crash. One scenario IS a gate: the
  * stale-out_wlh regression (test_get_next_ready_no_stale_wlh)
- * FAILS on the unpatched tree and PASSES with the fix. Where the current code already satisfies an
- * invariant, the test says so (workq.c IDLE-path rollback, not host-testable).
+ * FAILS on the unpatched tree and PASSES once lane 03 merges. Where the current code already satisfies an
+ * invariant, the test says so; the workq.c IDLE-path rollback is not host-testable.
  *
  * Plain cc + ASan/UBSan on Linux host. No Apple code, no device.
  */
@@ -37,6 +37,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <pthread.h>
+#include <sched.h>
+#include <unistd.h>
 
 #include "workq.h"
 #include "ipc.h"
@@ -60,8 +63,9 @@ int _mach_timebase_info(void *info) {
     p[1] = 1;
     return 0;
 }
+static _Thread_local uint32_t thread_port = 0x303;
 uint32_t _mach_thread_self(void) {
-    return 0x303; /* main thread */
+    return thread_port;
 }
 int _mach_vm_allocate(uint32_t target, uint64_t *address, uint64_t size, int flags) {
     (void)target;
@@ -249,6 +253,8 @@ int workq_dispatch_kevent(uint64_t wlh, const struct kevent_qos_s *ev, int neven
 }
 void workq_lock(void) {}
 void workq_unlock(void) {}
+static const uint64_t contended_wlh = 0x700000000ULL;
+static unsigned waiter_done[40];
 int workq_is_wlh_busy(uint64_t wlh) {
     return model_busy(wlh);
 }
@@ -257,8 +263,8 @@ int workq_set_wlh_busy(uint64_t wlh, int busy) {
 }
 
 /* Servicer return for wlh, as lsk_workq_kernreturn does on
- * WQOPS_THREAD_WORKLOOP_RETURN: clear busy, then wake a blocked
- * sync waiter if one is still waiting (kevent_workloop_wake_waiter). */
+ * WQOPS_THREAD_WORKLOOP_RETURN: clear busy, then forget a servicer
+ * owner (kevent_workloop_wake_waiter). Blocked waiters stay blocked. */
 static void servicer_return(uint64_t wlh) {
     workq_set_wlh_busy(wlh, 0);
     kevent_workloop_wake_waiter(wlh);
@@ -472,8 +478,16 @@ static void test_owned_hold_and_release(void) {
     struct kevent_qos_s ev[1];
     int n;
     clear_dispatched();
-    /* Sync waiter 0x303 (this thread, per the _mach_thread_self
-     * stub) takes ownership of the unowned, unbusy workloop. */
+    /* The drainer pre-posts SYNC_WAKE for waiter 0x303 (this thread, per
+     * the _mach_thread_self stub), making it the owner; the waiter's
+     * SYNC_WAIT then returns at once. */
+    memset(&ch, 0, sizeof(ch));
+    ch.ident = WAITER_TID;
+    ch.filter = EVFILT_WORKLOOP;
+    ch.flags = EV_ADD | EV_DISABLE;
+    ch.fflags = NOTE_WL_SYNC_WAKE;
+    n = kevent_apply_changes(WLH_CRASH, &ch, 1, ev, 1, KEVENT_FLAG_ERROR_EVENTS);
+    check(n == 0, "pre-posted SYNC_WAKE applies");
     memset(&ch, 0, sizeof(ch));
     ch.ident = WAITER_TID;
     ch.filter = EVFILT_WORKLOOP;
@@ -481,9 +495,7 @@ static void test_owned_hold_and_release(void) {
     ch.qos = QOS_CRASH;
     ch.fflags = NOTE_WL_SYNC_WAIT;
     n = kevent_apply_changes(WLH_CRASH, &ch, 1, ev, 1, 0);
-    /* The waiter takes ownership directly (uncontended) and its own
-     * collect returns the sync-wait event: that is how the waiter
-     * learns it owns the workloop. */
+    /* Already the owner: its own collect returns the sync-wait event. */
     check(n == 1, "sync-wait attach collects its own wait event");
     check(ev[0].filter == EVFILT_WORKLOOP, "wait event is EVFILT_WORKLOOP");
     check(ev[0].ident == WAITER_TID, "wait event ident is the waiter");
@@ -556,7 +568,7 @@ static void test_busy_table_full(void) {
     servicer_return(WLH_OTHER);
 }
 
-/* Regression test (fix: reset *out_wlh on every no-work
+/* Lane 03 regression (their fix: reset *out_wlh on every no-work
  * exit of kevent_get_next_ready, and require nev > 0 in the park
  * loop). Unpatched, get_next_ready sets *out_wlh right after the
  * busy claim and the count==0 path releases the claim and keeps
@@ -569,7 +581,7 @@ static void test_busy_table_full(void) {
  * no ownership, so get_next_ready claims the wlh, finds nothing
  * deliverable (workloop knotes never go to a servicer), and
  * returns 0. FAILS on the unpatched tree (out_wlh stays
- * WLH_OTHER), PASSES with the fix. */
+ * WLH_OTHER), PASSES once lane 03 merges. */
 static void test_get_next_ready_no_stale_wlh(void) {
     struct kevent_qos_s ch;
     struct kevent_qos_s ev[1];
@@ -597,6 +609,66 @@ static void test_get_next_ready_no_stale_wlh(void) {
     check(n == 0, "waiter knote delete returns 0 events");
 }
 
+static void *contended_wait(void *arg) {
+    unsigned i = (unsigned)(uintptr_t)arg;
+    thread_port = 0x503 + 4*i;
+    struct kevent_qos_s ch = { .ident = thread_port, .filter = EVFILT_WORKLOOP,
+        .flags = EV_ADD, .fflags = NOTE_WL_SYNC_WAIT }, event;
+    assert(kevent_apply_changes(contended_wlh, &ch, 1, &event, 1, 0) == 1);
+    assert(event.ident == thread_port && event.fflags == NOTE_WL_SYNC_WAKE);
+    assert(kevent_wl_owner_locked(contended_wlh) == thread_port);
+    ch.flags = EV_DELETE;
+    ch.fflags = NOTE_WL_END_OWNERSHIP;
+    assert(!kevent_apply_changes(contended_wlh, &ch, 1, NULL, 0, 0));
+    __atomic_store_n(&waiter_done[i], 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+/* 40 waiters block on one unowned, unbusy workloop. None may wake on its
+ * own, on a servicer return, or on another waiter's END_OWNERSHIP: each
+ * wakes only on the SYNC_WAKE naming it (the drainer's handoff after it
+ * popped that waiter's dispatch_sync context). */
+static void test_many_waiters(void) {
+    pthread_t threads[40];
+    alarm(20);
+    for (unsigned i = 0; i < 40; ++i)
+        assert(!pthread_create(&threads[i], NULL, contended_wait, (void *)(uintptr_t)i));
+    usleep(200000);
+    servicer_return(contended_wlh);
+    usleep(50000);
+    unsigned early = 0;
+    for (unsigned i = 0; i < 40; ++i) early += __atomic_load_n(&waiter_done[i], __ATOMIC_ACQUIRE);
+    check(early == 0, "no waiter wakes without its SYNC_WAKE");
+    for (unsigned i = 0; i < 40; ++i) {
+        unsigned k = 39 - i;
+        struct kevent_qos_s wake = { .ident = 0x503 + 4*k, .filter = EVFILT_WORKLOOP,
+            .flags = EV_ADD, .fflags = NOTE_WL_SYNC_WAKE };
+        assert(!kevent_apply_changes(contended_wlh, &wake, 1, NULL, 0, KEVENT_FLAG_ERROR_EVENTS));
+        assert(!pthread_join(threads[k], NULL));
+        unsigned others = 0;
+        for (unsigned j = 0; j < k; ++j) others += __atomic_load_n(&waiter_done[j], __ATOMIC_ACQUIRE);
+        if (others) check(0, "END_OWNERSHIP did not hand the queue to another waiter");
+    }
+    alarm(0);
+    check(!kevent_wl_owner_locked(contended_wlh), "40 simultaneous waiters completed directed handoffs");
+}
+
+static void test_owner_capacity(void) {
+    uint64_t base = 0x800000000ULL;
+    struct kevent_qos_s ch = { .ident = thread_port, .filter = EVFILT_WORKLOOP,
+        .flags = EV_ADD, .fflags = NOTE_WL_SYNC_WAKE }, event;
+    for (unsigned i = 0; i < 128; ++i)
+        assert(kevent_apply_changes(base+i, &ch, 1, &event, 1, 0) == 1);
+    assert(kevent_apply_changes(base+128, &ch, 1, &event, 1, KEVENT_FLAG_ERROR_EVENTS) == 1);
+    check((event.flags & EV_ERROR) && event.data == 12, "owner table full reports ENOMEM");
+    ch.flags = EV_DELETE;
+    ch.fflags = NOTE_WL_END_OWNERSHIP;
+    for (unsigned i = 0; i < 128; ++i) {
+        assert(kevent_wl_owner_locked(base+i) == thread_port);
+        assert(!kevent_apply_changes(base+i, &ch, 1, NULL, 0, 0));
+    }
+}
+
 int main(void) {
     if (!alloc_wl_state()) {
         fprintf(stderr, "workloop_race_test: no in-window state word (ASan owns the debounce window); running with ext[1] = 0\n");
@@ -608,6 +680,8 @@ int main(void) {
     test_owned_hold_and_release();
     test_busy_table_full();
     test_get_next_ready_no_stale_wlh();
+    test_many_waiters();
+    test_owner_capacity();
     printf("workloop_race_test: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures ? 1 : 0;
 }

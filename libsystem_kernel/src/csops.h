@@ -16,7 +16,7 @@
  * against the XNU codesign.h / cs_blobs.h for iOS 26.6.2 before the
  * syscall wrapper hardcodes them.
  *
- * Conventions:
+ * Code-signing conventions used here:
  * - csops_info.entitlements points at the entitlements PAYLOAD, past
  *   the 8-byte CS_GenericBlob header (magic + length). The whole blob
  *   including the header is kept in entitlements_blob, so the syscall
@@ -121,6 +121,7 @@
 #define CS_OPS_BLOB             9u /* [guess] */
 #define CS_OPS_TEAMID           10u /* [guess] */
 #define CS_OPS_CLEAR_LV         15u
+#define CS_OPS_DER_ENTITLEMENTS_BLOB 16u
 
 /* SHA-256 digest length in bytes. */
 #define CS_SHA256_LEN 32u
@@ -133,7 +134,7 @@ typedef struct {
     int entitlements_is_der;       /* 1 when DER, 0 when plist */
     int has_code_directory;
     int has_entitlements;
-    /* Additive fields:
+    /* Additional entitlements fields:
      * the whole entitlements blob including its header, and the
      * CodeDirectory blob, so the syscall wrapper can answer
      * CS_OPS_ENTITLEMENTS_BLOB with or without the header and can
@@ -142,6 +143,8 @@ typedef struct {
      * only while that buffer lives. */
     const uint8_t *entitlements_blob; /* whole slot 5/7 blob incl. header */
     uint32_t entitlements_blob_len;
+    const uint8_t *der_entitlements_blob; /* whole slot 7 DER blob incl. header */
+    uint32_t der_entitlements_blob_len;
     const uint8_t *code_directory;    /* slot 0 CodeDirectory bytes */
     uint32_t code_directory_len;      /* CD internal length field */
 } csops_info;
@@ -164,7 +167,7 @@ int csops_parse(const uint8_t *superblob, uint32_t len,
 /* Parse the entitlements payload into bp_value nodes in the caller
  * arena. Slot 5 is an XML plist in the adopted reading; a slot 5
  * binary plist is accepted via bplist.h when one is present (the
- * two sources conflict on the encoding, csops.md section 6.1).
+ * two sources conflict on the encoding).
  * Returns the root dict, or NULL when there are no entitlements,
  * when the blob is DER-only (slot 7 DER is out of scope for this
  * delivery: no DER reader exists yet), when the payload is neither
@@ -185,8 +188,7 @@ bp_value *csops_entitlements_plist(const csops_info *info,
 int csops_has_entitlement(const csops_info *info, const char *key,
                           bp_arena *a);
 
-/* Additive answers the csops() syscall wrapper in bsd.c needs;
- * they only read the parsed info and never change it. */
+/* Additional answers for the csops() wrapper in bsd.c. These only read the parsed info. */
 
 /* SHA-256 (FIPS 180-4), written fresh for this file, freestanding.
  * The tree has no SHA-256; this is the one the cdhash needs. out
@@ -208,7 +210,7 @@ int csops_cdhash(const csops_info *info, uint8_t *out, uint32_t out_cap,
 
 /* The CS_OPS_STATUS answer for a parsed signature. The default is
  * CS_VALID | CS_ADHOC, with no CS_REQUIRE_LV, no CS_HARD, no
- * CS_KILL and no CS_RUNTIME (design decision:
+ * CS_KILL and no CS_RUNTIME (the code-signing format, design decision:
  * ioswine loads Apple binaries without a real signature check, so
  * the honest answer is synthetic). CS_GET_TASK_ALLOW is added when
  * the entitlements contain get-task-allow true. Returns 0 when

@@ -3,14 +3,14 @@
  *
  * Activated when IOSWINE_TOUCH=1 or IOSWINE_TOUCH_SELFTEST=1 (and IOSWINE_SNAPSHOT=1).
  * Reads ISWS_MSG_TOUCH events from the @ioswine-surface connection (via
- * present.c), normalizes client-pixel coordinates to [0,1], posts them via
- * dispatch_async_f to _dispatch_main_q, and in touch_inject() builds an
+ * present.c), normalizes client-pixel coordinates to [0,1], and delivers FIFO
+ * phases on the main CFRunLoop, batching overdue motion. touch_inject() builds an
  * IOHIDEvent digitizer collection (Hand parent + Finger children) and
  * delivers it to UIKit.
  *
- * Delivery routes:
- *   D (default): the combined path. -[UIEventFetcher
- *      _receiveHIDEventInternal:] is called directly on the main queue
+ * Delivery routes (the 019 device tests ruled out route A alone):
+ *   D (default, 020): the 052 combined path. -[UIEventFetcher
+ *      _receiveHIDEventInternal:] is called directly on the main thread
  *      (synchronously, no fetch-thread hop), then the dispatcher's
  *      main-runloop source is signalled and the main runloop woken, then
  *      drainEventsIntoEnvironment: and processEventQueue(env, 4) are
@@ -23,7 +23,7 @@
  *      block onto the com.apple.uikit.eventfetch-thread, which runs
  *      _receiveHIDEventInternal:, signals the dispatcher, and the main
  *      runloop source drains into the environment. Kept only for A/B
- *      comparison. DEAD ON DEVICE: every event logged
+ *      comparison. DEAD ON DEVICE (019 round 1): every event logged
  *      "queued via _receiveHIDEvent:" and "queue filtered=0 raw=-" and
  *      nothing ever reached sendEvent:, because the fetch-thread block
  *      never runs in this environment (no HID source feeds that
@@ -32,7 +32,7 @@
  *      from UITouch objects and call -[UIApplication sendEvent:] directly,
  *      bypassing the HID layer and the _UIEventDeferringManager entirely.
  *      Also the fallback of route D when the HID chain drops an event.
- *      The touch state (phase, location, timestamp, tap
+ *      021 lane 04: the touch state (phase, location, timestamp, tap
  *      count) is written through the setters when they respond, and
  *      straight into the UITouch ivars when they do not, so UIControl
  *      begin/continue/endTracking: runs and fires the action itself.
@@ -61,6 +61,15 @@
 #include "touch.h"
 #include "present.h"
 #include "keyboard.h"
+#include "snapshot.h"
+
+void lsk_cadisplay_publish_model_time_now(void);
+
+#ifdef TOUCH_HOST_TEST
+/* Standalone touch tests do not need the renderer. */
+__attribute__((weak)) void snapshot_request_interaction_frame(void) {}
+__attribute__((weak)) void lsk_cadisplay_publish_model_time_now(void) {}
+#endif
 
 #ifndef TOUCH_HOST_TEST
 #include "linux.h"
@@ -72,10 +81,25 @@ extern uint64_t mach_absolute_time(void);
 /* Constants                                                          */
 /* ------------------------------------------------------------------ */
 
-#define TOUCH_DEFAULT_WIN_W     360.0
-#define TOUCH_DEFAULT_WIN_H     800.0
+#define TOUCH_DEFAULT_WIN_W     393.0
+#define TOUCH_DEFAULT_WIN_H     852.0
 #define TOUCH_RING_LEN          256u
+#define TOUCH_MOVE_HISTORY      4u /* retain two acquisition and two velocity samples per queued run */
 #define TOUCH_POLL_TIMEOUT_MS   50
+#define TOUCH_MAX_REPLAY_NS     250000000LL
+#define TOUCH_CANCEL_ALL        UINT32_MAX /* internal FIFO barrier, never a wire action */
+#define TOUCH_KEYBOARD_EVENT    (UINT32_MAX - 1u)
+
+/* Route C has no UIKit digitizer dispatcher to classify successive taps.
+ * Bound both the lift-to-down interval and the contact itself. Distances
+ * are in the hit window's points, independent of presenter pixel density. */
+#define TOUCH_TAP_GAP_NS        350000000LL
+#define TOUCH_TAP_HOLD_NS       300000000LL
+/* Successive taps of one multi-tap may land 45 pt apart (UIKit's
+ * multi-tap distance); a held press stays a press within 10 pt (the
+ * UILongPressGestureRecognizer allowableMovement default). */
+#define TOUCH_MULTITAP_SLOP_PT  45.0
+#define TOUCH_TAP_SLOP_PT       10.0
 
 /* IOKit / IOHIDFamily constants */
 #define TOUCH_TRANSDUCER_FINGER 2u
@@ -90,8 +114,10 @@ extern uint64_t mach_absolute_time(void);
 /* Options and field IDs */
 #define TOUCH_OPT_COLLECTION    0x00002u
 #define TOUCH_OPT_DISP_INTEG    0x80000u
-#define TOUCH_FIELD_CONTEXT_ID  0xb0005u /* [guess] context id field */
-#define TOUCH_FIELD_DISP_INTEG  0xb0019u /* [guess] display integrated field */
+#define TOUCH_FIELD_CONTEXT_ID  0xb0005u /* [guess] see the 23G90 touch pipeline */
+#define TOUCH_FIELD_DISP_INTEG  0xb0019u /* [guess] see the 23G90 touch pipeline */
+#define TOUCH_FIELD_MAJOR_RADIUS 0xb0014u
+#define TOUCH_FIELD_MINOR_RADIUS 0xb0015u
 /* Sender ID used only when IOSWINE_TOUCH_SENDER_ID=magic. It is a
  * per-device IORegistry entry ID copied from vphoned docs, not this
  * device's digitizer ID; the default sender ID is the key window's
@@ -102,6 +128,7 @@ extern uint64_t mach_absolute_time(void);
  * Ended=3, Cancelled=4). */
 #define TOUCH_PHASE_BEGAN       0
 #define TOUCH_PHASE_MOVED       1
+#define TOUCH_PHASE_STATIONARY  2
 #define TOUCH_PHASE_ENDED       3
 #define TOUCH_PHASE_CANCELLED   4
 
@@ -112,6 +139,8 @@ extern uint64_t mach_absolute_time(void);
 #define TOUCH_RECEIVE_INTERNAL_ADDR 0x1891353b0ULL
 #define TOUCH_DRAIN_EVENTS_ADDR     0x18a4c3b70ULL
 #define TOUCH_PROCESS_EVENT_QUEUE_ADDR 0x18921f274ULL
+#define TOUCH_REHIT_TEST_ADDR          0x18ab2f4b8ULL
+#define TOUCH_SET_BASIC_PROPERTIES_ADDR 0x1896dc590ULL
 
 /* dyld4::gAPIs in libdyld (__TPRO_CONST), pinned 23G90 cache (same as snapshot.c) */
 #define TOUCH_GAPIS_ADDR        0x1ec954040ULL
@@ -158,11 +187,15 @@ typedef struct {
      * 052). Called by the combined route after the drain; this is the
      * step that actually dispatches queued events to sendEvent:. */
     void (*process_event_queue)(void *environment, uint32_t limit);
+    /* objc_direct: (self, event, constrainToCurrentWindow), no _cmd. */
+    void *(*rehit_test)(void *touch, void *event, uint8_t constrain);
+    void (*set_basic_properties)(void *touch, void *screen, void *hand, void *finger);
 
     /* BackBoardServices digitizer-info setter (WebKit HIDEventGenerator /
      * Chromium shape): stamps the context id onto the event the way
-     * backboardd does. Restored after a guessed IOHID field (0xb0005) left the event
-     * without a valid context id. Signature per WebKit/Chromium: last arg is float. */
+     * backboardd does. Restored in 020 lane 02; 019 dropped it for a
+     * guessed IOHID field (0xb0005) and the event carried no valid
+     * context id. Signature per WebKit/Chromium: last arg is float. */
     void (*BKSHIDEventSetDigitizerInfo)(
         void *event, uint32_t contextID,
         uint8_t systemGesturesPossible, uint8_t systemGestureStateChange,
@@ -171,6 +204,12 @@ typedef struct {
     void (*CFRunLoopSourceSignal)(void *source);
     void (*CFRunLoopWakeUp)(void *rl);
     void *(*CFRunLoopGetMain)(void);
+    double (*CFAbsoluteTimeGetCurrent)(void);
+    void (*CFRunLoopTimerSetNextFireDate)(void *, double);
+    double (*CFDateGetAbsoluteTime)(void *);
+    void *(*CFRunLoopTimerCreate)(void *, double, double, unsigned long, long,
+                                  void (*)(void *, void *), void *);
+    void (*CFRunLoopAddTimer)(void *, void *, void *);
 
     void *(*IOHIDEventCreateDigitizerEvent)(
         void *allocator, uint64_t timestamp, uint32_t transducerType,
@@ -184,6 +223,7 @@ typedef struct {
         uint32_t range, uint32_t touch, uint32_t options);
     void (*IOHIDEventAppendEvent)(void *parent, void *child, uint32_t options);
     void (*IOHIDEventSetIntegerValue)(void *event, uint32_t field, int64_t value);
+    void (*IOHIDEventSetFloatValue)(void *event, uint32_t field, double value);
     void (*IOHIDEventSetSenderID)(void *event, uint64_t senderID);
     void (*CFRelease)(void *cf);
 
@@ -213,9 +253,11 @@ typedef struct {
     void *sel_hitTest;
     void *sel_setWindow;
     void *sel_setView;
+    void *sel_phase;
     void *sel_setPhase;
     void *sel_setTimestamp;
     void *sel_setTapCount;
+    void *sel_tapCount;
     void *sel_setLocationInWindow;
     void *sel_setHidEvent;
     void *sel_setIsFirstTouchForView;
@@ -223,15 +265,28 @@ typedef struct {
     void *sel_setTouchesPriv;
     void *sel_setTouches;
     void *sel_setWithObject;
+    void *sel_setWithObjectsCount;
     void *sel_alloc;
     void *sel_init;
     void *sel_drainEvents;
     void *sel_dispatcherReceived;
     void *sel_setEventTimestamp;
+    void *sel_touchesEvent;
+    void *sel_touchesEventForWindow;
+    void *sel_screen;
+    void *sel_clearTouches;
+    void *sel_addTouch;
+    void *sel_removeTouch;
+    void *sel_containsObject;
+    void *sel_setEventHID;
+    const char *(*object_getClassName)(void *);
+    const char *(*sel_getName)(void *);
+    void *(*objc_storeWeak)(void **, void *);
+    void *(*objc_loadWeak)(void **);
+    void *switch_class, *sel_isKind, *sel_isOn;
 } touch_syms_t;
 
 typedef struct {
-    volatile int in_use;
     uint32_t action;
     uint32_t pointer_id;
     uint32_t pointer_count;
@@ -242,6 +297,7 @@ typedef struct {
 
 typedef struct {
     uint8_t active;
+    unsigned long tap_count; /* fixed at direct Began, even if this contact later drags */
     double wx;
     double wy;
     double nx; /* normalized [0,1] x, the value the HID event carries */
@@ -249,22 +305,37 @@ typedef struct {
 } touch_finger_t;
 
 static touch_syms_t g_tsyms;
-static touch_slot_t g_slots[TOUCH_RING_LEN];
 static touch_finger_t g_fingers[ISWS_MAX_POINTERS];
-static uint32_t g_slot_next;
+/* All fingers in a gesture share one wire -> Mach clock translation. */
+static struct { int64_t wire_ns; uint64_t ticks, last_ticks; } g_event_clock;
+/* One spare entry for a focus/disconnect barrier, even under backpressure. */
+static struct {
+    volatile int lock;
+    touch_slot_t slots[TOUCH_RING_LEN + 1];
+    unsigned head, count;
+    int starting, delivering, expired_in_nested_loop;
+    void *loop, *common_modes, *timer;
+    struct {
+        int64_t wire_ns;
+        uint64_t main_ticks, press_ticks;
+        double press_delay_ns;
+        double origin_x, origin_y;
+    } down[ISWS_MAX_POINTERS];
+} g_delivery;
 static int g_started;
+static int64_t g_reader_start_ns;
 static int g_logged_missing_fetcher;
 static int g_logged_missing_syms;
 
 static int g_touch_trace;
 static int g_touch_selftest;
 static int g_touch_direct;
-static int g_touch_tap_hack; /* IOSWINE_TOUCH_TAP_HACK=1: interim TouchUpInside hack, default off */
+static int g_touch_tap_hack; /* IOSWINE_TOUCH_TAP_HACK=1: interim TouchUpInside hack, default off (021 lane 04) */
 static int g_touch_internal;
 static int g_touch_queue; /* IOSWINE_TOUCH_QUEUE=1: old route A, for A/B only */
 static int g_sender_override;
 static uint64_t g_sender_override_value;
-/* Context-id override: IOSWINE_TOUCH_CTX_ID forces the
+/* Context-id override (020 lane 02): IOSWINE_TOUCH_CTX_ID forces the
  * context id stamped on the HID event (decimal or 0x-hex, parsed by
  * touch_parse_u64); IOSWINE_TOUCH_CTX_FIELD=1 also writes the guessed
  * 0xb0005 field (default off, see touch_resolve_context_id). */
@@ -283,7 +354,7 @@ static send_event_fn g_sendEvent_orig;
  * whenever tracing or the selftest is on). The selftest reports this
  * count next to the tab index: it is the end-to-end proof that a
  * synthesized tap reached sendEvent:, independent of which tab the
- * app shows). */
+ * app shows (lane 01 owns the UIKit pipeline behind it). */
 static uint64_t g_sendevent_count;
 
 /* MOVE log sampling (F10): the first MOVE after a DOWN logs, then
@@ -298,11 +369,8 @@ static uint64_t g_drop_invalid;
 static uint64_t g_drop_stale;
 static uint64_t g_cancel_all_sent;
 
-/* Last accepted wire timestamp per pointer, for the stale-event
- * guard (F8). The wire timestamp is Linux CLOCK_MONOTONIC, the wrong
- * epoch for an IOHIDEvent, so touch_inject() still uses
- * mach_absolute_time() for the event itself; the wire timestamp is
- * only used to order events from the same pointer. */
+/* Last accepted wire timestamp per pointer for the stale-event guard.
+ * touch_sample_ticks maps intervals, never the Linux epoch, to HID ticks. */
 static int64_t g_last_wire_ts[ISWS_MAX_POINTERS];
 static uint8_t g_wire_ts_set[ISWS_MAX_POINTERS];
 
@@ -315,24 +383,22 @@ typedef void (*dispatcher_received_fn)(void *self, void *cmd, void *arg);
 static drain_fn g_drain_orig;
 static dispatcher_received_fn g_dispatcher_received_orig;
 static send_event_fn g_window_sendEvent_orig;
+typedef uint8_t (*app_action_fn)(void *, void *, void *, void *, void *, void *);
+static app_action_fn g_app_action_orig;
+static void (*g_press_elapsed_orig)(void *, void *, void *);
 
-/* Direct-path UITouch objects, one per pointer id, created on DOWN and
- * reused for MOVE/UP so UIKit sees one continuous touch. The object is
- * owned by the UITouchesEvent's NSSet; the table holds a borrowed
- * pointer and is cleared on UP/CANCEL. */
+/* Only on the main queue, and only in touch trace mode. Do not keep a
+ * SwiftUI representable alive after navigation or message a recycled view. */
+static struct {
+    void *weak;
+    unsigned frames_left;
+} g_switch_trace[ISWS_MAX_POINTERS];
+static uint64_t g_trace_frame;
+
+/* Each slot owns the UITouch alloc/init reference independently of the
+ * event's touch set, which UIKit may clear between phases. */
 static void *g_direct_touches[ISWS_MAX_POINTERS];
 static uint64_t g_direct_touch_count;
-/* The view the touch began on, one per pointer id.
- * UIKit assigns a touch its view at Began and keeps it for the whole
- * gesture: a drag-out still delivers Moved/Ended to the control that
- * began tracking, so the control can un-highlight and cancel. The
- * injector hit-tests every phase (the hit-test count is pinned by
- * test_direct_route), but the view it writes into the touch must be
- * the Began view, not the current hit-test result: on a drag-out the
- * current point hit-tests the window, and writing that into the
- * touch would hand the MOVE/UP to the window, leaving the control
- * tracking forever (highlight stuck, endTracking: never runs). */
-static void *g_direct_views[ISWS_MAX_POINTERS];
 /* Last location set for each direct-path pointer, in window points.
  * The ivar fallback for _previousLocationInWindow needs it: with
  * resetPrevious=NO the previous location is the old current one, and
@@ -445,9 +511,11 @@ static void touch_log_event(uint32_t action, uint32_t pointer_id,
     int64_t ix = (int64_t)(wx + (wx >= 0.0 ? 0.5 : -0.5));
     int64_t iy = (int64_t)(wy + (wy >= 0.0 ? 0.5 : -0.5));
 
+    if (!g_touch_trace) return;
+
     /* MOVE log sampling (F10): log the first MOVE after a DOWN, then
      * every 16th MOVE. A drag at 60 Hz used to emit 60 lines a
-     * second. DOWN/UP/CANCEL always log. */
+     * second. DOWN/UP/CANCEL always log in trace mode. */
     if (action == ISWS_TOUCH_MOVE) {
         if ((g_move_log_n % 16u) != 0) {
             g_move_log_n++;
@@ -576,15 +644,39 @@ static void sleep_ms_raw(int ms) {
 }
 #endif
 
-static void win_lock_acquire(void) {
-    while (__atomic_exchange_n(&g_win_lock, 1, __ATOMIC_ACQUIRE) != 0) {
-        while (__atomic_load_n(&g_win_lock, __ATOMIC_RELAXED) != 0) {
+static void touch_lock(volatile int *lock) {
+    while (__atomic_exchange_n(lock, 1, __ATOMIC_ACQUIRE) != 0) {
+        while (__atomic_load_n(lock, __ATOMIC_RELAXED) != 0) {
         }
     }
 }
 
-static void win_lock_release(void) {
-    __atomic_store_n(&g_win_lock, 0, __ATOMIC_RELEASE);
+static void touch_unlock(volatile int *lock) {
+    __atomic_store_n(lock, 0, __ATOMIC_RELEASE);
+}
+
+/* g_delivery.lock is held across CF timer calls, so contenders park on a
+ * futex instead of spinning (0 = free, 1 = held, 2 = held with sleepers). */
+#ifdef TOUCH_HOST_TEST
+#include <sys/syscall.h>
+extern long syscall(long number, ...);
+#define touch_futex(addr, op, val) syscall(SYS_futex, (long)(addr), (long)(op), (long)(val), 0L)
+#else
+#define touch_futex(addr, op, val) sys4(SYS_futex, (long)(addr), (op), (val), 0)
+#endif
+
+static void touch_mutex_lock(volatile int *lock) {
+    int expected = 0;
+    if (__atomic_compare_exchange_n(lock, &expected, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+    while (__atomic_exchange_n(lock, 2, __ATOMIC_ACQUIRE) != 0) {
+        touch_futex(lock, 128 /* FUTEX_WAIT_PRIVATE */, 2);
+    }
+}
+
+static void touch_mutex_unlock(volatile int *lock) {
+    if (__atomic_exchange_n(lock, 0, __ATOMIC_RELEASE) == 2) {
+        touch_futex(lock, 129 /* FUTEX_WAKE_PRIVATE */, 1);
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -711,16 +803,27 @@ static int ensure_inject_syms(void) {
     g_tsyms.class_getInstanceVariable = (void *(*)(void *, const char *))lsk_sign_fn(touch_dlsym("class_getInstanceVariable"));
     g_tsyms.ivar_getOffset = (long (*)(void *))lsk_sign_fn(touch_dlsym("ivar_getOffset"));
     g_tsyms.object_setIvar = (void *(*)(void *, void *, void *))lsk_sign_fn(touch_dlsym("object_setIvar"));
+    g_tsyms.objc_storeWeak = lsk_sign_fn(touch_dlsym("objc_storeWeak"));
+    g_tsyms.objc_loadWeak = lsk_sign_fn(touch_dlsym("objc_loadWeak"));
 
     g_tsyms.CFRunLoopSourceSignal = (void (*)(void *))lsk_sign_fn(touch_dlsym("CFRunLoopSourceSignal"));
-    g_tsyms.CFRunLoopWakeUp = (void (*)(void *))lsk_sign_fn(touch_dlsym("CFRunLoopWakeUp"));
-    g_tsyms.CFRunLoopGetMain = (void *(*)(void))lsk_sign_fn(touch_dlsym("CFRunLoopGetMain"));
 
 #ifndef TOUCH_HOST_TEST
     g_tsyms.receive_internal = (void (*)(void *, void *))lsk_sign_fn((void *)TOUCH_RECEIVE_INTERNAL_ADDR);
     g_tsyms.drain_events = (void (*)(void *, void *))lsk_sign_fn((void *)TOUCH_DRAIN_EVENTS_ADDR);
     g_tsyms.process_event_queue = (void (*)(void *, uint32_t))lsk_sign_fn((void *)TOUCH_PROCESS_EVENT_QUEUE_ADDR);
+    /* Local, non-exported entries. Only bind them in the pinned unslid cache. */
+    static const uint8_t uuid[16] = {
+        0xf2, 0x16, 0xd3, 0xf4, 0x70, 0x64, 0x33, 0x59,
+        0x88, 0x40, 0x41, 0xc1, 0xd1, 0xa2, 0xa7, 0x2e,
+    };
+    if (__builtin_memcmp((const void *)0x180000058ULL, uuid, sizeof(uuid)) == 0) {
+        g_tsyms.rehit_test = lsk_sign_fn((void *)TOUCH_REHIT_TEST_ADDR);
+        g_tsyms.set_basic_properties = lsk_sign_fn((void *)TOUCH_SET_BASIC_PROPERTIES_ADDR);
+    }
 #else
+    g_tsyms.rehit_test = touch_dlsym("-[UITouch _rehitTestWithEvent:constrainingToCurrentWindow:]");
+    g_tsyms.set_basic_properties = touch_dlsym("_UITouchSetBasicTouchPropertiesFromEvent");
     if (g_test_ops) {
         if (g_test_ops->receive_internal_fn) g_tsyms.receive_internal = g_test_ops->receive_internal_fn;
         if (g_test_ops->drain_events_fn) g_tsyms.drain_events = g_test_ops->drain_events_fn;
@@ -728,13 +831,14 @@ static int ensure_inject_syms(void) {
     }
 #endif
 
-    void *cf_rel = touch_dlsym("CFRelease");
-    if (!cf_rel) {
-        touch_dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation");
-        cf_rel = touch_dlsym("CFRelease");
+    if (!g_tsyms.CFRelease) {
+        void *release = touch_dlsym("CFRelease");
+        if (!release) {
+            touch_dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation");
+            release = touch_dlsym("CFRelease");
+        }
+        g_tsyms.CFRelease = lsk_sign_fn(release);
     }
-    g_tsyms.CFRelease = (void (*)(void *))lsk_sign_fn(cf_rel);
-
     void *create_dig = touch_dlsym("IOHIDEventCreateDigitizerEvent");
     if (!create_dig) {
         touch_dlopen("/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit");
@@ -757,10 +861,11 @@ static int ensure_inject_syms(void) {
         (void (*)(void *, void *, uint32_t))lsk_sign_fn(touch_dlsym("IOHIDEventAppendEvent"));
     g_tsyms.IOHIDEventSetIntegerValue =
         (void (*)(void *, uint32_t, int64_t))lsk_sign_fn(touch_dlsym("IOHIDEventSetIntegerValue"));
+    g_tsyms.IOHIDEventSetFloatValue = lsk_sign_fn(touch_dlsym("IOHIDEventSetFloatValue"));
     g_tsyms.IOHIDEventSetSenderID =
         (void (*)(void *, uint64_t))lsk_sign_fn(touch_dlsym("IOHIDEventSetSenderID"));
 
-    /* BackBoardServices digitizer info: the real context-id
+    /* BackBoardServices digitizer info (020 lane 02): the real context-id
      * setter. dlopen fallback mirrors 052; on host test the mock dlsym
      * answers directly. */
     void *bks_info = touch_dlsym("BKSHIDEventSetDigitizerInfo");
@@ -799,21 +904,41 @@ static int ensure_inject_syms(void) {
         g_tsyms.sel_hitTest = g_tsyms.sel_registerName("hitTest:withEvent:");
         g_tsyms.sel_setWindow = g_tsyms.sel_registerName("setWindow:");
         g_tsyms.sel_setView = g_tsyms.sel_registerName("setView:");
+        g_tsyms.sel_phase = g_tsyms.sel_registerName("phase");
         g_tsyms.sel_setPhase = g_tsyms.sel_registerName("setPhase:");
         g_tsyms.sel_setTimestamp = g_tsyms.sel_registerName("setTimestamp:");
         g_tsyms.sel_setTapCount = g_tsyms.sel_registerName("setTapCount:");
         g_tsyms.sel_setLocationInWindow = g_tsyms.sel_registerName("_setLocationInWindow:resetPrevious:");
         g_tsyms.sel_setHidEvent = g_tsyms.sel_registerName("_setHidEvent:");
         g_tsyms.sel_setIsFirstTouchForView = g_tsyms.sel_registerName("_setIsFirstTouchForView:");
-        g_tsyms.sel_setInitialTouchTimestamp = g_tsyms.sel_registerName("_setInitialTouchTimestamp:");
+        g_tsyms.sel_setInitialTouchTimestamp = g_tsyms.sel_registerName("setInitialTouchTimestamp:");
         g_tsyms.sel_setTouchesPriv = g_tsyms.sel_registerName("_setTouches:");
         g_tsyms.sel_setTouches = g_tsyms.sel_registerName("setTouches:");
         g_tsyms.sel_setWithObject = g_tsyms.sel_registerName("setWithObject:");
+        g_tsyms.sel_setWithObjectsCount = g_tsyms.sel_registerName("setWithObjects:count:");
         g_tsyms.sel_alloc = g_tsyms.sel_registerName("alloc");
         g_tsyms.sel_init = g_tsyms.sel_registerName("init");
         g_tsyms.sel_drainEvents = g_tsyms.sel_registerName("drainEventsIntoEnvironment:");
         g_tsyms.sel_dispatcherReceived = g_tsyms.sel_registerName("eventFetcherDidReceiveEvents:");
         g_tsyms.sel_setEventTimestamp = g_tsyms.sel_registerName("_setTimestamp:");
+        g_tsyms.sel_touchesEvent = g_tsyms.sel_registerName("_touchesEvent");
+        g_tsyms.sel_touchesEventForWindow = g_tsyms.sel_registerName("_touchesEventForWindow:");
+        g_tsyms.sel_screen = g_tsyms.sel_registerName("screen");
+        g_tsyms.sel_clearTouches = g_tsyms.sel_registerName("_clearTouches");
+        g_tsyms.sel_addTouch = g_tsyms.sel_registerName("_addTouch:forDelayedDelivery:");
+        g_tsyms.sel_removeTouch = g_tsyms.sel_registerName("_removeTouch:");
+        g_tsyms.sel_containsObject = g_tsyms.sel_registerName("containsObject:");
+        g_tsyms.sel_setEventHID = g_tsyms.sel_registerName("_setHIDEvent:");
+    }
+    if (g_touch_trace) {
+        if (g_tsyms.sel_registerName) g_tsyms.sel_tapCount = g_tsyms.sel_registerName("tapCount");
+        g_tsyms.object_getClassName = lsk_sign_fn(touch_dlsym("object_getClassName"));
+        g_tsyms.sel_getName = lsk_sign_fn(touch_dlsym("sel_getName"));
+        if (g_tsyms.objc_getClass && g_tsyms.sel_registerName) {
+            g_tsyms.switch_class = g_tsyms.objc_getClass("UISwitch");
+            g_tsyms.sel_isKind = g_tsyms.sel_registerName("isKindOfClass:");
+            g_tsyms.sel_isOn = g_tsyms.sel_registerName("isOn");
+        }
     }
 
     return (g_tsyms.objc_getClass && g_tsyms.sel_registerName && g_tsyms.objc_msgSend &&
@@ -879,16 +1004,15 @@ static int touch_parse_u64(const char *s, uint64_t *out) {
     return 0;
 }
 
-/* mach_absolute_time ticks converted to seconds for UITouch timestamps.
- * Uses mach_timebase_info when available; falls back to 1 tick = 1 ns. */
-static double touch_timestamp_seconds(uint64_t now) {
+/* Fall back to 1 tick = 1 ns if the timebase is unavailable. */
+static double touch_ns_per_tick(void) {
     uint32_t numer = 1;
     uint32_t denom = 1;
 #ifdef TOUCH_HOST_TEST
     if (g_test_ops && g_test_ops->timebase_fn) {
         uint32_t n = 0;
         uint32_t d = 0;
-        if (g_test_ops->timebase_fn(&n, &d) == 0 && d != 0) {
+        if (g_test_ops->timebase_fn(&n, &d) == 0 && n != 0 && d != 0) {
             numer = n;
             denom = d;
         }
@@ -904,7 +1028,43 @@ static double touch_timestamp_seconds(uint64_t now) {
         }
     }
 #endif
-    return (double)now * (double)numer / (double)denom / 1e9;
+    return (double)numer / (double)denom;
+}
+
+static double touch_timestamp_seconds(uint64_t ticks) {
+    return (double)ticks * touch_ns_per_tick() / 1e9;
+}
+
+static int64_t touch_present_now_ns(void);
+
+/* Stamp in the guest's monotonic domain using the down-to-sample interval
+ * on the wire, excluding the wall time spent waiting for snapshot work. */
+static uint64_t touch_sample_ticks(const touch_slot_t *s) {
+    uint64_t now = touch_mach_abs_time();
+    uint64_t stamp = now;
+    if (s->action == ISWS_TOUCH_DOWN) {
+        unsigned i = 0;
+        while (i < ISWS_MAX_POINTERS && !g_fingers[i].active) ++i;
+        if (i == ISWS_MAX_POINTERS) {
+            g_event_clock.wire_ns = s->timestamp_ns;
+            g_event_clock.ticks = now;
+            /* Anchor a queued DOWN at sample time. Otherwise immediately
+             * replayed motion gets identical timestamps (zero velocity). */
+            int64_t clock_ns = touch_present_now_ns();
+            if (g_reader_start_ns > 0 && s->timestamp_ns >= g_reader_start_ns && clock_ns > s->timestamp_ns) {
+                double age = (double)(clock_ns - s->timestamp_ns) / touch_ns_per_tick();
+                if (age < (double)now) g_event_clock.ticks -= (uint64_t)age;
+            }
+        }
+    }
+    if (g_event_clock.wire_ns > 0 && s->timestamp_ns >= g_event_clock.wire_ns && now >= g_event_clock.ticks) {
+        double delta = (double)(s->timestamp_ns - g_event_clock.wire_ns) / touch_ns_per_tick();
+        if (delta < (double)(now - g_event_clock.ticks)) stamp = g_event_clock.ticks + (uint64_t)delta;
+    }
+    /* Never send a future stamp or go backwards on bad wire timestamps. */
+    if (stamp < g_event_clock.last_ticks) stamp = g_event_clock.last_ticks;
+    g_event_clock.last_ticks = stamp;
+    return stamp;
 }
 
 /* Sender ID for the HID event. The legacy magic constant is a
@@ -937,16 +1097,17 @@ static uint64_t touch_choose_sender_id(uint32_t ctx_id) {
     return id;
 }
 
-/* Resolve the context id stamped on the HID event.
+/* Resolve the context id stamped on the HID event (020 lane 02).
  *
- * Device evidence: -[UIWindow _contextId] returned
+ * Device evidence (019 round 1): -[UIWindow _contextId] returned
  * 2660229795 (0x9e8fe2a3) in the selftest run and 3695415077
  * (0xdc438f25) in the interactive run. A real CAContext contextId is a
  * small render-server-assigned integer, stable across runs for the same
  * window; these values are large, high-bit-set, and differ per run, so
  * _contextId is returning garbage here (uninitialized memory or a
- * pointer fragment, not a routing id). Stamping that garbage as the event's context id meant the touch
- * never reached -[UIWindow sendEvent:]: the touch had
+ * pointer fragment, not a routing id). 019 stamped that garbage as the
+ * event's context id, and 052 (which DID reach sendEvent: with touch
+ * count 1) still never reached -[UIWindow sendEvent:]: the touch had
  * no window, because the dispatcher resolves the window from the
  * event's context id against the window's layer CAContext [guess on
  * the exact lookup; the drop stage itself is device-observed].
@@ -956,8 +1117,8 @@ static uint64_t touch_choose_sender_id(uint32_t ctx_id) {
  *   2. [[win layer] context].contextId: CALayer.context and
  *      CAContext.contextId are public API, and the layer's context is
  *      the authoritative owner of the id.
- *   3. [win _contextId] (kept as fallback only).
- *   4. 0 (no context id; the event is stamped with none).
+ *   3. [win _contextId] (the 019 source; kept as fallback only).
+ *   4. 0 (no context id; the event is stamped with none, as 019 did).
  * The two _contextId reads are compared in trace mode: if they differ,
  * _contextId is non-deterministic on this device and must not be
  * trusted. The resolution is trace-logged the first time and whenever
@@ -1127,13 +1288,30 @@ static void dispatcher_received_hook(void *self, void *cmd, void *arg) {
     }
 }
 
-/* Trace hook for -[UIWindow sendEvent:]. Its firing proves the event got
- * past UIApplication sendEvent: to the window. */
+static void touch_down_handoff(uint32_t id);
+static void touch_delayed_action(void *action, void *cmd, double delay);
+static void (*g_delayed_action_orig)(void *, void *, double);
+/* Only on main, for the duration of the injected Began's sendEvent:. */
+static void *g_down_event;
+static void *g_window_down_event;
+static uint32_t g_down_id;
+
+/* UIKit enters its gesture environment in the base window implementation.
+ * Cold UIApplication dispatch and an app's window override can do substantial
+ * work before this point (e.g. ControlProbe prints before calling super). */
 static void window_sendEvent_hook(void *self, void *cmd, void *event) {
     if (g_touch_trace) {
         touch_log_str("[touch] window sendEvent:\n");
     }
     if (g_window_sendEvent_orig) {
+        if (event && event == g_down_event) {
+            g_down_event = NULL;
+            touch_down_handoff(g_down_id);
+            g_window_down_event = event;
+            g_window_sendEvent_orig(self, cmd, event);
+            g_window_down_event = NULL;
+            return;
+        }
         g_window_sendEvent_orig(self, cmd, event);
     }
 }
@@ -1162,16 +1340,56 @@ static void install_sendevent_hook(void *app) {
     }
 }
 
-/* Install the drain / dispatcher / window trace hooks once, in trace
- * mode only. Each hook is best-effort: a missing class or method skips
- * that hook silently and the rest still install. */
-static void install_pipeline_hooks(void *fetcher, void *disp) {
+static uint8_t touch_trace_app_action(void *, void *, void *, void *, void *, void *);
+static void touch_trace_press_elapsed(void *press, void *cmd, void *info);
+
+/* Install the window handoff and optional trace hooks once. */
+static void install_pipeline_hooks(void *app, void *fetcher, void *disp) {
     void *m;
     void *orig;
-    if (g_pipeline_hooks_installed || !g_touch_trace) return;
+    if (g_pipeline_hooks_installed) return;
     g_pipeline_hooks_installed = 1;
     if (!g_tsyms.class_getInstanceMethod || !g_tsyms.method_setImplementation ||
         !g_tsyms.object_getClass) return;
+    if (g_tsyms.sel_sendEvent) {
+        void *win_cls = g_tsyms.objc_getClass("UIWindow");
+        m = win_cls ? g_tsyms.class_getInstanceMethod(win_cls, g_tsyms.sel_sendEvent) : NULL;
+        if (m) {
+            orig = g_tsyms.method_setImplementation(m, lsk_sign_fn(window_sendEvent_hook));
+            g_window_sendEvent_orig = (send_event_fn)lsk_sign_fn(orig);
+        }
+    }
+    if (g_delivery.loop && g_tsyms.CFDateGetAbsoluteTime && g_tsyms.sel_registerName) {
+        void *cls = g_tsyms.objc_getClass("UIDelayedAction");
+        void *sel = g_tsyms.sel_registerName("touchWithDelay:");
+        m = cls ? g_tsyms.class_getInstanceMethod(cls, sel) : NULL;
+        if (m) {
+            orig = g_tsyms.method_setImplementation(m, lsk_sign_fn(touch_delayed_action));
+            g_delayed_action_orig = lsk_sign_fn(orig);
+        }
+    }
+    if (!g_touch_trace) return;
+    if (g_tsyms.switch_class && g_tsyms.object_getClassName && g_tsyms.sel_getName) {
+        void *app_cls = g_tsyms.object_getClass(app);
+        void *action = g_tsyms.sel_registerName("sendAction:to:from:forEvent:");
+        m = app_cls ? g_tsyms.class_getInstanceMethod(app_cls, action) : NULL;
+        if (m) {
+            orig = g_tsyms.method_setImplementation(m, lsk_sign_fn(touch_trace_app_action));
+            g_app_action_orig = lsk_sign_fn(orig);
+        }
+    }
+    touch_log_str(g_app_action_orig ? "[touch] switch action hook=1\n" : "[touch] switch action hook=0\n");
+    void *press_cls = g_tsyms.objc_getClass("UILongPressGestureRecognizer");
+    if (press_cls && g_tsyms.objc_loadWeak && g_tsyms.objc_storeWeak) {
+        m = g_tsyms.class_getInstanceMethod(press_cls, g_tsyms.sel_registerName("enoughTimeElapsed:"));
+        if (m) {
+            orig = g_tsyms.method_setImplementation(m, lsk_sign_fn(touch_trace_press_elapsed));
+            g_press_elapsed_orig = lsk_sign_fn(orig);
+        }
+    }
+    touch_log_str(g_press_elapsed_orig ? "[touch] press elapsed hook=1\n" : "[touch] press elapsed hook=0\n");
+    if (!g_tsyms.objc_storeWeak || !g_tsyms.objc_loadWeak)
+        touch_log_str("[touch] switch weak sampling unavailable\n");
     if (fetcher && g_tsyms.sel_drainEvents) {
         m = g_tsyms.class_getInstanceMethod(g_tsyms.object_getClass(fetcher),
                                             g_tsyms.sel_drainEvents);
@@ -1197,16 +1415,6 @@ static void install_pipeline_hooks(void *fetcher, void *disp) {
             }
         }
     }
-    if (g_tsyms.sel_sendEvent) {
-        void *win_cls = g_tsyms.objc_getClass ? g_tsyms.objc_getClass("UIWindow") : NULL;
-        if (win_cls) {
-            m = g_tsyms.class_getInstanceMethod(win_cls, g_tsyms.sel_sendEvent);
-            if (m) {
-                orig = g_tsyms.method_setImplementation(m, (void *)lsk_sign_fn(window_sendEvent_hook));
-                g_window_sendEvent_orig = (send_event_fn)lsk_sign_fn(orig);
-            }
-        }
-    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -1217,15 +1425,15 @@ void touch_set_window_size(double width_pts, double height_pts) {
     if (!is_finite_f64(width_pts) || !is_finite_f64(height_pts)) return;
     if (width_pts <= 0.0 || height_pts <= 0.0) return;
     if (width_pts > 16384.0 || height_pts > 16384.0) return;
-    win_lock_acquire();
+    touch_lock(&g_win_lock);
     g_win_w = width_pts;
     g_win_h = height_pts;
     g_win_size_set = 1;
-    win_lock_release();
+    touch_unlock(&g_win_lock);
 }
 
 static void get_window_size(double *w_out, double *h_out) {
-    win_lock_acquire();
+    touch_lock(&g_win_lock);
     if (g_win_size_set) {
         *w_out = g_win_w;
         *h_out = g_win_h;
@@ -1233,7 +1441,7 @@ static void get_window_size(double *w_out, double *h_out) {
         *w_out = TOUCH_DEFAULT_WIN_W;
         *h_out = TOUCH_DEFAULT_WIN_H;
     }
-    win_lock_release();
+    touch_unlock(&g_win_lock);
 }
 
 int touch_map_coords(const isws_touch_t *t, uint32_t client_w, uint32_t client_h,
@@ -1261,7 +1469,7 @@ int touch_map_coords(const isws_touch_t *t, uint32_t client_w, uint32_t client_h
 }
 
 /* ------------------------------------------------------------------ */
-/* IOHIDEvent construction & injection (main queue)                   */
+/* IOHIDEvent construction & injection (main run loop)                */
 /* ------------------------------------------------------------------ */
 
 static void *touch_ivar(void *obj, const char *name) {
@@ -1411,7 +1619,94 @@ typedef struct {
     double y;
 } touch_point_t;
 
-/* Write a scalar value into a UITouch ivar by name.
+/* One uninterrupted, single-finger series on the main queue. The presenter
+ * recycles pointer slots, and UIKit can recycle view addresses between taps. */
+static struct {
+    unsigned long count;
+    int ended;
+    uint32_t id;
+    int64_t began_ns, last_ns;
+    touch_point_t origin;
+    void *weak_window, *weak_view;
+} g_tap;
+
+static void *touch_get_object(void *obj, void *selector);
+static size_t touch_trace_text(char *out, const char *text);
+
+static void touch_tap_reset(const char *reason) {
+    if (!g_tap.count) return;
+    if (g_touch_trace && reason) {
+        char buf[96];
+        size_t n = touch_trace_text(buf, "[touch] tap reset=");
+        n += touch_trace_text(buf + n, reason);
+        buf[n++] = '\n';
+        touch_log_write(buf, n);
+    }
+    g_tsyms.objc_storeWeak(&g_tap.weak_window, NULL);
+    g_tsyms.objc_storeWeak(&g_tap.weak_view, NULL);
+    g_tap.count = 0;
+}
+
+/* Observe even same-position MOVEs that won't need a UIKit delivery. Only
+ * compare source timestamps: a stalled main queue may drain seconds of
+ * input in one turn. Zero is the protocol's unknown timestamp. */
+static void touch_tap_observe(const touch_slot_t *s) {
+    int64_t ns = s->timestamp_ns;
+    if (s->action == ISWS_TOUCH_DOWN) {
+        /* A stale DOWN cannot seed another tap. Check the live slots too:
+         * a second contact can arrive with a stale wire count. */
+        if (g_tap.count && ns <= g_tap.last_ns) ns = 0;
+        if (s->pointer_count != 1) ns = 0;
+        for (uint32_t i = 0; i < ISWS_MAX_POINTERS; i++) {
+            if (i != s->pointer_id && g_fingers[i].active) ns = 0;
+        }
+        if (g_tap.count && (!g_tap.ended || s->pointer_id != g_tap.id || ns <= 0 ||
+                            ns - g_tap.last_ns > TOUCH_TAP_GAP_NS)) touch_tap_reset("down sequence/time");
+        g_tap.began_ns = ns;
+    } else if (g_tap.count && (g_tap.ended || s->pointer_id != g_tap.id || s->pointer_count != 1 ||
+                               s->action == ISWS_TOUCH_CANCEL || ns < g_tap.last_ns ||
+                               ns - g_tap.began_ns > TOUCH_TAP_HOLD_NS)) {
+        touch_tap_reset("contact sequence/time");
+    }
+    g_tap.last_ns = ns;
+}
+
+static unsigned long touch_tap_count(uint32_t action, uint32_t id, touch_point_t pt, void *window, void *view) {
+    if (g_tap.count) {
+        double dx = pt.x - g_tap.origin.x, dy = pt.y - g_tap.origin.y;
+        void *hit = g_tsyms.objc_loadWeak(&g_tap.weak_view);
+        double slop = action == ISWS_TOUCH_DOWN ? TOUCH_MULTITAP_SLOP_PT : TOUCH_TAP_SLOP_PT;
+        if (dx * dx + dy * dy > slop * slop) {
+            touch_tap_reset("distance");
+        } else if (!window || g_tsyms.objc_loadWeak(&g_tap.weak_window) != window) {
+            touch_tap_reset("window");
+        } else if (!hit) {
+            touch_tap_reset("hit deallocated");
+        } else if (!view && action == ISWS_TOUCH_UP) {
+            /* On 23G90 a gesture can clear UITouch.view before Ended while
+             * the original hit view remains in its window. Keep its weak
+             * identity for the next Began; never reassign UIKit's responder. */
+            if (touch_get_object(hit, g_tsyms.sel_window) != window) touch_tap_reset("hit left window");
+        } else if (view != hit) {
+            touch_tap_reset("hit changed");
+        }
+    }
+    touch_finger_t *f = &g_fingers[id];
+    if (action == ISWS_TOUCH_DOWN) {
+        f->tap_count = 1;
+        if (g_tap.began_ns > 0 && window && view && g_tsyms.objc_storeWeak && g_tsyms.objc_loadWeak) {
+            g_tsyms.objc_storeWeak(&g_tap.weak_window, window);
+            g_tsyms.objc_storeWeak(&g_tap.weak_view, view);
+            g_tap.ended = 0;
+            g_tap.id = id;
+            g_tap.origin = pt;
+            f->tap_count = ++g_tap.count;
+        }
+    }
+    return f->tap_count;
+}
+
+/* Write a scalar value into a UITouch ivar by name (021 lane 04).
  * Fallback when the matching setter does not respond on this build:
  * the touch state (phase, location, timestamp, tap count) must still
  * reach sendEvent:, because -[UIWindow sendEvent:] re-hit-tests Began
@@ -1455,32 +1750,430 @@ static void touch_log_direct_setters(long phase, int applied, int tried) {
     touch_log_write(buf, pos);
 }
 
-/* Route C: synthesize a UITouchesEvent from UITouch objects and call
- * -[UIApplication sendEvent:] directly, bypassing the HID layer and the
- * _UIEventDeferringManager entirely (finding 4). This is the KIF /
- * PTFakeTouch shape: UITouch setters plus _setHidEvent:, an NSSet of
- * touches attached to a UITouchesEvent, then sendEvent:. Every private
- * selector is guarded by respondsToSelector, and the exact path taken is
- * trace-logged, because the selectors are [guess] until a device run
- * confirms them. When a
- * setter does not respond, the same state is written straight into the
- * UITouch ivar (_phase, _locationInWindow, _previousLocationInWindow,
- * _timestamp, _tapCount), because -[UIWindow sendEvent:] re-hit-tests
- * Began touches from locationInWindow and delivers by phase; a touch
- * with a wrong location or a stuck phase never completes UIControl
- * tracking. The same UITouch
- * object is reused across DOWN/MOVE/UP for a pointer id: UIKit tracks a
- * touch by object identity, so a fresh object per message would look like
- * a new touch that was never began. The view is likewise sticky: the
- * Began hit-test result is cached per pointer (g_direct_views) and
- * written into the touch on every phase, so a drag-out keeps
- * delivering to the control that began tracking. Returns 0 on success, -1 when the
- * direct path could not be built (caller keeps the HID event built; the
- * HID route is not retried here, the env flag selects exactly one route).
- */
+static void touch_direct_release(uint32_t id) {
+    void *touch = g_direct_touches[id];
+    g_direct_touches[id] = NULL;
+    if (touch) {
+        void *release = g_tsyms.sel_registerName("release");
+        ((void (*)(void *, void *))g_tsyms.objc_msgSend)(touch, release);
+    }
+}
+
+static int touch_set_target_field(void *cls, void *touch, void *setter, const char *ivar,
+                                  void *value, int *tried, int *applied) {
+    if (setter) {
+        (*tried)++;
+        if (objc_responds(touch, setter)) {
+            ((void (*)(void *, void *, void *))g_tsyms.objc_msgSend)(touch, setter, value);
+            (*applied)++;
+            return 1;
+        }
+    }
+    if (g_tsyms.class_getInstanceVariable && g_tsyms.object_setIvar) {
+        void *iv = g_tsyms.class_getInstanceVariable(cls, ivar);
+        if (iv) {
+            g_tsyms.object_setIvar(touch, iv, value);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void *touch_get_object(void *obj, void *selector) {
+    if (!objc_responds(obj, selector)) return NULL;
+    return ((void *(*)(void *, void *))g_tsyms.objc_msgSend)(obj, selector);
+}
+
+static size_t touch_trace_time_us(char *out, void *obj, const char *getter);
+
+static void touch_send_direct_event(void *app, void *event, void *touch, long phase, uint32_t id) {
+    if (g_touch_trace && objc_responds(touch, g_tsyms.sel_tapCount) && objc_responds(touch, g_tsyms.sel_phase)) {
+        char buf[240] = "[touch] direct tapCount=";
+        size_t n = touch_strlen(buf);
+        unsigned long taps = ((unsigned long (*)(void *, void *))g_tsyms.objc_msgSend)(touch, g_tsyms.sel_tapCount);
+        n += fmt_u64(buf + n, taps);
+        const char *p = " phase=";
+        for (size_t i = 0; p[i]; i++) buf[n++] = p[i];
+        long guest_phase = ((long (*)(void *, void *))g_tsyms.objc_msgSend)(touch, g_tsyms.sel_phase);
+        n += fmt_u64(buf + n, (uint64_t)guest_phase);
+        n += touch_trace_text(buf + n, " window=");
+        n += fmt_u64(buf + n, (uintptr_t)touch_get_object(touch, g_tsyms.sel_window));
+        n += touch_trace_text(buf + n, " view=");
+        n += fmt_u64(buf + n, (uintptr_t)touch_get_object(touch, g_tsyms.sel_view));
+        n += touch_trace_text(buf + n, " beganView=");
+        void *hit = g_tap.count ? g_tsyms.objc_loadWeak(&g_tap.weak_view) : NULL;
+        n += fmt_u64(buf + n, (uintptr_t)hit);
+        n += touch_trace_text(buf + n, " touchUs=");
+        n += touch_trace_time_us(buf + n, touch, "timestamp");
+        n += touch_trace_text(buf + n, " eventUs=");
+        n += touch_trace_time_us(buf + n, event, "timestamp");
+        buf[n++] = '\n';
+        touch_log_write(buf, n);
+    }
+    if (phase == TOUCH_PHASE_BEGAN) {
+        g_down_event = event;
+        g_down_id = id;
+        touch_down_handoff(id); /* fallback if the event never enters UIWindow */
+    }
+    ((void (*)(void *, void *, void *))g_tsyms.objc_msgSend)(app, g_tsyms.sel_sendEvent, event);
+    g_down_event = NULL;
+    if (!g_tap.count || phase != TOUCH_PHASE_ENDED) return;
+
+    /* UIKit may cancel/forward synchronously, or detach a normally ended
+     * touch. Check before our own shared-event cleanup detaches it. */
+    void *window = touch_get_object(touch, g_tsyms.sel_window);
+    void *view = touch_get_object(touch, g_tsyms.sel_view);
+    if (objc_responds(touch, g_tsyms.sel_phase) &&
+        ((long (*)(void *, void *))g_tsyms.objc_msgSend)(touch, g_tsyms.sel_phase) == TOUCH_PHASE_ENDED &&
+        (!window || window == g_tsyms.objc_loadWeak(&g_tap.weak_window)) &&
+        (!view || view == g_tsyms.objc_loadWeak(&g_tap.weak_view))) {
+        g_tap.ended = 1;
+    } else {
+        touch_tap_reset("ended delivery");
+    }
+}
+
+static void *touch_prepare_shared_event(void *app, void *window, void *hid,
+                                        int preserve_active) {
+    void *event;
+    if (window && objc_responds(app, g_tsyms.sel_touchesEventForWindow)) {
+        event = ((void *(*)(void *, void *, void *))g_tsyms.objc_msgSend)(
+            app, g_tsyms.sel_touchesEventForWindow, window);
+    } else {
+        event = touch_get_object(app, g_tsyms.sel_touchesEvent);
+    }
+    if (!objc_responds(event, g_tsyms.sel_addTouch)) return NULL;
+    if (!preserve_active && objc_responds(event, g_tsyms.sel_clearTouches)) {
+        ((void (*)(void *, void *))g_tsyms.objc_msgSend)(event, g_tsyms.sel_clearTouches);
+    }
+    if (hid && objc_responds(event, g_tsyms.sel_setEventHID)) {
+        ((void (*)(void *, void *, void *))g_tsyms.objc_msgSend)(event, g_tsyms.sel_setEventHID, hid);
+    }
+    return event;
+}
+
+static int touch_set_contains(void *set, void *touch) {
+    return objc_responds(set, g_tsyms.sel_containsObject) &&
+        ((uint8_t (*)(void *, void *, void *))g_tsyms.objc_msgSend)(set, g_tsyms.sel_containsObject, touch);
+}
+
+/* 23G90's digitizer dispatch completion settles live phases between samples
+ * (including while a scroll-delay timer runs), and unindexes finished ones.
+ * sendEvent: can synchronously cancel or remove a touch itself. */
+static void touch_finish_shared_event(void *event, void *touch) {
+    void *set = touch_get_object(event, g_tsyms.sel_allTouches);
+    if (!touch_set_contains(set, touch) || !objc_responds(touch, g_tsyms.sel_phase)) return;
+    long phase = ((long (*)(void *, void *))g_tsyms.objc_msgSend)(touch, g_tsyms.sel_phase);
+    if ((phase == TOUCH_PHASE_BEGAN || phase == TOUCH_PHASE_MOVED) &&
+        objc_responds(touch, g_tsyms.sel_setPhase)) {
+        ((void (*)(void *, void *, long))g_tsyms.objc_msgSend)(
+            touch, g_tsyms.sel_setPhase, TOUCH_PHASE_STATIONARY);
+    } else if ((phase == TOUCH_PHASE_ENDED || phase == TOUCH_PHASE_CANCELLED) &&
+               objc_responds(event, g_tsyms.sel_removeTouch)) {
+        ((void (*)(void *, void *, void *))g_tsyms.objc_msgSend)(event, g_tsyms.sel_removeTouch, touch);
+    }
+}
+
+/* At most 64 bytes per runtime class name, six parents and 16 participating
+ * recognizers. Write complete lines so render-thread output cannot split them. */
+static size_t touch_trace_text(char *out, const char *text) {
+    size_t n = 0;
+    while (n < 64 && text && text[n]) {
+        out[n] = text[n];
+        n++;
+    }
+    return n;
+}
+
+static size_t touch_trace_class(char *out, void *obj) {
+    return touch_trace_text(out, obj ? g_tsyms.object_getClassName(obj) : "nil");
+}
+
+static int touch_is_switch(void *view) {
+    return g_tsyms.switch_class && view &&
+        ((uint8_t (*)(void *, void *, void *))g_tsyms.objc_msgSend)(
+            view, g_tsyms.sel_isKind, g_tsyms.switch_class);
+}
+
+static char touch_switch_on(void *control) {
+    return ((uint8_t (*)(void *, void *))g_tsyms.objc_msgSend)(control, g_tsyms.sel_isOn) ? '1' : '0';
+}
+
+static size_t touch_trace_action_fields(char *buf, void *control, void *target, const char *action) {
+    size_t n = touch_trace_text(buf, " switch=");
+    n += fmt_u64(buf + n, (uintptr_t)control);
+    n += touch_trace_text(buf + n, " target=");
+    n += touch_trace_class(buf + n, target);
+    buf[n++] = '@';
+    n += fmt_u64(buf + n, (uintptr_t)target);
+    n += touch_trace_text(buf + n, " selector=");
+    n += touch_trace_text(buf + n, action);
+    return n;
+}
+
+/* One record per real UIApplication target/selector dispatch from a switch,
+ * including deliveries deferred past UP. Save the names before chaining:
+ * the handler can synchronously remove the target or rebuild the view. */
+static uint8_t touch_trace_app_action(void *app, void *cmd, void *action, void *target,
+                                     void *sender, void *event) {
+    if (!g_touch_trace || !touch_is_switch(sender))
+        return g_app_action_orig(app, cmd, action, target, sender, event);
+    char buf[320];
+    size_t n = touch_trace_text(buf, "[touch] switch-action");
+    n += touch_trace_action_fields(buf + n, sender, target, g_tsyms.sel_getName(action));
+    n += touch_trace_text(buf + n, " entryOn=");
+    buf[n++] = touch_switch_on(sender);
+    uint8_t handled = g_app_action_orig(app, cmd, action, target, sender, event);
+    n += touch_trace_text(buf + n, " handled=");
+    buf[n++] = handled ? '1' : '0';
+    buf[n++] = '\n';
+    touch_log_write(buf, n);
+    return handled;
+}
+
+/* Registration is not execution. List target/selector pairs for the specific
+ * event mask so a missing or unrelated action isn't counted as valueChanged. */
+static void touch_trace_switch_targets(void *control) {
+    void *targets = touch_get_object(control, g_tsyms.sel_registerName("allTargets"));
+    void *list = touch_get_object(targets, g_tsyms.sel_allObjects);
+    void *lookup = g_tsyms.sel_registerName("actionsForTarget:forControlEvent:");
+    if (!objc_responds(list, g_tsyms.sel_count) || !objc_responds(control, lookup)) return;
+    unsigned long (*count)(void *, void *) = g_tsyms.objc_msgSend;
+    void *(*at)(void *, void *, unsigned long) = g_tsyms.objc_msgSend;
+    unsigned long nt = count(list, g_tsyms.sel_count);
+    int any = 0, capped = nt > 16;
+    for (unsigned long i = 0; i < nt && i < 16; i++) {
+        void *target = at(list, g_tsyms.sel_objectAtIndex, i);
+        void *actions = ((void *(*)(void *, void *, void *, unsigned long))g_tsyms.objc_msgSend)(
+            control, lookup, target, 0x1000 /* UIControlEventValueChanged */);
+        unsigned long na = actions ? count(actions, g_tsyms.sel_count) : 0;
+        if (na > 16) capped = 1;
+        for (unsigned long j = 0; j < na && j < 16; j++) {
+            void *name = at(actions, g_tsyms.sel_objectAtIndex, j);
+            const char *s = touch_get_object(name, g_tsyms.sel_registerName("UTF8String"));
+            char buf[320];
+            size_t n = touch_trace_text(buf, "[touch] switch-registered valueChanged");
+            n += touch_trace_action_fields(buf + n, control, target, s);
+            buf[n++] = '\n';
+            touch_log_write(buf, n);
+            any = 1;
+        }
+    }
+    if (capped) touch_log_str("[touch] switch-registered capped\n");
+    else if (!any) touch_log_str("[touch] switch-registered no valueChanged selectors\n");
+}
+
+static void touch_trace_switch_state(void *control, const char *stage, uint64_t frame,
+                                     void *touch, void *event) {
+    char buf[320];
+    size_t n = touch_trace_text(buf, "[touch] switch-state ");
+    n += touch_trace_text(buf + n, stage);
+    n += touch_trace_text(buf + n, " switch=");
+    n += fmt_u64(buf + n, (uintptr_t)control);
+    if (frame) {
+        n += touch_trace_text(buf + n, " frame=");
+        n += fmt_u64(buf + n, frame);
+    }
+    if (control) {
+        n += touch_trace_text(buf + n, " isOn=");
+        buf[n++] = touch_switch_on(control);
+        n += touch_trace_text(buf + n, " window=");
+        n += fmt_u64(buf + n, (uintptr_t)touch_get_object(control, g_tsyms.sel_window));
+        uint8_t (*flag)(void *, void *) = g_tsyms.objc_msgSend;
+        n += touch_trace_text(buf + n, " hidden=");
+        buf[n++] = flag(control, g_tsyms.sel_registerName("isHidden")) ? '1' : '0';
+        n += touch_trace_text(buf + n, " enabled=");
+        buf[n++] = flag(control, g_tsyms.sel_registerName("isEnabled")) ? '1' : '0';
+    }
+    if (control && touch) {
+        void *loc = g_tsyms.sel_registerName("locationInView:");
+        void *inside = g_tsyms.sel_registerName("pointInside:withEvent:");
+        touch_point_t (*location_in_view)(void *, void *, void *) = g_tsyms.objc_msgSend;
+#ifdef TOUCH_HOST_TEST
+        location_in_view = touch_dlsym("objc_msgSend_point"); /* FP aggregate return */
+#endif
+        if (location_in_view && objc_responds(touch, loc) && objc_responds(control, inside)) {
+            touch_point_t pt = location_in_view(touch, loc, control);
+            if (pt.x > -1e15 && pt.x < 1e15 && pt.y > -1e15 && pt.y < 1e15) {
+                n += touch_trace_text(buf + n, " local1000=");
+                n += fmt_milli(buf + n, pt.x);
+                buf[n++] = ',';
+                n += fmt_milli(buf + n, pt.y);
+                n += touch_trace_text(buf + n, " inside=");
+                buf[n++] = ((uint8_t (*)(void *, void *, touch_point_t, void *))g_tsyms.objc_msgSend)(
+                    control, inside, pt, event) ? '1' : '0';
+            }
+        }
+    }
+    buf[n++] = '\n';
+    touch_log_write(buf, n);
+}
+
+/* UIHeldAction schedules its NSTimer relative to NSDate, not the HID clock.
+ * Read the actual timer just after Began and just before Ended. A frame or
+ * a 20 ms gap between UITouch timestamps does not mean this timer ran. */
+static size_t touch_trace_time_us(char *out, void *obj, const char *getter) {
+    void *sel = g_tsyms.sel_registerName(getter);
+    double (*read_seconds)(void *, void *) = g_tsyms.objc_msgSend;
+#ifdef TOUCH_HOST_TEST
+    read_seconds = touch_dlsym("objc_msgSend_double");
+#endif
+    if (read_seconds && objc_responds(obj, sel)) {
+        double seconds = read_seconds(obj, sel);
+        if (seconds > -1e12 && seconds < 1e12) return fmt_milli(out, seconds * 1000.0);
+    }
+    out[0] = '?';
+    return 1;
+}
+
+static char touch_trace_flag(void *obj, const char *getter) {
+    void *sel = g_tsyms.sel_registerName(getter);
+    if (!objc_responds(obj, sel)) return '?';
+    return ((uint8_t (*)(void *, void *))g_tsyms.objc_msgSend)(obj, sel) ? '1' : '0';
+}
+
+static void *touch_switch_long_press(void *control) {
+    void *element = touch_get_object(control, g_tsyms.sel_registerName("visualElement"));
+    return touch_get_object(element, g_tsyms.sel_registerName("longPress"));
+}
+
+/* A scroll-view cell can have its own long press. Match only recognizers
+ * of observed switches, without sending private getters to arbitrary views. */
+static void touch_trace_press_elapsed(void *press, void *cmd, void *info) {
+    for (unsigned i = 0; i < ISWS_MAX_POINTERS; i++) {
+        void *control = g_tsyms.objc_loadWeak(&g_switch_trace[i].weak);
+        if (!control || touch_switch_long_press(control) != press) continue;
+        char buf[96];
+        size_t n = touch_trace_text(buf, "[touch] switch-elapsed press=");
+        n += fmt_u64(buf + n, (uintptr_t)press);
+        n += touch_trace_text(buf + n, " unmet=");
+        buf[n++] = touch_trace_flag(press, "_hasUnmetFailureRequirements");
+        buf[n++] = '\n';
+        touch_log_write(buf, n);
+        break;
+    }
+    g_press_elapsed_orig(press, cmd, info);
+}
+
+static void touch_trace_switch_press(void *control, void *touch, void *event, const char *stage) {
+    void *press = touch_switch_long_press(control);
+    /* 23G90: _startEnoughTimeElapsedTimer stores the action in
+     * _enoughTimeElapsed; UIDelayedAction.touchWithDelay: stores its NSTimer
+     * in m_timer. Look up both by name, never use a fixed object offset. */
+    void *action = touch_ivar(press, "_enoughTimeElapsed");
+    void *timer = touch_ivar(action, "m_timer");
+    void *fire_date = touch_get_object(timer, g_tsyms.sel_registerName("fireDate"));
+    char buf[384];
+    size_t n = touch_trace_text(buf, "[touch] switch-press ");
+    n += touch_trace_text(buf + n, stage);
+    n += touch_trace_text(buf + n, " frame=");
+    n += fmt_u64(buf + n, g_trace_frame);
+    n += touch_trace_text(buf + n, " press=");
+    n += fmt_u64(buf + n, (uintptr_t)press);
+    n += touch_trace_text(buf + n, " eventUs=");
+    n += touch_trace_time_us(buf + n, event, "timestamp");
+    n += touch_trace_text(buf + n, " touchUs=");
+    n += touch_trace_time_us(buf + n, touch, "timestamp");
+    n += touch_trace_text(buf + n, " minUs=");
+    n += touch_trace_time_us(buf + n, press, "minimumPressDuration");
+    n += touch_trace_text(buf + n, " scheduled=");
+    buf[n++] = touch_trace_flag(action, "scheduled");
+    n += touch_trace_text(buf + n, " holding=");
+    buf[n++] = touch_trace_flag(action, "isHolding");
+    n += touch_trace_text(buf + n, " unmet=");
+    buf[n++] = touch_trace_flag(press, "_hasUnmetFailureRequirements");
+    n += touch_trace_text(buf + n, " remainingUs=");
+    n += touch_trace_time_us(buf + n, fire_date, "timeIntervalSinceNow");
+    buf[n++] = '\n';
+    touch_log_write(buf, n);
+}
+
+static void *touch_trace_target(void *window, void *touch) {
+    void *view = touch_get_object(touch, g_tsyms.sel_view);
+    void *leaf_window = touch_get_object(view, g_tsyms.sel_window);
+    void *superview = g_tsyms.sel_registerName("superview");
+    char buf[768];
+    size_t n = touch_trace_text(buf, "[touch] hit window=");
+    n += touch_trace_class(buf + n, window);
+    buf[n++] = '@';
+    n += fmt_u64(buf + n, (uintptr_t)window);
+    const char *match = !leaf_window ? " leaf.window=nil" :
+                        leaf_window == window ? " leaf.window=same" : " leaf.window=other";
+    n += touch_trace_text(buf + n, match);
+    n += touch_trace_text(buf + n, " responder=");
+    n += touch_trace_class(buf + n, touch_get_object(touch, g_tsyms.sel_registerName("_responder")));
+    n += touch_trace_text(buf + n, " chain=");
+    void *control = NULL;
+    for (unsigned i = 0; i < 7; i++) {
+        if (i) buf[n++] = '>';
+        n += touch_trace_class(buf + n, view);
+        if (!control && touch_is_switch(view)) control = view;
+        if (i == 6 || !(view = touch_get_object(view, superview))) break;
+    }
+    buf[n++] = '\n';
+    touch_log_write(buf, n);
+    return control;
+}
+
+static void *touch_trace_switch_before(void *window, void *touch, void *event, uint32_t id, long phase) {
+    void *prior = g_tsyms.objc_loadWeak ? g_tsyms.objc_loadWeak(&g_switch_trace[id].weak) : NULL;
+    if (phase == TOUCH_PHASE_BEGAN) {
+        if (prior) touch_trace_switch_state(prior, "before-next-down", 0, NULL, NULL);
+        void *control = touch_trace_target(window, touch);
+        g_switch_trace[id].frames_left = 0;
+        if (g_tsyms.objc_loadWeak && g_tsyms.objc_storeWeak)
+            g_tsyms.objc_storeWeak(&g_switch_trace[id].weak, control);
+        if (control) {
+            touch_trace_switch_state(control, "down", 0, touch, event);
+            touch_trace_switch_targets(control);
+        }
+    } else if (phase == TOUCH_PHASE_ENDED && prior) {
+        touch_trace_switch_state(prior, "up-before", 0, touch, event);
+        return prior; /* objc_loadWeak keeps it live through this delivery's pool. */
+    }
+    return NULL;
+}
+
+static void touch_trace_recognizers(void *event, void *touch, long phase, const char *stage) {
+    void *list = touch_get_object(touch, g_tsyms.sel_registerName("gestureRecognizers"));
+    unsigned long count = 0;
+    if (objc_responds(list, g_tsyms.sel_count))
+        count = ((unsigned long (*)(void *, void *))g_tsyms.objc_msgSend)(list, g_tsyms.sel_count);
+    void *state = g_tsyms.sel_registerName("state");
+    void *lookup = g_tsyms.sel_registerName("_touchesForGestureRecognizer:");
+    int has_map = objc_responds(event, lookup);
+    char buf[2560];
+    size_t n = touch_trace_text(buf, "[touch] gestures phase=");
+    n += fmt_u64(buf + n, phase);
+    buf[n++] = ' ';
+    n += touch_trace_text(buf + n, stage);
+    buf[n++] = '=';
+    n += fmt_u64(buf + n, count);
+    for (unsigned long i = 0; i < count && i < 16; i++) {
+        void *g = ((void *(*)(void *, void *, unsigned long))g_tsyms.objc_msgSend)(
+            list, g_tsyms.sel_objectAtIndex, i);
+        buf[n++] = ' ';
+        n += touch_trace_class(buf + n, touch_get_object(g, g_tsyms.sel_view));
+        buf[n++] = '/';
+        n += touch_trace_class(buf + n, g);
+        buf[n++] = '=';
+        n += fmt_u64(buf + n, ((long (*)(void *, void *))g_tsyms.objc_msgSend)(g, state));
+        if (has_map) {
+            void *set = ((void *(*)(void *, void *, void *))g_tsyms.objc_msgSend)(event, lookup, g);
+            buf[n++] = touch_set_contains(set, touch) ? '+' : '-';
+        }
+    }
+    buf[n++] = '\n';
+    touch_log_write(buf, n);
+}
+
+/* Route C bypasses the HID fetcher. Build a UITouch at Began, resolve its
+ * gesture container in the event's hit-test context, then let UIKit index
+ * and dispatch it. Preserve the touch identity and UIKit's responder across
+ * later phases. */
 static int touch_direct_inject(void *app, void *win, uint32_t action,
                                uint32_t id, double wx, double wy,
-                               uint64_t now, void *hid_event) {
+                               uint64_t now, void *hand, void *finger) {
     void *touch_cls;
     void *event_cls;
     void *nsset_cls;
@@ -1493,15 +2186,11 @@ static int touch_direct_inject(void *app, void *win, uint32_t action,
     touch_point_t pt;
     int setters_applied = 0;
     int setters_tried = 0;
-    int window_ok = 0;
-    int view_ok = 0;
-    /* Per-setter flags, so the ivar fallback below knows
+    /* 021 lane 04: per-setter flags, so the ivar fallback below knows
      * exactly which piece of touch state still needs writing. */
     int phase_ok = 0;
     int loc_ok = 0;
     int ts_ok = 0;
-    int tap_ok = 0;
-    int ivar_any = 0;
 
     if (!app || !win || id >= ISWS_MAX_POINTERS) return -1;
 
@@ -1509,6 +2198,24 @@ static int touch_direct_inject(void *app, void *win, uint32_t action,
     else if (action == ISWS_TOUCH_MOVE) phase = TOUCH_PHASE_MOVED;
     else if (action == ISWS_TOUCH_UP) phase = TOUCH_PHASE_ENDED;
     else phase = TOUCH_PHASE_CANCELLED;
+
+    touch = g_direct_touches[id];
+    if (action != ISWS_TOUCH_DOWN) {
+        if (!touch) {
+            if (g_touch_trace) touch_log_str("[touch] direct: no touch for pointer\n");
+            return -1;
+        }
+        /* UIKit can finish a touch during a presentation change, before
+         * the presenter reports UP. Do not revive it or its cached view. */
+        if (objc_responds(touch, g_tsyms.sel_phase)) {
+            long prior = ((long (*)(void *, void *))g_tsyms.objc_msgSend)(touch, g_tsyms.sel_phase);
+            if (prior == TOUCH_PHASE_CANCELLED || prior == TOUCH_PHASE_ENDED) {
+                if (g_touch_trace) touch_log_str("[touch] direct: UIKit already finished touch\n");
+                touch_direct_release(id);
+                return -1;
+            }
+        }
+    }
 
     touch_cls = g_tsyms.objc_getClass ? g_tsyms.objc_getClass("UITouch") : NULL;
     event_cls = g_tsyms.objc_getClass ? g_tsyms.objc_getClass("UITouchesEvent") : NULL;
@@ -1520,27 +2227,35 @@ static int touch_direct_inject(void *app, void *win, uint32_t action,
         return -1;
     }
 
+#ifndef TOUCH_HOST_TEST
+    void *kb_view = keyboard_local_hit_test(&win, &wx, &wy, action == ISWS_TOUCH_DOWN ? NULL : touch);
+#else
+    void *kb_view = NULL;
+#endif
     pt.x = wx;
     pt.y = wy;
-
-    /* Hit-test the view ourselves: UIKit's own hit test, in window
-     * points (correct here: hitTest:withEvent: takes points). Runs
-     * every phase, but only the Began result is written into the
-     * touch (see g_direct_views): later phases keep the Began view. */
-    if (g_tsyms.sel_hitTest && objc_responds(win, g_tsyms.sel_hitTest)) {
-        view = ((void *(*)(void *, void *, touch_point_t, void *))g_tsyms.objc_msgSend)(
-            win, g_tsyms.sel_hitTest, pt, NULL);
-    }
-    if (!view) view = win;
-    if (action == ISWS_TOUCH_DOWN) {
-        g_direct_views[id] = view;
-    } else {
-        view = g_direct_views[id] ? g_direct_views[id] : win;
-    }
 
     if (action == ISWS_TOUCH_DOWN) {
         void *alloced = NULL;
         void *inited = NULL;
+        if (g_direct_touches[id]) {
+            void *old_touch = g_direct_touches[id];
+            void *old_win = touch_get_object(old_touch, g_tsyms.sel_window);
+            void *old_ev = (old_win && objc_responds(app, g_tsyms.sel_touchesEventForWindow))
+                ? ((void *(*)(void *, void *, void *))g_tsyms.objc_msgSend)(app, g_tsyms.sel_touchesEventForWindow, old_win)
+                : touch_get_object(app, g_tsyms.sel_touchesEvent);
+            void *old_set = old_ev ? touch_get_object(old_ev, g_tsyms.sel_allTouches) : NULL;
+            if (old_ev && touch_set_contains(old_set, old_touch) &&
+                objc_responds(old_ev, g_tsyms.sel_removeTouch)) {
+                if (g_tsyms.sel_setPhase && objc_responds(old_touch, g_tsyms.sel_setPhase)) {
+                    ((void (*)(void *, void *, long))g_tsyms.objc_msgSend)(
+                        old_touch, g_tsyms.sel_setPhase, TOUCH_PHASE_CANCELLED);
+                }
+                ((void (*)(void *, void *, void *))g_tsyms.objc_msgSend)(
+                    old_ev, g_tsyms.sel_removeTouch, old_touch);
+            }
+        }
+        touch_direct_release(id);
         if (g_tsyms.sel_alloc && g_tsyms.sel_init) {
             alloced = ((void *(*)(void *, void *))g_tsyms.objc_msgSend)(
                 touch_cls, g_tsyms.sel_alloc);
@@ -1556,12 +2271,6 @@ static int touch_direct_inject(void *app, void *win, uint32_t action,
         touch = inited;
         g_direct_touches[id] = touch;
         g_direct_touch_count++;
-    } else {
-        touch = g_direct_touches[id];
-        if (!touch) {
-            if (g_touch_trace) touch_log_str("[touch] direct: no touch for pointer\n");
-            return -1;
-        }
     }
 
     ts = touch_timestamp_seconds(now);
@@ -1572,23 +2281,10 @@ static int touch_direct_inject(void *app, void *win, uint32_t action,
      * _setHidEvent: stay private. */
     /* tried counts every registered selector, applied counts the ones
      * the touch actually responds to, so the trace line shows gaps. */
-    if (g_tsyms.sel_setWindow) {
-        setters_tried++;
-        if (objc_responds(touch, g_tsyms.sel_setWindow)) {
-            ((void (*)(void *, void *, void *))g_tsyms.objc_msgSend)(
-                touch, g_tsyms.sel_setWindow, win);
-            setters_applied++;
-            window_ok = 1;
-        }
-    }
-    if (g_tsyms.sel_setView) {
-        setters_tried++;
-        if (objc_responds(touch, g_tsyms.sel_setView)) {
-            ((void (*)(void *, void *, void *))g_tsyms.objc_msgSend)(
-                touch, g_tsyms.sel_setView, view);
-            setters_applied++;
-            view_ok = 1;
-        }
+    int window_ok = 0;
+    if (action == ISWS_TOUCH_DOWN) {
+        window_ok = touch_set_target_field(touch_cls, touch, g_tsyms.sel_setWindow, "_window",
+                                           win, &setters_tried, &setters_applied);
     }
     if (g_tsyms.sel_setPhase) {
         setters_tried++;
@@ -1608,15 +2304,6 @@ static int touch_direct_inject(void *app, void *win, uint32_t action,
             ts_ok = 1;
         }
     }
-    if (g_tsyms.sel_setTapCount) {
-        setters_tried++;
-        if (objc_responds(touch, g_tsyms.sel_setTapCount)) {
-            ((void (*)(void *, void *, unsigned long))g_tsyms.objc_msgSend)(
-                touch, g_tsyms.sel_setTapCount, 1UL);
-            setters_applied++;
-            tap_ok = 1;
-        }
-    }
     if (g_tsyms.sel_setLocationInWindow) {
         setters_tried++;
         if (objc_responds(touch, g_tsyms.sel_setLocationInWindow)) {
@@ -1627,17 +2314,24 @@ static int touch_direct_inject(void *app, void *win, uint32_t action,
             loc_ok = 1;
         }
     }
-    if (hid_event && g_tsyms.sel_setHidEvent) {
+    void *touch_window = touch_get_object(touch, g_tsyms.sel_window);
+    if (g_tsyms.sel_setHidEvent) {
         setters_tried++;
-        if (objc_responds(touch, g_tsyms.sel_setHidEvent)) {
+        void *screen = NULL;
+        if (finger && g_tsyms.set_basic_properties && g_tsyms.IOHIDEventSetFloatValue)
+            screen = touch_get_object(touch_window, g_tsyms.sel_screen);
+        if (screen) {
+            /* As in __startNewUITouch, derive the per-contact HID, type,
+             * radius and path before the gesture-container hit test. */
+            g_tsyms.set_basic_properties(touch, screen, hand, finger);
+            setters_applied++;
+        } else if (objc_responds(touch, g_tsyms.sel_setHidEvent)) {
             ((void (*)(void *, void *, void *))g_tsyms.objc_msgSend)(
-                touch, g_tsyms.sel_setHidEvent, hid_event);
+                touch, g_tsyms.sel_setHidEvent, finger);
             setters_applied++;
         }
     }
-    /* The two setters below are
-     * DOWN-only (the initial timestamp must not move on MOVE/UP).
-     * [guess] on both selector names until a device run confirms them. */
+    /* Both are DOWN-only: later phases keep the contact's start time. */
     if (action == ISWS_TOUCH_DOWN) {
         if (g_tsyms.sel_setIsFirstTouchForView) {
             setters_tried++;
@@ -1656,36 +2350,7 @@ static int touch_direct_inject(void *app, void *win, uint32_t action,
             }
         }
     }
-    /* If setWindow:/setView: do not exist on this build,
-     * set the _window/_view ivars directly. [guess] on the ivar names;
-     * the fallback only runs when the setter did not respond, so a
-     * wrong guess costs nothing on builds where the setters exist. A
-     * touch with no window is dropped silently by sendEvent:,
-     * so this is the last line of defence for route C. The
-     * ivar sets do not count toward setters_applied: the "no UITouch
-     * setters resolved" failure below still fires when the core setters
-     * are all missing, exactly as before. */
-    if ((!window_ok || !view_ok) && g_tsyms.class_getInstanceVariable &&
-        g_tsyms.object_setIvar && g_tsyms.objc_getClass) {
-        void *touch_cls = g_tsyms.objc_getClass("UITouch");
-        if (touch_cls) {
-            if (!window_ok) {
-                void *iv = g_tsyms.class_getInstanceVariable(touch_cls, "_window");
-                if (iv) {
-                    g_tsyms.object_setIvar(touch, iv, win);
-                    window_ok = 1;
-                }
-            }
-            if (!view_ok) {
-                void *iv = g_tsyms.class_getInstanceVariable(touch_cls, "_view");
-                if (iv) {
-                    g_tsyms.object_setIvar(touch, iv, view);
-                    view_ok = 1;
-                }
-            }
-        }
-    }
-    /* Scalar ivar fallbacks. When a setter above did not
+    /* 021 lane 04: scalar ivar fallbacks. When a setter above did not
      * respond, write the same state straight into the ivar so the
      * touch still carries the right phase/location at sendEvent:
      * time. The window re-hit-tests Began touches from
@@ -1695,15 +2360,11 @@ static int touch_direct_inject(void *app, void *win, uint32_t action,
      * every phase, so endTracking: never runs. Ivar writes do NOT
      * count toward setters_applied (that line counts ObjC setter
      * calls); the trace line below names them separately. The
-     * _setIsFirstTouchForView: / _setInitialTouchTimestamp: setters
+     * _setIsFirstTouchForView: / setInitialTouchTimestamp: setters
      * have no fallback: they feed gesture timing, not UIControl
      * tracking. */
+    int ivar_phase = 0, ivar_loc = 0, ivar_ts = 0, ivar_tap = 0;
     {
-        int ivar_phase = 0;
-        int ivar_loc = 0;
-        int ivar_ts = 0;
-        int ivar_tap = 0;
-        unsigned long tap_ul = 1UL;
         if (!phase_ok) {
             ivar_phase = touch_set_touch_scalar_ivar(touch_cls, touch, "_phase", &phase, sizeof(phase));
         }
@@ -1723,37 +2384,94 @@ static int touch_direct_inject(void *app, void *win, uint32_t action,
         if (!ts_ok) {
             ivar_ts = touch_set_touch_scalar_ivar(touch_cls, touch, "_timestamp", &ts, sizeof(ts));
         }
-        if (!tap_ok) {
-            ivar_tap = touch_set_touch_scalar_ivar(touch_cls, touch, "_tapCount", &tap_ul, sizeof(tap_ul));
-        }
-        ivar_any = ivar_phase || ivar_loc || ivar_ts || ivar_tap;
-        if (ivar_any && g_touch_trace) {
-            char ibuf[64];
-            size_t ipos = 0;
-            const char *ip = "[touch] direct ivar phase=";
-            for (size_t i = 0; ip[i]; i++) ibuf[ipos++] = ip[i];
-            ibuf[ipos++] = ivar_phase ? '1' : '0';
-            ip = " loc=";
-            for (size_t i = 0; ip[i]; i++) ibuf[ipos++] = ip[i];
-            ibuf[ipos++] = ivar_loc ? '1' : '0';
-            ip = " ts=";
-            for (size_t i = 0; ip[i]; i++) ibuf[ipos++] = ip[i];
-            ibuf[ipos++] = ivar_ts ? '1' : '0';
-            ip = " tap=";
-            for (size_t i = 0; ip[i]; i++) ibuf[ipos++] = ip[i];
-            ibuf[ipos++] = ivar_tap ? '1' : '0';
-            ibuf[ipos++] = '\n';
-            touch_log_write(ibuf, ipos);
-        }
         /* Remember this phase's location for the next phase's previous. */
         g_direct_prev_x[id] = pt.x;
         g_direct_prev_y[id] = pt.y;
     }
-    /* Read the window/view back through the public getters
+    void *target_win = touch_window ? touch_window : win;
+    void *other_touches[ISWS_MAX_POINTERS];
+    uint32_t other_count = 0;
+    for (uint32_t i = 0; i < ISWS_MAX_POINTERS; i++) {
+        void *other;
+        if (i == id) continue;
+        other = g_direct_touches[i];
+        if (!other) continue;
+        if (objc_responds(other, g_tsyms.sel_phase)) {
+            long other_phase = ((long (*)(void *, void *))g_tsyms.objc_msgSend)(
+                other, g_tsyms.sel_phase);
+            if (other_phase == TOUCH_PHASE_ENDED || other_phase == TOUCH_PHASE_CANCELLED) {
+                touch_direct_release(i);
+                continue;
+            }
+        }
+        if (touch_get_object(other, g_tsyms.sel_window) != target_win) continue;
+        if (g_tsyms.sel_setPhase && objc_responds(other, g_tsyms.sel_setPhase)) {
+            ((void (*)(void *, void *, long))g_tsyms.objc_msgSend)(
+                other, g_tsyms.sel_setPhase, TOUCH_PHASE_STATIONARY);
+        } else {
+            long st = TOUCH_PHASE_STATIONARY;
+            touch_set_touch_scalar_ivar(touch_cls, other, "_phase", &st, sizeof(st));
+        }
+        other_touches[other_count++] = other;
+    }
+    void *kev = touch_prepare_shared_event(app, target_win, hand, other_count > 0);
+    int hit_found = 1;
+    if (action == ISWS_TOUCH_DOWN) {
+        /* A window's hitTest:withEvent: returns a UIView. UIKit's event
+         * hit test also establishes _UICurrentHitTestContext and asks that
+         * view and the event observers for the final gesture container. */
+        if (kev && window_ok && g_tsyms.rehit_test) {
+            view = g_tsyms.rehit_test(touch, kev, 1);
+            if (!view) view = kb_view;
+        } else if (kb_view) {
+            view = kb_view;
+        } else {
+            if (objc_responds(win, g_tsyms.sel_hitTest)) {
+                view = ((void *(*)(void *, void *, touch_point_t, void *))g_tsyms.objc_msgSend)(
+                    win, g_tsyms.sel_hitTest, pt, kev);
+            }
+            if (!view) {
+                hit_found = 0;
+                view = win;
+            }
+        }
+        touch_set_target_field(touch_cls, touch, g_tsyms.sel_setView, "_view",
+                               view, &setters_tried, &setters_applied);
+    }
+    view = touch_get_object(touch, g_tsyms.sel_view);
+    unsigned long taps = touch_tap_count(action, id, pt, win == touch_window ? win : NULL, hit_found ? view : NULL);
+    if (g_tsyms.sel_setTapCount) setters_tried++;
+    if (objc_responds(touch, g_tsyms.sel_setTapCount)) {
+        ((void (*)(void *, void *, unsigned long))g_tsyms.objc_msgSend)(touch, g_tsyms.sel_setTapCount, taps);
+        setters_applied++;
+    } else {
+        ivar_tap = touch_set_touch_scalar_ivar(touch_cls, touch, "_tapCount", &taps, sizeof(taps));
+        if (!ivar_tap) touch_tap_reset("tapCount unavailable");
+    }
+    int ivar_any = ivar_phase || ivar_loc || ivar_ts || ivar_tap;
+    if (ivar_any && g_touch_trace) {
+        char ibuf[64];
+        size_t ipos = 0;
+        const char *ip = "[touch] direct ivar phase=";
+        for (size_t i = 0; ip[i]; i++) ibuf[ipos++] = ip[i];
+        ibuf[ipos++] = ivar_phase ? '1' : '0';
+        ip = " loc=";
+        for (size_t i = 0; ip[i]; i++) ibuf[ipos++] = ip[i];
+        ibuf[ipos++] = ivar_loc ? '1' : '0';
+        ip = " ts=";
+        for (size_t i = 0; ip[i]; i++) ibuf[ipos++] = ip[i];
+        ibuf[ipos++] = ivar_ts ? '1' : '0';
+        ip = " tap=";
+        for (size_t i = 0; ip[i]; i++) ibuf[ipos++] = ip[i];
+        ibuf[ipos++] = ivar_tap ? '1' : '0';
+        ibuf[ipos++] = '\n';
+        touch_log_write(ibuf, ipos);
+    }
+    /* 020 lane 02: read the window/view back through the public getters
      * and trace-log the result. sendEvent: routes a UITouchesEvent to
-     * touch.window; win=0 here means the event will be dropped,
-     * and view=win means hit-testing found no subview (the tab tap
-     * would miss the tab bar). */
+     * touch.window; win=0 here means the event will be dropped exactly
+     * like the 052 HID event, and view=win means hit-testing found no
+     * subview (the tab tap would miss the tab bar). */
     if (g_touch_trace) {
         void *rb_win = NULL;
         void *rb_view = NULL;
@@ -1785,7 +2503,7 @@ static int touch_direct_inject(void *app, void *win, uint32_t action,
             touch_log_write(vbuf, vpos);
         }
     }
-    /* Read the touch state back through the ivar offsets
+    /* 021 lane 04: read the touch state back through the ivar offsets
      * and log it, so the next device run proves what UIKit actually
      * received (phase, location in milli-points). A mismatch against
      * the intended phase/location names the setter that lied.
@@ -1819,93 +2537,67 @@ static int touch_direct_inject(void *app, void *win, uint32_t action,
         return -1;
     }
 
-    /* KIF route: reuse the app's shared UITouchesEvent, clear it, attach the
-     * HID event and add the touch, then sendEvent:. */
-    {
-        void *s_te = g_tsyms.sel_registerName("_touchesEvent");
-        void *s_clr = g_tsyms.sel_registerName("_clearTouches");
-        void *s_add = g_tsyms.sel_registerName("_addTouch:forDelayedDelivery:");
-        void *s_hid = g_tsyms.sel_registerName("_setHIDEvent:");
-        void *kev = NULL;
-        if (objc_responds(app, s_te)) {
-            kev = ((void *(*)(void *, void *))g_tsyms.objc_msgSend)(app, s_te);
+    /* _addTouch: indexes the resolved responder and its gesture recognizers.
+     * Keep all other currently-down fingers in the same window attached with
+     * UITouchPhaseStationary so multi-touch gestures see all active contacts. */
+    if (kev) {
+        void *existing_set = touch_get_object(kev, g_tsyms.sel_allTouches);
+        for (uint32_t k = 0; k < other_count; k++) {
+            if (!touch_set_contains(existing_set, other_touches[k])) {
+                ((void (*)(void *, void *, void *, int))g_tsyms.objc_msgSend)(
+                    kev, g_tsyms.sel_addTouch, other_touches[k], 0);
+            }
         }
-        if (kev && objc_responds(kev, s_add)) {
-            if (objc_responds(kev, s_clr)) {
-                ((void (*)(void *, void *))g_tsyms.objc_msgSend)(kev, s_clr);
-            }
-            {   /* The two CFRetain calls previously here leaked two
-                 * retains per phase with no matching release (the parent
-                 * is CFReleased once per inject in touch_inject). The
-                 * parent is owned by the event through _setHidEvent:
-                 * (a strong property, which retains) plus the
-                 * create/release pair in touch_inject, so the extra
-                 * retains are not needed. Removed. */
-                /* Retain once, on DOWN only. Retaining on
-                 * every phase leaked one retain per phase; the release
-                 * below (on UP/CANCEL) balances this one. */
-                if (touch && action == ISWS_TOUCH_DOWN) {
-                    void *s_ret = g_tsyms.sel_registerName("retain");
-                    ((void *(*)(void *, void *))g_tsyms.objc_msgSend)(touch, s_ret);
-                }
-            }
-            if (hid_event && objc_responds(kev, s_hid)) {
-                ((void (*)(void *, void *, void *))g_tsyms.objc_msgSend)(kev, s_hid, hid_event);
-            }
-            ((void (*)(void *, void *, void *, int))g_tsyms.objc_msgSend)(kev, s_add, touch, 0);
-            if (g_touch_trace) {
-                static const char *(*cls_name)(void *);
-                if (!cls_name) cls_name = (const char *(*)(void *))lsk_sign_fn(touch_dlsym("object_getClassName"));
-                touch_log_str("[touch] direct kif sendEvent view=");
-                if (cls_name && view) touch_log_str(cls_name(view));
-                touch_log_str(" phase=");
-                touch_log_str(phase == TOUCH_PHASE_BEGAN ? "began" : phase == TOUCH_PHASE_ENDED ? "ended" : "other");
-                touch_log_str("\n");
-            }
-            ((void (*)(void *, void *, void *))g_tsyms.objc_msgSend)(app, g_tsyms.sel_sendEvent, kev);
-            /* Same setters line as the fallback path below, so the KIF
-             * path (the one that runs on device) is observable too. */
-            if (g_touch_trace) touch_log_direct_setters(phase, setters_applied, setters_tried);
-            if (phase == TOUCH_PHASE_ENDED && view && g_touch_tap_hack) {
-                /* The interim TouchUpInside hack, now
-                 * behind IOSWINE_TOUCH_TAP_HACK=1 (default off). Real
-                 * UIControl tracking fires the action itself; leaving
-                 * the hack on would double-fire every tap. Re-enable
-                 * it only if a device run shows tracking still does
-                 * not complete. */
-                void *ctl_cls = g_tsyms.objc_getClass("UIControl");
-                void *s_kind = g_tsyms.sel_registerName("isKindOfClass:");
-                void *s_sup = g_tsyms.sel_registerName("superview");
-                void *s_fire = g_tsyms.sel_registerName("sendActionsForControlEvents:");
-                void *v = view;
-                for (int depth = 0; v && depth < 8; depth++) {
-                    if (((int (*)(void *, void *, void *))g_tsyms.objc_msgSend)(v, s_kind, ctl_cls) & 1) {
-                        if (g_touch_trace) touch_log_str("[touch] direct fire TouchUpInside\n");
-                        ((void (*)(void *, void *, unsigned long))g_tsyms.objc_msgSend)(v, s_fire, 1ul << 6);
-                        break;
-                    }
-                    v = ((void *(*)(void *, void *))g_tsyms.objc_msgSend)(v, s_sup);
-                }
-            }
-            if (action == ISWS_TOUCH_UP || action == ISWS_TOUCH_CANCEL) {
-                /* Balance both retains, the DOWN retain and
-                 * the alloc/init +1. The alloc retain was never released,
-                 * so every touch was immortal. On UP the touch is still
-                 * held by the shared event's set (added via _addTouch:),
-                 * so both releases are safe; the next phase's
-                 * _clearTouches frees it. */
-                if (touch) {
-                    void *s_rel = g_tsyms.sel_registerName("release");
-                    ((void (*)(void *, void *))g_tsyms.objc_msgSend)(touch, s_rel);
-                    ((void (*)(void *, void *))g_tsyms.objc_msgSend)(touch, s_rel);
-                }
-                g_direct_touches[id] = NULL;
-                g_direct_views[id] = NULL;
-            }
-            return 0;
+        if (!touch_set_contains(existing_set, touch)) {
+            ((void (*)(void *, void *, void *, int))g_tsyms.objc_msgSend)(
+                kev, g_tsyms.sel_addTouch, touch, 0);
         }
-        if (g_touch_trace) touch_log_str("[touch] direct kif unavailable\n");
+        int trace_gestures = g_touch_trace && g_tsyms.object_getClassName && phase != TOUCH_PHASE_MOVED;
+        void *ending_switch = NULL;
+        if (g_touch_trace) {
+            touch_log_str("[touch] direct kif sendEvent view=");
+            if (g_tsyms.object_getClassName && view) touch_log_str(g_tsyms.object_getClassName(view));
+            touch_log_str(" phase=");
+            touch_log_str(phase == TOUCH_PHASE_BEGAN ? "began" : phase == TOUCH_PHASE_ENDED ? "ended" : "other");
+            touch_log_str("\n");
+        }
+        if (trace_gestures) {
+            ending_switch = touch_trace_switch_before(win, touch, kev, id, phase);
+            touch_trace_recognizers(kev, touch, phase, "before");
+        }
+        if (ending_switch) touch_trace_switch_press(ending_switch, touch, kev, "up-before");
+        touch_send_direct_event(app, kev, touch, phase, id);
+        if (trace_gestures && phase == TOUCH_PHASE_BEGAN && g_tsyms.objc_loadWeak) {
+            void *control = g_tsyms.objc_loadWeak(&g_switch_trace[id].weak);
+            if (control) touch_trace_switch_press(control, touch, kev, "down-after");
+        }
+        if (ending_switch) {
+            touch_trace_switch_state(ending_switch, "up-after", 0, NULL, NULL);
+            g_switch_trace[id].frames_left = 10;
+        }
+        if (trace_gestures) touch_trace_recognizers(kev, touch, phase, "after");
+        if (g_touch_trace) touch_log_direct_setters(phase, setters_applied, setters_tried);
+        if (phase == TOUCH_PHASE_ENDED && view && g_touch_tap_hack) {
+            /* Legacy opt-in; real UIControl tracking normally fires the action. */
+            void *ctl_cls = g_tsyms.objc_getClass("UIControl");
+            void *s_kind = g_tsyms.sel_registerName("isKindOfClass:");
+            void *s_sup = g_tsyms.sel_registerName("superview");
+            void *s_fire = g_tsyms.sel_registerName("sendActionsForControlEvents:");
+            void *v = view;
+            for (int depth = 0; v && depth < 8; depth++) {
+                if (((int (*)(void *, void *, void *))g_tsyms.objc_msgSend)(v, s_kind, ctl_cls) & 1) {
+                    if (g_touch_trace) touch_log_str("[touch] direct fire TouchUpInside\n");
+                    ((void (*)(void *, void *, unsigned long))g_tsyms.objc_msgSend)(v, s_fire, 1ul << 6);
+                    break;
+                }
+                if (!objc_responds(v, s_sup)) break;
+                v = ((void *(*)(void *, void *))g_tsyms.objc_msgSend)(v, s_sup);
+            }
+        }
+        touch_finish_shared_event(kev, touch);
+        return 0;
     }
+    if (g_touch_trace) touch_log_str("[touch] direct kif unavailable\n");
 
     if (!g_tsyms.sel_alloc || !g_tsyms.sel_init) return -1;
     event = ((void *(*)(void *, void *))g_tsyms.objc_msgSend)(event_cls, g_tsyms.sel_alloc);
@@ -1917,7 +2609,16 @@ static int touch_direct_inject(void *app, void *win, uint32_t action,
         return -1;
     }
 
-    if (g_tsyms.sel_setWithObject) {
+    if (other_count > 0 && g_tsyms.sel_setWithObjectsCount &&
+        objc_responds(nsset_cls, g_tsyms.sel_setWithObjectsCount)) {
+        void *all_touches[ISWS_MAX_POINTERS];
+        for (uint32_t k = 0; k < other_count; k++) all_touches[k] = other_touches[k];
+        all_touches[other_count] = touch;
+        set = ((void *(*)(void *, void *, void **, unsigned long))g_tsyms.objc_msgSend)(
+            nsset_cls, g_tsyms.sel_setWithObjectsCount, all_touches,
+            (unsigned long)(other_count + 1u));
+    }
+    if (!set && g_tsyms.sel_setWithObject) {
         set = ((void *(*)(void *, void *, void *))g_tsyms.objc_msgSend)(
             nsset_cls, g_tsyms.sel_setWithObject, touch);
     }
@@ -1934,7 +2635,7 @@ static int touch_direct_inject(void *app, void *win, uint32_t action,
             void *iv = g_tsyms.class_getInstanceVariable(event_cls, "_touches");
             if (iv) {
                 g_tsyms.object_setIvar(event, iv, set);
-                /* object_setIvar does not retain. The set
+                /* 067 lane 04: object_setIvar does not retain. The set
                  * is autoreleased and touch_inject pops its pool after
                  * delivery, which freed the set and left event._touches
                  * dangling. Retain it so it outlives the pool; the event
@@ -1971,41 +2672,27 @@ static int touch_direct_inject(void *app, void *win, uint32_t action,
             event, g_tsyms.sel_setEventTimestamp, ts);
     }
 
-    if (g_tsyms.sel_sendEvent) {
-        ((void (*)(void *, void *, void *))g_tsyms.objc_msgSend)(
-            app, g_tsyms.sel_sendEvent, event);
-    }
+    if (!g_tsyms.sel_sendEvent) return -1;
+    touch_send_direct_event(app, event, touch, phase, id);
 
     if (g_touch_trace) touch_log_direct_setters(phase, setters_applied, setters_tried);
 
-    if (action == ISWS_TOUCH_UP || action == ISWS_TOUCH_CANCEL) {
-        /* Balance the alloc/init +1, which was never
-         * released, so every fallback touch was immortal. The touch is
-         * still held by the NSSet attached to the event (which retains
-         * it), so this release is safe. */
-        if (touch) {
-            void *s_rel = g_tsyms.sel_registerName("release");
-            ((void (*)(void *, void *))g_tsyms.objc_msgSend)(touch, s_rel);
-        }
-        g_direct_touches[id] = NULL;
-        g_direct_views[id] = NULL;
-    }
     return 0;
 }
 
-/* Route D (default): the combined delivery path.
+/* Route D (default, 020): the 052 combined delivery path.
  *
- * Why this exists: route A is dead on device. The
+ * Why this exists: route A is dead on device (019 round 1). The
  * wrapper _receiveHIDEvent: only enqueues onto the fetch thread; the
  * block that would run _receiveHIDEventInternal: never executes here
  * (no HID source feeds the fetch thread's runloop), so the event sits
  * in _incomingHIDEventsFiltered forever (trace: "queue filtered=0
- * raw=-") and nothing ever reaches sendEvent:. Calling
- * _receiveHIDEventInternal: directly does reach sendEvent: (36x,
+ * raw=-") and nothing ever reaches sendEvent:. The 052 build called
+ * _receiveHIDEventInternal: directly and DID reach sendEvent: (36x,
  * touch count 1), so this path does the same, synchronously on the
- * main queue where touch_inject already runs, then drives the rest of
+ * main thread where touch_inject already runs, then drives the rest of
  * the chain by hand:
- *   1. _receiveHIDEventInternal: (pinned address) on the main queue.
+ *   1. _receiveHIDEventInternal: (pinned address) on the main thread.
  *      This is the call that enqueues the event into the fetcher's
  *      filtered queue and notifies the dispatcher; the wrapper differs
  *      only in that it performs this call asynchronously on the fetch
@@ -2027,12 +2714,13 @@ static int touch_direct_inject(void *app, void *win, uint32_t action,
  * What this does NOT do: it does not assign the touch a window. If
  * sendEvent: fires but -[UIWindow sendEvent:] never runs and the tab
  * does not switch, the event died downstream (hit-test / context id);
- * the fallback deliberately does not
- * trigger then, because sendEvent: DID fire.
+ * that is lane 02's territory, and the fallback deliberately does not
+ * trigger then, because sendEvent: DID fire. Return the direct delivery
+ * status, or -1 when UIKit owns this phase.
  */
-static void touch_deliver_combined(void *app, void *fetcher, void *win,
-                                   void *parent, uint32_t action, uint32_t id,
-                                   double wx, double wy, uint64_t now) {
+static int touch_deliver_combined(void *app, void *fetcher, void *win,
+                                  void *parent, void *finger, uint32_t action, uint32_t id,
+                                  double wx, double wy, uint64_t now) {
     uint64_t seq_before = __atomic_load_n(&g_sendevent_count, __ATOMIC_RELAXED);
     void *disp;
     void *env;
@@ -2104,19 +2792,18 @@ static void touch_deliver_combined(void *app, void *fetcher, void *win,
 
     /* Fallback to route C when the HID chain dropped the event: no
      * sendEvent: delivery was observed for this phase. When sendEvent:
-     * fired, the event is UIKit's problem from here on and
+     * fired, the event is UIKit's problem from here on (lane 02) and
      * no fallback runs, even if the tab does not switch. */
     if (__atomic_load_n(&g_sendevent_count, __ATOMIC_RELAXED) == seq_before && win) {
         if (g_touch_trace) {
             touch_log_str("[touch] combined: no sendEvent, falling back to direct\n");
         }
-        touch_direct_inject(app, win, action, id, wx, wy, now, parent);
+        return touch_direct_inject(app, win, action, id, wx, wy, now, parent, finger);
     }
+    return -1;
 }
 
 void touch_inject(void *ctx) {
-    touch_slot_t *slot = (touch_slot_t *)ctx;
-    touch_slot_t local;
     double win_w;
     double win_h;
     double wx;
@@ -2130,6 +2817,7 @@ void touch_inject(void *ctx) {
     uint32_t parent_mask = 0;
     uint32_t any_touch = 0;
     int leaving = 0;
+    int direct_status = -1;
     void *pool = NULL;
     void *app_cls;
     void *app;
@@ -2138,14 +2826,17 @@ void touch_inject(void *ctx) {
     uint32_t ctx_id = 0;
     uint64_t now;
     void *parent;
+    void *finger = NULL;
 
-    if (!slot) return;
-    local = *slot;
-    __atomic_store_n(&slot->in_use, 0, __ATOMIC_RELEASE);
+    if (!ctx) return;
+    const touch_slot_t local = *(const touch_slot_t *)ctx;
 
     id = local.pointer_id;
     action = local.action;
     if (id >= ISWS_MAX_POINTERS || action > ISWS_TOUCH_CANCEL) return;
+    touch_tap_observe(&local);
+    /* The tap's action may start an animation in this turn: stamp it now. */
+    lsk_cadisplay_publish_model_time_now();
 
     if (ensure_inject_syms() != 0) {
         if (!g_logged_missing_syms) {
@@ -2159,6 +2850,10 @@ void touch_inject(void *ctx) {
     wx = local.norm_x * win_w;
     wy = local.norm_y * win_h;
 
+    if (action != ISWS_TOUCH_DOWN && !g_fingers[id].active) return;
+    if (action == ISWS_TOUCH_MOVE && g_fingers[id].wx == wx && g_fingers[id].wy == wy) return;
+    now = touch_sample_ticks(&local);
+
     if (action == ISWS_TOUCH_DOWN) {
         g_fingers[id].active = 1;
         g_fingers[id].wx = wx;
@@ -2168,8 +2863,6 @@ void touch_inject(void *ctx) {
         named_touch = 1;
         named_pressure = 1.0;
     } else if (action == ISWS_TOUCH_MOVE) {
-        if (!g_fingers[id].active) return;
-        if (g_fingers[id].wx == wx && g_fingers[id].wy == wy) return;
         g_fingers[id].wx = wx;
         g_fingers[id].wy = wy;
         named_mask = TOUCH_MASK_POSITION;
@@ -2177,7 +2870,6 @@ void touch_inject(void *ctx) {
         named_touch = 1;
         named_pressure = 1.0;
     } else if (action == ISWS_TOUCH_UP) {
-        if (!g_fingers[id].active) return;
         g_fingers[id].wx = wx;
         g_fingers[id].wy = wy;
         named_mask = TOUCH_MASK_RANGE | TOUCH_MASK_TOUCH;
@@ -2186,7 +2878,6 @@ void touch_inject(void *ctx) {
         named_pressure = 0.0;
         leaving = 1;
     } else { /* ISWS_TOUCH_CANCEL */
-        if (!g_fingers[id].active) return;
         g_fingers[id].wx = wx;
         g_fingers[id].wy = wy;
         named_mask = TOUCH_MASK_CANCEL | TOUCH_MASK_RANGE | TOUCH_MASK_TOUCH;
@@ -2237,12 +2928,11 @@ void touch_inject(void *ctx) {
     }
 
     win = touch_find_window(app);
-    /* Resolve the context id from the layer CAContext
+    /* 020 lane 02: resolve the context id from the layer CAContext
      * first (see touch_resolve_context_id); [win _contextId] alone
      * returned per-run garbage on device (0x9e8fe2a3 / 0xdc438f25). */
     ctx_id = touch_resolve_context_id(win);
 
-    now = touch_mach_abs_time();
     /* Coordinates are NORMALIZED [0,1] (finding 1): UIKit multiplies by
      * the screen size when it builds a UITouch. The old code passed window
      * points (107, 791) here, which put the touch far outside every view. */
@@ -2257,15 +2947,17 @@ void touch_inject(void *ctx) {
     if (g_tsyms.IOHIDEventSetIntegerValue) {
         g_tsyms.IOHIDEventSetIntegerValue(parent, TOUCH_FIELD_DISP_INTEG, 1);
         /* The 0xb0005 context-id field is an unconfirmed [guess] that
-         * collides with the transducerType slot; an earlier version wrote
-         * it unconditionally, which may corrupt the event. Only write it
-         * when IOSWINE_TOUCH_CTX_FIELD=1. The context id itself goes
-         * through BKSHIDEventSetDigitizerInfo below (the WebKit/Chromium shape). */
+         * collides with the transducerType slot (the 23G90 touch pipeline
+         * section 3.5); 019 wrote it unconditionally, which may corrupt
+         * the event. Only write it when IOSWINE_TOUCH_CTX_FIELD=1.
+         * The context id itself goes through BKSHIDEventSetDigitizerInfo
+         * below (the WebKit/Chromium shape). */
         if (g_ctx_field && ctx_id != 0) {
             g_tsyms.IOHIDEventSetIntegerValue(parent, TOUCH_FIELD_CONTEXT_ID, (int64_t)ctx_id);
         }
     }
-    /* Stamp the context id the way backboardd does. WebKit ASSERTs the id is non-zero; pass 0 through
+    /* Stamp the context id the way backboardd does (052 did this; 019
+     * dropped it). WebKit ASSERTs the id is non-zero; pass 0 through
      * only by not calling when ctx_id is 0. */
     if (ctx_id != 0 && g_tsyms.BKSHIDEventSetDigitizerInfo) {
         g_tsyms.BKSHIDEventSetDigitizerInfo(parent, ctx_id, 0, 0, NULL,
@@ -2302,10 +2994,17 @@ void touch_inject(void *ctx) {
         }
 
         child = g_tsyms.IOHIDEventCreateDigitizerFingerEvent(
-            NULL, now, i, 2 /* Finger */, fmask,
+            NULL, now, i, i + 2u /* distinct per-finger _pathIdentity (2..11) */, fmask,
             fx, fy, 0.0, fpressure, 0.0,
             frange, ftouch, TOUCH_OPT_DISP_INTEG);
         if (child) {
+            /* No contact ellipse on the presenter wire. IOKit's default
+             * is 5.0 on each axis; UIKit interprets these as fractions of
+             * the display, not points. Zero selects its point-touch fallback. */
+            if (g_tsyms.IOHIDEventSetFloatValue) {
+                g_tsyms.IOHIDEventSetFloatValue(child, TOUCH_FIELD_MAJOR_RADIUS, 0.0);
+                g_tsyms.IOHIDEventSetFloatValue(child, TOUCH_FIELD_MINOR_RADIUS, 0.0);
+            }
             if (g_tsyms.IOHIDEventSetIntegerValue) {
                 g_tsyms.IOHIDEventSetIntegerValue(child, TOUCH_FIELD_DISP_INTEG, 1);
                 if (g_ctx_field && ctx_id != 0) {
@@ -2313,7 +3012,8 @@ void touch_inject(void *ctx) {
                 }
             }
             g_tsyms.IOHIDEventAppendEvent(parent, child, 0);
-            g_tsyms.CFRelease(child);
+            if (i == id) finger = child; /* keep the create reference through delivery */
+            else g_tsyms.CFRelease(child);
         }
     }
 
@@ -2344,18 +3044,19 @@ void touch_inject(void *ctx) {
                          local.timestamp_ns);
     }
 
-    /* Install trace hooks (trace mode only) before delivery so the
-     * dispatcher / drain / sendEvent stages are observable on device. */
+    /* Install the window handoff and any requested dispatcher diagnostics
+     * before the first event reaches UIKit. */
     {
         void *disp0 = touch_ivar(app, "_eventDispatcher");
         if (!disp0) disp0 = touch_ivar(fetcher, "_eventDispatcher");
-        install_pipeline_hooks(fetcher, disp0);
+        install_pipeline_hooks(app, fetcher, disp0);
     }
 
+    if (!g_touch_direct && action == ISWS_TOUCH_DOWN) touch_down_handoff(id);
     if (g_touch_direct) {
         /* Route C: direct UITouchesEvent + sendEvent:, bypassing the HID
          * layer and the _UIEventDeferringManager entirely. */
-        touch_direct_inject(app, win, action, id, wx, wy, now, parent);
+        direct_status = touch_direct_inject(app, win, action, id, wx, wy, now, parent, finger);
     } else if (g_touch_queue) {
         /* Route A (IOSWINE_TOUCH_QUEUE=1): the thread-safe
          * _receiveHIDEvent: wrapper. It retains the event and performs
@@ -2364,7 +3065,7 @@ void touch_inject(void *ctx) {
          * main runloop source drains into the environment. No manual
          * signal or drain here: they would run before the fetch-thread
          * block executes and drain an empty queue (finding 2). Kept
-         * only for A/B comparison: DEAD ON DEVICE, every
+         * only for A/B comparison: DEAD ON DEVICE (019 round 1), every
          * event queued and nothing ever reached sendEvent:. */
         if (g_tsyms.sel_receiveHIDEvent &&
             objc_responds(fetcher, g_tsyms.sel_receiveHIDEvent)) {
@@ -2382,19 +3083,17 @@ void touch_inject(void *ctx) {
             }
         }
     } else {
-        /* Route D (default): the combined path.
+        /* Route D (default, 020): the 052 combined path.
          * IOSWINE_TOUCH_INTERNAL=1 also selects this path (old route B
          * name kept as an alias); route B was this same sequence minus
          * processEventQueue and minus the sendEvent fallback. */
-        touch_deliver_combined(app, fetcher, win, parent, action, id, wx, wy, now);
+        direct_status = touch_deliver_combined(app, fetcher, win, parent, finger, action, id, wx, wy, now);
     }
 
+    if (finger) g_tsyms.CFRelease(finger);
     g_tsyms.CFRelease(parent);
-
-    if (pool && g_tsyms.objc_autoreleasePoolPop) {
-        g_tsyms.objc_autoreleasePoolPop(pool);
-    }
-    return;
+    if (action != ISWS_TOUCH_CANCEL) snapshot_request_interaction_frame();
+    goto out_pool;
 
 out_clear:
     if (leaving) {
@@ -2404,6 +3103,9 @@ out_clear:
         g_fingers[id].nx = 0.0;
         g_fingers[id].ny = 0.0;
     }
+out_pool:
+    if (direct_status != 0) touch_tap_reset("no direct delivery");
+    if (leaving) touch_direct_release(id);
     if (pool && g_tsyms.objc_autoreleasePoolPop) {
         g_tsyms.objc_autoreleasePoolPop(pool);
     }
@@ -2413,155 +3115,492 @@ out_clear:
 /* Queue posting & background socket reader thread                    */
 /* ------------------------------------------------------------------ */
 
+/* Inspect the live fingers at the barrier, before any subsequent DOWN. */
+static void touch_cancel_all_on_main(void) {
+    touch_tap_reset("focus loss/disconnect"); /* also separates two lifted taps */
+    for (uint32_t i = 0; i < ISWS_MAX_POINTERS; i++) {
+        if (!g_fingers[i].active) continue;
+        touch_slot_t cancel = {
+            .action = ISWS_TOUCH_CANCEL,
+            .pointer_id = i,
+            .pointer_count = 1,
+            .norm_x = g_fingers[i].nx,
+            .norm_y = g_fingers[i].ny,
+        };
+        touch_inject(&cancel);
+        g_cancel_all_sent++;
+    }
+}
+
+static void touch_keyboard_on_main(void);
+static void touch_keyboard_clear_all(void);
+static void touch_deliver_head(void *timer, void *info);
+
+static int64_t touch_present_now_ns(void) {
+#ifdef TOUCH_HOST_TEST
+    if (g_test_ops && g_test_ops->present_now_ns) return g_test_ops->present_now_ns();
+#endif
+    return present_now_ns();
+}
+
+/* Only an enrolled recognizer whose wire deadline was reached needs replay.
+ * Long holds must also belong to this reader's monotonic clock epoch. */
+static double touch_delay_locked(const touch_slot_t *s) {
+    uint32_t id = s->pointer_id;
+    if (s->action != ISWS_TOUCH_UP || id >= ISWS_MAX_POINTERS || !g_delivery.down[id].press_ticks) return 0;
+    int64_t down = g_delivery.down[id].wire_ns;
+    if (down <= 0 || s->timestamp_ns <= down) return 0;
+    int64_t span = s->timestamp_ns - down;
+    double threshold = g_delivery.down[id].press_delay_ns;
+    if ((double)span < threshold) return 0;
+    if (span > TOUCH_MAX_REPLAY_NS &&
+        (!g_reader_start_ns || down < g_reader_start_ns || s->timestamp_ns > touch_present_now_ns())) {
+        return 0;
+    }
+    /* Preserve timer ordering, not the entire queued physical contact. */
+    double replay_ns = (double)span;
+    if (replay_ns > threshold + 5000000.0) replay_ns = threshold + 5000000.0;
+    uint64_t elapsed = touch_mach_abs_time() - g_delivery.down[id].press_ticks;
+    double delay = replay_ns / 1e9 - touch_timestamp_seconds(elapsed);
+    /* CF clamps an already overdue recognizer's date to now during
+     * registration. Keep UP strictly after it, including equal deadlines. */
+    if (delay <= 0) return 0.000001;
+    return replay_ns == threshold ? delay + 0.000001 : delay;
+}
+
+/* Only the FIFO head can arm the timer. */
+static void touch_arm_head_locked(void) {
+    if (g_delivery.expired_in_nested_loop) return;
+    double delay = touch_delay_locked(&g_delivery.slots[g_delivery.head]);
+    double now = g_tsyms.CFAbsoluteTimeGetCurrent();
+    double date = now + (delay > 0 ? delay : 0);
+    if (g_delivery.timer) {
+        /* This is the pending head's timer, never the one in its callback. */
+        g_tsyms.CFRunLoopTimerSetNextFireDate(g_delivery.timer, date);
+        return;
+    }
+    void *timer = g_tsyms.CFRunLoopTimerCreate(NULL, date, 0.0, 0, 0, touch_deliver_head, NULL);
+    if (!timer) {
+        touch_log_str("[touch] failed to allocate input timer\n");
+        return; /* keep the head; the next enqueue will retry */
+    }
+    g_delivery.timer = timer;
+    g_tsyms.CFRunLoopAddTimer(g_delivery.loop, timer, g_delivery.common_modes);
+    g_tsyms.CFRelease(timer); /* CF retains it until the one-shot is invalidated */
+}
+
+/* Exclude HID construction and application dispatch before UIKit's Began
+ * handoff when matching a recognizer's m_startDate to this contact. */
+static void touch_down_handoff(uint32_t id) {
+    touch_mutex_lock(&g_delivery.lock);
+    if (g_delivery.loop && g_delivery.down[id].wire_ns > 0) {
+        g_delivery.down[id].main_ticks = touch_mach_abs_time();
+    }
+    touch_mutex_unlock(&g_delivery.lock);
+}
+
+/* On 23G90 UIDelayedAction.touchWithDelay: records m_startDate before
+ * constructing or rearming its NSTimer. Even with an overdue fireDate,
+ * the base UIWindow handoff can precede that date by the whole tap.
+ * Match the timer's target to the touch being processed by UIWindow. Only
+ * a stationary release uses this anchor; MOVE is delivered immediately. */
+static void touch_delayed_action(void *action, void *cmd, double delay) {
+    g_delayed_action_orig(action, cmd, delay);
+#ifndef TOUCH_HOST_TEST
+    if (sys0(SYS_gettid) != sys0(SYS_getpid)) return;
+#endif
+    if (!g_window_down_event || !(delay > 0)) return;
+    uint32_t id = g_down_id;
+    void *target = touch_ivar(action, "m_target");
+    void *lookup = g_tsyms.sel_registerName("_touchesForGestureRecognizer:");
+    if (!target || !objc_responds(g_window_down_event, lookup)) return;
+    void *set = ((void *(*)(void *, void *, void *))g_tsyms.objc_msgSend)(g_window_down_event, lookup, target);
+    if (!touch_set_contains(set, g_direct_touches[id])) return;
+    void *date = touch_ivar(action, "m_startDate");
+    if (!date || !touch_ivar(action, "m_timer")) return;
+
+    double start = g_tsyms.CFDateGetAbsoluteTime(date);
+    uint64_t ticks = touch_mach_abs_time();
+    double age = (g_tsyms.CFAbsoluteTimeGetCurrent() - start) * 1e9 / touch_ns_per_tick();
+    if (!(age >= 0 && age < (double)ticks)) return;
+    uint64_t anchor = ticks - (uint64_t)age;
+    touch_mutex_lock(&g_delivery.lock);
+    /* When several recognizers enroll, the shortest wait is the first
+     * possible transition. A later context-menu timer must not replace it. */
+    if (anchor >= g_delivery.down[id].main_ticks &&
+        (!g_delivery.down[id].press_ticks || delay * 1e9 < g_delivery.down[id].press_delay_ns)) {
+        g_delivery.down[id].press_ticks = anchor;
+        g_delivery.down[id].press_delay_ns = delay * 1e9;
+        const touch_slot_t *next = &g_delivery.slots[g_delivery.head];
+        int64_t down = g_delivery.down[id].wire_ns;
+        if (g_delivery.count && next->pointer_id == id && next->action == ISWS_TOUCH_UP && down > 0 &&
+            next->timestamp_ns > down && (double)(next->timestamp_ns - down) >= delay * 1e9) {
+            /* CF clamps a past fire date to now. Leave a shorter release in
+             * its original position ahead of the recognizer's timer. */
+            touch_arm_head_locked();
+        }
+    }
+    touch_mutex_unlock(&g_delivery.lock);
+}
+
+/* 23G90 __CFRunLoopDoTimer invalidates a zero-interval timer after its
+ * callback (0x1835556c4). A repeating timer whose new fire tick isn't
+ * strictly later than the saved tick advances by its interval (0x18355571c).
+ * Use a distinct one-shot for the next pending deadline. */
+static void touch_deliver_head(void *timer, void *info) {
+    (void)info;
+    touch_mutex_lock(&g_delivery.lock);
+    if (!g_delivery.count || timer != g_delivery.timer) {
+        touch_mutex_unlock(&g_delivery.lock);
+        return;
+    }
+    g_delivery.timer = NULL;
+    if (g_delivery.delivering) {
+        /* A nested run loop consumed the one-shot during sendEvent:. The
+         * outer callback still owns UIKit's shared event until it returns. */
+        g_delivery.expired_in_nested_loop = 1;
+        touch_mutex_unlock(&g_delivery.lock);
+        return;
+    }
+    g_delivery.delivering = 1;
+    unsigned head = g_delivery.head;
+    touch_slot_t batch[TOUCH_MOVE_HISTORY];
+    batch[0] = g_delivery.slots[head];
+    const uint32_t action = batch[0].action, id = batch[0].pointer_id;
+    /* CF may have collected the long-press timer in the same turn as this
+     * MOVE. Returning after only a sub-threshold sample lets it fire even
+     * though the next physical sample crossed the pan threshold long ago.
+     * Take the queued history of this finger. An UP (even if due),
+     * another finger, or any input barrier keeps its own turn. */
+    unsigned count = 1;
+    while (action == ISWS_TOUCH_MOVE && count < g_delivery.count && count < TOUCH_MOVE_HISTORY) {
+        const touch_slot_t *next = &g_delivery.slots[(head + count) % (TOUCH_RING_LEN + 1)];
+        if (next->action != ISWS_TOUCH_MOVE || next->pointer_id != id ||
+            next->pointer_count != batch[0].pointer_count) break;
+        batch[count++] = *next;
+    }
+    g_delivery.head = (head + count) % (TOUCH_RING_LEN + 1);
+    g_delivery.count -= count;
+    if (action == TOUCH_CANCEL_ALL) {
+        for (unsigned i = 0; i < ISWS_MAX_POINTERS; ++i) g_delivery.down[i].wire_ns = 0;
+    } else if (action <= ISWS_TOUCH_CANCEL && id < ISWS_MAX_POINTERS) {
+        if (action == ISWS_TOUCH_DOWN) {
+            g_delivery.down[id].wire_ns = batch[0].timestamp_ns;
+            g_delivery.down[id].origin_x = batch[0].norm_x;
+            g_delivery.down[id].origin_y = batch[0].norm_y;
+            g_delivery.down[id].main_ticks = touch_mach_abs_time();
+            g_delivery.down[id].press_ticks = 0;
+        } else if (action == ISWS_TOUCH_MOVE) {
+            double w, h;
+            get_window_size(&w, &h);
+            for (unsigned i = 0; i < count; ++i) {
+                double dx = (batch[i].norm_x - g_delivery.down[id].origin_x) * w;
+                double dy = (batch[i].norm_y - g_delivery.down[id].origin_y) * h;
+                if (dx * dx + dy * dy > TOUCH_TAP_SLOP_PT * TOUCH_TAP_SLOP_PT)
+                    g_delivery.down[id].press_ticks = 0;
+            }
+        } else {
+            g_delivery.down[id].wire_ns = 0;
+        }
+    }
+    if (g_delivery.count && timer) touch_arm_head_locked();
+    touch_mutex_unlock(&g_delivery.lock);
+    if (action == TOUCH_KEYBOARD_EVENT) {
+        touch_keyboard_on_main();
+    } else if (action == TOUCH_CANCEL_ALL) {
+        touch_cancel_all_on_main();
+    } else {
+        for (unsigned i = 0; i < count; i++) touch_inject(&batch[i]);
+    }
+    touch_mutex_lock(&g_delivery.lock);
+    g_delivery.delivering = 0;
+    g_delivery.expired_in_nested_loop = 0;
+    if (g_delivery.count && g_delivery.loop && !g_delivery.timer) touch_arm_head_locked();
+    touch_mutex_unlock(&g_delivery.lock);
+}
+
+/* Resolve CF lazily on main: touch_init can run during libSystem startup.
+ * GCD only bootstraps the timer; a GCD drain never delivers touch phases. */
+static void touch_start_delivery(void *unused) {
+    (void)unused;
+    void **mode = touch_dlsym("kCFRunLoopCommonModes");
+    g_tsyms.CFRunLoopWakeUp = lsk_sign_fn(touch_dlsym("CFRunLoopWakeUp"));
+    g_tsyms.CFRunLoopGetMain = lsk_sign_fn(touch_dlsym("CFRunLoopGetMain"));
+    g_tsyms.CFAbsoluteTimeGetCurrent = lsk_sign_fn(touch_dlsym("CFAbsoluteTimeGetCurrent"));
+    g_tsyms.CFDateGetAbsoluteTime = lsk_sign_fn(touch_dlsym("CFDateGetAbsoluteTime"));
+    g_tsyms.CFRunLoopTimerSetNextFireDate = lsk_sign_fn(touch_dlsym("CFRunLoopTimerSetNextFireDate"));
+    g_tsyms.CFRunLoopTimerCreate = lsk_sign_fn(touch_dlsym("CFRunLoopTimerCreate"));
+    g_tsyms.CFRunLoopAddTimer = lsk_sign_fn(touch_dlsym("CFRunLoopAddTimer"));
+    g_tsyms.CFRelease = lsk_sign_fn(touch_dlsym("CFRelease"));
+    void *loop = g_tsyms.CFRunLoopGetMain ? g_tsyms.CFRunLoopGetMain() : NULL;
+    if (loop && mode && *mode && g_tsyms.CFRunLoopWakeUp && g_tsyms.CFAbsoluteTimeGetCurrent &&
+        g_tsyms.CFRunLoopTimerCreate && g_tsyms.CFRunLoopAddTimer &&
+        g_tsyms.CFRunLoopTimerSetNextFireDate && g_tsyms.CFRelease) {
+        touch_mutex_lock(&g_delivery.lock);
+        g_delivery.loop = loop;
+        g_delivery.common_modes = *mode;
+        g_delivery.starting = 0;
+        touch_arm_head_locked();
+        touch_mutex_unlock(&g_delivery.lock);
+        return;
+    }
+#ifdef TOUCH_HOST_TEST
+    /* Legacy host fixtures model only libdispatch, not CF timer turns. */
+    for (;;) {
+        touch_mutex_lock(&g_delivery.lock);
+        if (!g_delivery.count) break;
+        touch_mutex_unlock(&g_delivery.lock);
+        touch_deliver_head(NULL, NULL);
+    }
+#else
+    touch_log_str("[touch] main run loop timer unavailable\n");
+    touch_mutex_lock(&g_delivery.lock);
+    touch_keyboard_clear_all();
+    g_delivery.count = 0;
+#endif
+    g_delivery.starting = 0;
+    touch_mutex_unlock(&g_delivery.lock);
+}
+
+/* A pan can cross its movement threshold on the second sample. Keep the
+ * first two positions for that transition, and the latest moving pair for
+ * release velocity (UP often repeats the last XY a few microseconds later).
+ * Only compact a contiguous run still pending at the tail. */
+static int touch_coalesce_move_locked(const touch_slot_t *slot, unsigned tail) {
+    if (slot->action != ISWS_TOUCH_MOVE || g_delivery.count < TOUCH_MOVE_HISTORY) return 0;
+    unsigned i = tail;
+    for (unsigned j = 0; j < TOUCH_MOVE_HISTORY; j++) {
+        i = (i + TOUCH_RING_LEN) % (TOUCH_RING_LEN + 1);
+        const touch_slot_t *prior = &g_delivery.slots[i];
+        if (prior->action != ISWS_TOUCH_MOVE || prior->pointer_id != slot->pointer_id ||
+            prior->pointer_count != slot->pointer_count) return 0;
+    }
+    unsigned last = (tail + TOUCH_RING_LEN) % (TOUCH_RING_LEN + 1);
+    unsigned previous = (last + TOUCH_RING_LEN) % (TOUCH_RING_LEN + 1);
+    g_delivery.slots[previous] = g_delivery.slots[last];
+    g_delivery.slots[last] = *slot;
+    return 1;
+}
+
+static int touch_enqueue(const touch_slot_t *slot) {
+    int log_drop = 0;
+    int rc = 0;
+    touch_mutex_lock(&g_delivery.lock);
+    unsigned n = g_delivery.count;
+    unsigned tail = (g_delivery.head + n) % (TOUCH_RING_LEN + 1);
+    if (!touch_coalesce_move_locked(slot, tail)) {
+        int tail_is_cancel_all =
+            n > 0 &&
+            g_delivery.slots[(tail + TOUCH_RING_LEN) % (TOUCH_RING_LEN + 1)].action == TOUCH_CANCEL_ALL;
+        if (slot->action == TOUCH_CANCEL_ALL) {
+            /* Keep at most one trailing cancel-all barrier so order ahead of it
+             * is preserved and duplicate disconnect/focus barriers coalesce. */
+            if (tail_is_cancel_all) {
+                touch_mutex_unlock(&g_delivery.lock);
+                return 0;
+            }
+            if (n < TOUCH_RING_LEN + 1) {
+                g_delivery.slots[tail] = *slot;
+                g_delivery.count++;
+            } else {
+                g_delivery.slots[(tail + TOUCH_RING_LEN) % (TOUCH_RING_LEN + 1)] = *slot;
+            }
+            goto arm_and_wake;
+        }
+        if (n >= TOUCH_RING_LEN) {
+            /* Evict the oldest expendable MOVE first so DOWN/UP/CANCEL (and
+             * keyboard events) are never lost to motion backpressure. Only
+             * evict when the spare barrier slot is free (n == TOUCH_RING_LEN)
+             * so slot TOUCH_RING_LEN stays reserved for TOUCH_CANCEL_ALL and
+             * any trailing barrier keeps its position at the tail. */
+            unsigned drop_off = n;
+            if (n == TOUCH_RING_LEN) {
+                for (unsigned off = 0; off < n; off++) {
+                    unsigned at = (g_delivery.head + off) % (TOUCH_RING_LEN + 1);
+                    if (g_delivery.slots[at].action == ISWS_TOUCH_MOVE) {
+                        drop_off = off;
+                        break;
+                    }
+                }
+            }
+            if (drop_off < n) {
+                if (drop_off == 0) {
+                    g_delivery.head = (g_delivery.head + 1) % (TOUCH_RING_LEN + 1);
+                } else {
+                    for (unsigned off = drop_off; off + 1 < n; off++) {
+                        unsigned dst = (g_delivery.head + off) % (TOUCH_RING_LEN + 1);
+                        unsigned src = (g_delivery.head + off + 1) % (TOUCH_RING_LEN + 1);
+                        g_delivery.slots[dst] = g_delivery.slots[src];
+                    }
+                }
+                g_delivery.count--;
+                n = g_delivery.count;
+                tail = (g_delivery.head + n) % (TOUCH_RING_LEN + 1);
+                uint64_t drops = ++g_drop_ring_full;
+                if (g_touch_trace && (drops & 0xffu) == 1) log_drop = 1;
+            } else if (slot->action == ISWS_TOUCH_UP || slot->action == ISWS_TOUCH_CANCEL) {
+                /* Zero expendable MOVEs: never evict an unrelated finger's
+                 * DOWN/UP/CANCEL (which can discard another finger's only UP
+                 * and leave a stuck gesture). Place a reserved cancel-all
+                 * barrier at the tail unless one is already trailing, so all
+                 * earlier queued events drain in order and any remaining live
+                 * contacts are cleanly cancelled under overload. */
+                if (!tail_is_cancel_all && n == TOUCH_RING_LEN) {
+                    touch_slot_t barrier = { .action = TOUCH_CANCEL_ALL };
+                    g_delivery.slots[tail] = barrier;
+                    g_delivery.count++;
+                }
+                uint64_t drops = ++g_drop_ring_full;
+                if (g_touch_trace && (drops & 0xffu) == 1) log_drop = 1;
+                rc = -1;
+                goto arm_and_wake;
+            } else {
+                uint64_t drops = ++g_drop_ring_full;
+                touch_mutex_unlock(&g_delivery.lock);
+                if (g_touch_trace && (drops & 0xffu) == 1) touch_log_str("[touch] ring full, event dropped\n");
+                return -1;
+            }
+        }
+        g_delivery.slots[tail] = *slot;
+        g_delivery.count++;
+    }
+arm_and_wake:;
+    int start = !g_delivery.loop && !g_delivery.starting;
+    if (start) g_delivery.starting = 1;
+    void *wake = NULL;
+    if (g_delivery.loop && !g_delivery.timer) {
+        touch_arm_head_locked();
+        wake = g_delivery.loop;
+    }
+    touch_mutex_unlock(&g_delivery.lock);
+    if (log_drop) touch_log_str("[touch] ring full, event dropped\n");
+    if (wake) g_tsyms.CFRunLoopWakeUp(wake);
+    if (start) {
+#ifdef TOUCH_HOST_TEST
+        if (!g_tsyms.dispatch_async_f) {
+            touch_start_delivery(NULL);
+            return rc;
+        }
+#endif
+        g_tsyms.dispatch_async_f(g_tsyms.dispatch_main_q, NULL, touch_start_delivery);
+    }
+    return rc;
+}
+
 static int enqueue_touch_for_main(const isws_touch_t *t, uint32_t client_w, uint32_t client_h) {
-    double nx;
-    double ny;
-    touch_slot_t *slot;
-    if (touch_map_coords(t, client_w, client_h, 1.0, 1.0, &nx, &ny, NULL, NULL) != 0) {
-        g_drop_invalid++;
+    touch_slot_t slot;
+    if (touch_map_coords(t, client_w, client_h, 1, 1, &slot.norm_x, &slot.norm_y, NULL, NULL) != 0 ||
+        t->action > ISWS_TOUCH_CANCEL) {
+        __atomic_fetch_add(&g_drop_invalid, 1, __ATOMIC_RELAXED);
         return -1;
     }
-    /* Claim the slot atomically. g_slot_next was a
-     * plain counter incremented non-atomically, so two concurrent
-     * enqueue_touch_for_main callers (the repro test's two producer
-     * threads) could read the same value, write the same slot, and
-     * one phase overwrote the other: the overwritten phase was lost
-     * (its block read the overwriter's data, and the duplicate
-     * delivery was suppressed by touch_inject's identical-MOVE /
-     * inactive-finger skip), so the storm lost 1-4 phases with no
-     * counter incremented. On device the enqueue runs on a single
-     * reader thread, so this is test-visible only, but the race is
-     * real. Each caller now claims a unique slot with an atomic
-     * fetch-add; the in_use check below still applies. */
-    slot = &g_slots[__atomic_fetch_add(&g_slot_next, 1u, __ATOMIC_RELAXED) % TOUCH_RING_LEN];
-    if (__atomic_load_n(&slot->in_use, __ATOMIC_ACQUIRE) != 0) {
-        /* Ring full: the main queue has not drained the slot yet.
-         * Count it, and log the first drop and then every 256th when
-         * tracing, so a MOVE burst does not flood the log (F9). */
-        g_drop_ring_full++;
-        if (g_touch_trace && (g_drop_ring_full & 0xffu) == 1) {
-            touch_log_str("[touch] ring full, event dropped\n");
-        }
-        return -1; /* ring full */
-    }
-    slot->action = t->action;
-    slot->pointer_id = t->pointer_id;
-    slot->pointer_count = t->pointer_count;
-    slot->norm_x = nx;
-    slot->norm_y = ny;
-    slot->timestamp_ns = t->timestamp_ns;
-    __atomic_store_n(&slot->in_use, 1, __ATOMIC_RELEASE);
-    /* g_slot_next is advanced by the atomic
-     * fetch-add at the claim above, not here. */
-
-    if (g_tsyms.dispatch_async_f && g_tsyms.dispatch_main_q) {
-        g_tsyms.dispatch_async_f(g_tsyms.dispatch_main_q, slot, touch_inject);
-    } else {
-        touch_inject(slot);
-    }
-    return 0;
+    slot.action = t->action;
+    slot.pointer_id = t->pointer_id;
+    slot.pointer_count = t->pointer_count;
+    slot.timestamp_ns = t->timestamp_ns;
+    return touch_enqueue(&slot);
 }
 
-/* Cancel every finger the table thinks is down, by enqueueing one
- * CANCEL per active finger at its last position (F7). Used when the
- * app loses focus and when the presenter disconnects: in both cases
- * the finger is gone for real, and leaving it marked down would make
- * the next tap for that pointer id arrive as a MOVE for a finger that
- * never went down. The CANCELs go through the ring like any other
- * event, so they are delivered on the main queue in order. */
 static void touch_cancel_all(void) {
-    double win_w;
-    double win_h;
-    isws_info_t info;
-    uint32_t cw;
-    uint32_t ch;
-    uint32_t i;
-
-    get_window_size(&win_w, &win_h);
-    info = present_last_info();
-    cw = info.client_w ? info.client_w : (uint32_t)(win_w + 0.5);
-    ch = info.client_h ? info.client_h : (uint32_t)(win_h + 0.5);
-    if (cw == 0) cw = (uint32_t)TOUCH_DEFAULT_WIN_W;
-    if (ch == 0) ch = (uint32_t)TOUCH_DEFAULT_WIN_H;
-
-    for (i = 0; i < ISWS_MAX_POINTERS; i++) {
-        isws_touch_t t;
-        if (!g_fingers[i].active) continue;
-        t.action = ISWS_TOUCH_CANCEL;
-        t.pointer_id = i;
-        t.pointer_count = 1;
-        t.x = (float)(g_fingers[i].wx / win_w * (double)cw);
-        t.y = (float)(g_fingers[i].wy / win_h * (double)ch);
-        t.timestamp_ns = 0;
-        if (enqueue_touch_for_main(&t, cw, ch) == 0) {
-            g_cancel_all_sent++;
-        }
-    }
+    touch_slot_t barrier = { .action = TOUCH_CANCEL_ALL };
+    touch_enqueue(&barrier);
 }
 
 /* ------------------------------------------------------------------ */
-/* Keyboard handoff to the main queue                    */
+/* Keyboard handoff to the main run loop (019 lane 06)                */
 /* ------------------------------------------------------------------ */
 
-/* One-slot handoff for TEXT/KEY events: the reader thread copies the
- * event here and dispatch_async_f runs touch_keyboard_on_main on
- * the main queue, where keyboard_handle_event() calls UIKit. The
- * slot is single because text/key events are rare; while it is busy
- * (main has not drained it yet) the next one is dropped and
- * counted. isws_text_t.utf8 is borrowed from present.c's receive
- * buffer, so TEXT bytes are copied into g_kb_utf8 first: the next
- * pump would overwrite that buffer before the main queue runs.
- * Oversize text (over TOUCH_KB_UTF8_MAX bytes) is dropped rather
- * than truncated mid-sequence; a commit that long never occurs from
- * a soft keyboard. */
-#define TOUCH_KB_UTF8_MAX 4096u
-static present_event_t g_kb_slot;
-static uint8_t g_kb_utf8[TOUCH_KB_UTF8_MAX];
-static int g_kb_slot_busy;
+/* Owned FIFO ring for TEXT/KEY events: the reader thread copies each
+ * event and its UTF-8 bytes into an owned ring slot and enqueues a
+ * marker, so input goes to the responder established by the preceding
+ * touch without dropping back-to-back IME bursts (e.g. marked + commit)
+ * or borrowing present.c's buffers. Oversize text (over TOUCH_KB_UTF8_MAX
+ * bytes) is dropped rather than truncated mid-sequence. */
+#define TOUCH_KB_QUEUE_LEN 16u
+#define TOUCH_KB_UTF8_MAX  4096u
+static volatile int g_kb_lock;
+static present_event_t g_kb_slots[TOUCH_KB_QUEUE_LEN];
+static uint8_t g_kb_utf8[TOUCH_KB_QUEUE_LEN][TOUCH_KB_UTF8_MAX];
+static uint8_t g_kb_deliver_utf8[TOUCH_KB_UTF8_MAX]; /* main thread only */
+static uint32_t g_kb_head;
+static uint32_t g_kb_count;
 static uint32_t g_drop_kb_busy;
 static uint32_t g_drop_kb_oversize;
 
-static void touch_keyboard_on_main(void *ctx) {
-    const present_event_t *ev = (const present_event_t *)ctx;
-    g_kb_slot_busy = 0;
-    if (ev) {
-        (void)keyboard_handle_event(ev);
+static void touch_keyboard_clear_all(void) {
+    touch_lock(&g_kb_lock);
+    g_kb_head = 0;
+    g_kb_count = 0;
+    touch_unlock(&g_kb_lock);
+}
+
+static void touch_keyboard_on_main(void) {
+    present_event_t local_ev;
+    touch_lock(&g_kb_lock);
+    if (g_kb_count == 0) {
+        touch_unlock(&g_kb_lock);
+        return;
     }
+    local_ev = g_kb_slots[g_kb_head];
+    if (local_ev.kind == PRESENT_EV_TEXT && local_ev.u.text.utf8_len > 0) {
+        size_t len = local_ev.u.text.utf8_len;
+        if (len > TOUCH_KB_UTF8_MAX) len = TOUCH_KB_UTF8_MAX;
+        for (size_t i = 0; i < len; i++) {
+            g_kb_deliver_utf8[i] = g_kb_utf8[g_kb_head][i];
+        }
+        local_ev.u.text.utf8 = g_kb_deliver_utf8;
+        local_ev.u.text.utf8_len = len;
+    }
+    g_kb_head = (g_kb_head + 1u) % TOUCH_KB_QUEUE_LEN;
+    g_kb_count--;
+    touch_unlock(&g_kb_lock);
+    (void)keyboard_handle_event(&local_ev);
 }
 
 static int touch_enqueue_keyboard_for_main(const present_event_t *ev) {
+    uint32_t idx;
     if (!ev) return -1;
-    if (g_kb_slot_busy) {
+    if (ev->kind == PRESENT_EV_TEXT && ev->u.text.utf8_len > TOUCH_KB_UTF8_MAX) {
+        g_drop_kb_oversize++;
+        if (g_touch_trace) {
+            touch_log_str("[touch] keyboard text dropped (oversize)\n");
+        }
+        return -1;
+    }
+    touch_lock(&g_kb_lock);
+    if (g_kb_count >= TOUCH_KB_QUEUE_LEN) {
         g_drop_kb_busy++;
+        touch_unlock(&g_kb_lock);
         if (g_touch_trace) {
             touch_log_str("[touch] keyboard event dropped (slot busy)\n");
         }
         return -1;
     }
-    g_kb_slot = *ev;
+    idx = (g_kb_head + g_kb_count) % TOUCH_KB_QUEUE_LEN;
+    g_kb_slots[idx] = *ev;
     if (ev->kind == PRESENT_EV_TEXT) {
         size_t len = ev->u.text.utf8_len;
-        size_t i;
-        if (len > TOUCH_KB_UTF8_MAX) {
-            g_drop_kb_oversize++;
-            if (g_touch_trace) {
-                touch_log_str("[touch] keyboard text dropped (oversize)\n");
+        if (len > 0 && ev->u.text.utf8) {
+            for (size_t i = 0; i < len; i++) {
+                g_kb_utf8[idx][i] = ev->u.text.utf8[i];
             }
-            return -1;
+            g_kb_slots[idx].u.text.utf8 = g_kb_utf8[idx];
+        } else {
+            g_kb_slots[idx].u.text.utf8 = NULL;
+            g_kb_slots[idx].u.text.utf8_len = 0;
         }
-        for (i = 0; i < len; i++) {
-            g_kb_utf8[i] = ev->u.text.utf8[i];
-        }
-        g_kb_slot.u.text.utf8 = g_kb_utf8;
     }
-    g_kb_slot_busy = 1;
-    if (g_tsyms.dispatch_async_f && g_tsyms.dispatch_main_q) {
-        g_tsyms.dispatch_async_f(g_tsyms.dispatch_main_q, &g_kb_slot,
-                                 touch_keyboard_on_main);
-    } else {
-        touch_keyboard_on_main(&g_kb_slot);
+    g_kb_count++;
+    touch_unlock(&g_kb_lock);
+
+    touch_slot_t marker = { .action = TOUCH_KEYBOARD_EVENT };
+    int rc = touch_enqueue(&marker);
+    if (rc != 0) {
+        touch_lock(&g_kb_lock);
+        if (g_kb_count > 0) g_kb_count--;
+        touch_unlock(&g_kb_lock);
     }
-    return 0;
+    return rc;
 }
 
 #ifdef TOUCH_HOST_TEST
@@ -2624,18 +3663,16 @@ void touch_test_kb_set_visible(int v) { g_kb_stub_visible = v ? 1 : 0; }
  * staleness per pointer: an event more than 1 s older than the last
  * accepted timestamp for that pointer is dropped and counted. A
  * timestamp of 0 means unknown (synthetic events) and is always
- * accepted. The timestamp is NOT used as the IOHIDEvent timestamp:
- * the wire clock is Linux CLOCK_MONOTONIC, the wrong epoch for iOS,
- * so touch_inject() uses mach_absolute_time() for the event itself.
+ * accepted. IOHIDEvent timestamps use the guest Mach clock anchored at
+ * the first DOWN and elapsed wire time within that contact sequence.
  *
- * TEXT / KEY: routed to keyboard.c on the main queue
+ * TEXT / KEY (019 lane 06): routed to keyboard.c on the main run loop
  * via touch_enqueue_keyboard_for_main(). The text bytes are copied
- * out of the borrowed present.c buffer first: dispatch_async_f is
- * asynchronous and the next pump would overwrite that buffer
- * before the main queue runs.
+ * out of the borrowed present.c buffer first: the next pump could
+ * overwrite that buffer before delivery.
  *
  * FOCUS lost: cancel every active finger (F7) and hide the soft
- * keyboard if one is showing. FOCUS
+ * keyboard if one is showing (lane 06 contract item 3). FOCUS
  * gained and INFO: nothing to do here; INFO is already reflected
  * in present_last_info().
  *
@@ -2651,8 +3688,8 @@ int touch_handle_present_event(const present_event_t *ev) {
         int64_t ts = ev->u.touch.timestamp_ns;
         int rc;
         if (cw == 0 || ch == 0) return -1;
-        if (id < ISWS_MAX_POINTERS && ts != 0 && g_wire_ts_set[id] &&
-            ts < g_last_wire_ts[id] - 1000000000LL) {
+        if (id < ISWS_MAX_POINTERS && ts != 0 && g_wire_ts_set[id] && ts < g_last_wire_ts[id] &&
+            (uint64_t)g_last_wire_ts[id] - (uint64_t)ts > 1000000000ULL) {
             g_drop_stale++;
             if (g_touch_trace) {
                 touch_log_str("[touch] stale event dropped\n");
@@ -2795,7 +3832,7 @@ static void *touch_selftest_worker(void *arg) {
      * the count is 0 but the tab still switched, the delivery went
      * through a path the hook does not see; when the count is >=1 but
      * after stays 0, the event reached sendEvent: and died downstream
-     * (hit-testing, gesture environment). */
+     * (hit-testing, gesture environment: lane 02's territory). */
     {
         char sbuf[64];
         size_t spos = 0;
@@ -2810,6 +3847,19 @@ static void *touch_selftest_worker(void *arg) {
 }
 
 void touch_on_frame(uint64_t frame_no) {
+    /* snapshot.c calls this on main, after restoring any temporary layer
+     * masks and logging the present result. Sample existing frames only. */
+    if (g_touch_trace) g_trace_frame = frame_no;
+    if (g_touch_trace && g_tsyms.objc_loadWeak) {
+        for (unsigned i = 0; i < ISWS_MAX_POINTERS; i++) {
+            unsigned left = g_switch_trace[i].frames_left;
+            if (!left) continue;
+            g_switch_trace[i].frames_left--;
+            if (left == 10 || left == 1)
+                touch_trace_switch_state(g_tsyms.objc_loadWeak(&g_switch_trace[i].weak),
+                                         "after-frame", frame_no, NULL, NULL);
+        }
+    }
     if (!g_touch_selftest) return;
     if (frame_no != 20) return;
     if (__atomic_exchange_n(&g_selftest_done, 1, __ATOMIC_ACQ_REL) != 0) {
@@ -2837,7 +3887,7 @@ void touch_init(void) {
     g_touch_trace = (tr && tr[0] == '1' && tr[1] == '\0');
     g_touch_selftest = (st && st[0] == '1' && st[1] == '\0');
 
-    /* Route selection. Default is route D (the combined
+    /* Route selection. Default is route D (020, the 052 combined
      * path: Internal + signal + drain + processEventQueue + sendEvent
      * fallback). IOSWINE_TOUCH_DIRECT=1 selects route C (UITouchesEvent
      * fallback); IOSWINE_TOUCH_QUEUE=1 selects route A (the old
@@ -2866,7 +3916,7 @@ void touch_init(void) {
         }
     }
 
-    /* Context-id override: forces the context id stamped
+    /* Context-id override (020 lane 02): forces the context id stamped
      * on the HID event. Must fit in 32 bits; anything else is ignored. */
     const char *cid = touch_getenv("IOSWINE_TOUCH_CTX_ID");
     g_ctx_override = 0;
@@ -2881,12 +3931,12 @@ void touch_init(void) {
         }
     }
 
-    /* Guessed 0xb0005 context-id field: off by default,
+    /* Guessed 0xb0005 context-id field (020 lane 02): off by default,
      * only written when IOSWINE_TOUCH_CTX_FIELD=1. */
     const char *cf = touch_getenv("IOSWINE_TOUCH_CTX_FIELD");
     g_ctx_field = (cf && cf[0] == '1' && cf[1] == '\0');
 
-    /* The interim TouchUpInside hack. Off by default:
+    /* 021 lane 04: the interim TouchUpInside hack. Off by default:
      * real UIControl tracking fires the action itself, and the hack
      * would double-fire. Set IOSWINE_TOUCH_TAP_HACK=1 only if a
      * device run shows tracking still does not complete. */
@@ -2895,6 +3945,7 @@ void touch_init(void) {
 
     if (g_started) return;
     g_started = 1;
+    g_reader_start_ns = touch_present_now_ns();
 
     if (ensure_dispatch_syms() != 0) {
         touch_log_str("[touch] init failed: missing libdispatch/pthread symbols\n");
@@ -2914,7 +3965,7 @@ void touch_init(void) {
     touch_log_str("[touch] reader started\n");
 #endif
 
-    /* Keyboard subsystem: no-op unless
+    /* Keyboard subsystem (019 lane 06): no-op unless
      * IOSWINE_KEYBOARD=1. Started here because the reader thread
      * above is what feeds it TEXT/KEY events. */
     keyboard_init();
@@ -2948,11 +3999,13 @@ void touch_test_reset(void) {
      * calls touch_test_configure after reset, so nothing depends on
      * the old pointer surviving. */
     g_test_ops = NULL;
+    touch_tap_reset(NULL);
     touch_memset(&g_tsyms, 0, sizeof(g_tsyms));
-    touch_memset(g_slots, 0, sizeof(g_slots));
+    touch_memset(&g_delivery, 0, sizeof(g_delivery));
+    touch_memset(&g_event_clock, 0, sizeof(g_event_clock));
     touch_memset(g_fingers, 0, sizeof(g_fingers));
-    g_slot_next = 0;
     g_started = 0;
+    g_reader_start_ns = 0;
     g_logged_missing_fetcher = 0;
     g_logged_missing_syms = 0;
     g_touch_trace = 0;
@@ -2984,12 +4037,19 @@ void touch_test_reset(void) {
     g_drain_orig = NULL;
     g_dispatcher_received_orig = NULL;
     g_window_sendEvent_orig = NULL;
+    g_delayed_action_orig = NULL;
+    g_window_down_event = NULL;
+    g_app_action_orig = NULL;
+    g_press_elapsed_orig = NULL;
+    touch_memset(g_switch_trace, 0, sizeof(g_switch_trace));
+    g_trace_frame = 0;
     touch_memset(g_direct_touches, 0, sizeof(g_direct_touches));
-    touch_memset(g_direct_views, 0, sizeof(g_direct_views));
     touch_memset(g_direct_prev_x, 0, sizeof(g_direct_prev_x));
     touch_memset(g_direct_prev_y, 0, sizeof(g_direct_prev_y));
     g_direct_touch_count = 0;
-    g_kb_slot_busy = 0;
+    g_kb_lock = 0;
+    g_kb_head = 0;
+    g_kb_count = 0;
     g_drop_kb_busy = 0;
     g_drop_kb_oversize = 0;
     g_kb_stub_init_calls = 0;
@@ -2999,11 +4059,11 @@ void touch_test_reset(void) {
     g_kb_stub_hide_calls = 0;
     g_kb_stub_last_text[0] = '\0';
     g_kb_stub_last_text_len = 0;
-    win_lock_acquire();
+    touch_lock(&g_win_lock);
     g_win_size_set = 0;
     g_win_w = 0.0;
     g_win_h = 0.0;
-    win_lock_release();
+    touch_unlock(&g_win_lock);
 }
 
 uint64_t touch_test_sendevent_count(void) {
@@ -3019,25 +4079,7 @@ void touch_test_drop_counts(uint64_t *ring_full, uint64_t *invalid,
 }
 
 int touch_test_process_touch(const isws_touch_t *t, uint32_t client_w, uint32_t client_h) {
-    double nx;
-    double ny;
-    touch_slot_t slot;
-    if (g_tsyms.dispatch_async_f && g_tsyms.dispatch_main_q) {
-        return enqueue_touch_for_main(t, client_w, client_h);
-    }
-    if (touch_map_coords(t, client_w, client_h, 1.0, 1.0, &nx, &ny, NULL, NULL) != 0) {
-        return -1;
-    }
-    touch_memset(&slot, 0, sizeof(slot));
-    slot.in_use = 1;
-    slot.action = t->action;
-    slot.pointer_id = t->pointer_id;
-    slot.pointer_count = t->pointer_count;
-    slot.norm_x = nx;
-    slot.norm_y = ny;
-    slot.timestamp_ns = t->timestamp_ns;
-    touch_inject(&slot);
-    return 0;
+    return enqueue_touch_for_main(t, client_w, client_h);
 }
 
 uint32_t touch_test_fingers_down(void) {

@@ -1,15 +1,18 @@
 /*
  * mem_entry_test.c -- host test for mach_make_memory_entry_64 / mach_make_memory_entry
- * and shared mach_vm_map / vm_map.
+ * and shared mach_vm_map / vm_map (task 062).
  *
  * Links the real libsystem_kernel/src/vm.c + ipc.c under tests/host/host-shim/linux.h.
  */
 #define _GNU_SOURCE
 #include <dirent.h>
+#include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
+#include <unistd.h>
 
 #include "ipc.h"
 
@@ -46,6 +49,7 @@ int _mach_timebase_info(void *info) {
 }
 uint32_t _mach_thread_self(void) { return 0x303; }
 void snapshot_init(void) {}
+void carender_init(void) {}
 int launchd_process_msg(const mach_msg_header_t *hdr, uint32_t send_size,
                         uint8_t *reply_buf, uint32_t max_reply_size, uint32_t *out_reply_size) {
     (void)hdr; (void)send_size; (void)reply_buf; (void)max_reply_size; (void)out_reply_size;
@@ -93,8 +97,8 @@ int linux_to_darwin_errno(long linux_err) { return linux_err < 0 ? (int)(-linux_
 #define VM_PROT_IS_MASK       0x40
 #define MAP_MEM_NAMED_CREATE  0x000020
 #define MAP_MEM_PURGABLE      0x000040
-#define MAP_MEM_VM_COPY       0x200000
 #define MAP_MEM_VM_SHARE      0x400000
+#define VM_FLAGS_OVERWRITE    0x4000
 
 static int count_open_fds(void) {
     DIR *d = opendir("/proc/self/fd");
@@ -116,9 +120,10 @@ static void test_named_create_and_share(void) {
     CHECK(sz == 16384);
 
     uint64_t a1 = 0, a2 = 0, a3 = 0;
-    kr = mach_vm_map(0x103, &a1, 16384, 0, VM_FLAGS_ANYWHERE, entry, 0, 0,
+    kr = mach_vm_map(0x103, &a1, 16384, 0xffff, VM_FLAGS_ANYWHERE, entry, 0, 0,
                      VM_PROT_READ | VM_PROT_WRITE, VM_PROT_READ | VM_PROT_WRITE, 2);
     CHECK(kr == KERN_SUCCESS && a1 != 0);
+    CHECK((a1 & 0xffff) == 0 && *(volatile uint32_t *)a1 == 0);
 
     kr = mach_vm_map(0x103, &a2, 16384, 0, VM_FLAGS_ANYWHERE, entry, 0, 0,
                      VM_PROT_READ | VM_PROT_WRITE, VM_PROT_READ | VM_PROT_WRITE, 2);
@@ -135,8 +140,31 @@ static void test_named_create_and_share(void) {
                      VM_PROT_READ | VM_PROT_WRITE, VM_PROT_READ | VM_PROT_WRITE, 2);
     CHECK(kr == KERN_SUCCESS && a3 != 0);
     CHECK(*(volatile uint32_t *)a3 == 0xdeadbeefU);
+    *(volatile uint32_t *)(a2 + 4096) = 17;
+    CHECK(*(volatile uint32_t *)(a3 + 4096) == 0xcafebabeU);
     *(volatile uint32_t *)a3 = 0x11112222U;
     CHECK(*(volatile uint32_t *)a1 == 0xdeadbeefU);
+
+    /* 085: WebCore::SharedMemory::map (IPC::StreamServerConnection::tryCreate
+     * for WebProcessProxy_CreateLogStream) uses ANYWHERE|RETURN_DATA_ADDR,
+     * VM_INHERIT_NONE. Rejecting it made the UI drop the log stream and
+     * WebContent exit(0). */
+    uint64_t d4 = 0;
+    kr = mach_vm_map(0x103, &d4, 16384, 0, 0x100001, entry, 0, 0,
+                     VM_PROT_READ | VM_PROT_WRITE, VM_PROT_READ | VM_PROT_WRITE, 2);
+    CHECK(kr == KERN_SUCCESS && d4 != 0);
+    CHECK(*(volatile uint32_t *)d4 == 0xdeadbeefU);
+    *(volatile uint32_t *)(d4 + 8) = 0x5eed;
+    CHECK(*(volatile uint32_t *)(a1 + 8) == 0x5eed);
+    uint64_t d5 = 0;
+    kr = mach_vm_map(0x103, &d5, 64, 0, 0x100001, entry, 4096, 0,
+                     VM_PROT_READ | VM_PROT_WRITE, VM_PROT_READ | VM_PROT_WRITE, 2);
+    CHECK(kr == KERN_SUCCESS && (d5 & 16383) == 4096); /* data address, not page base */
+    CHECK(*(volatile uint32_t *)d5 == 17);
+    CHECK(mach_vm_map(0x103, &d5, 64, 0, 0x200001, entry, 0, 0,
+                      VM_PROT_READ, VM_PROT_READ, 2) == KERN_NOT_SUPPORTED);
+    CHECK(mach_vm_deallocate(0x103, d4, 16384) == KERN_SUCCESS);
+    CHECK(mach_vm_deallocate(0x103, (d5 & ~(uint64_t)16383), 16384) == KERN_SUCCESS);
 
     CHECK(mach_vm_deallocate(0x103, a1, 16384) == KERN_SUCCESS);
     CHECK(mach_vm_deallocate(0x103, a2, 16384) == KERN_SUCCESS);
@@ -150,20 +178,84 @@ static void test_named_create_and_share(void) {
     CHECK(kr != KERN_SUCCESS);
 }
 
-static void test_existing_range_xpc_shmem_pattern(void) {
+static void test_private_range_unchanged(void) {
     uint64_t src = 0;
     int kr = mach_vm_allocate(0x103, &src, 32768, VM_FLAGS_ANYWHERE);
     CHECK(kr == KERN_SUCCESS && src != 0);
     strcpy((char *)src, "page0-hello");
     strcpy((char *)(src + 16384), "page1-world");
 
-    /* Exact __xpc_shmem_create_with_prot flags: prot | MAP_MEM_VM_SHARE | MAP_MEM_PURGABLE */
-    uint64_t sz = 32768;
-    uint32_t entry = 0;
+    /* Keep the original XPC live-sharing acceptance condition. Platforms
+     * without a shareable backing object must decline without changing the
+     * old mapping; silently substituting a private copy is not success. */
+    uint64_t sz = 32767;
+    uint32_t entry = MACH_PORT_DEAD;
     kr = mach_make_memory_entry_64(0x103, &sz, src,
                                    VM_PROT_READ | VM_PROT_WRITE | MAP_MEM_VM_SHARE | MAP_MEM_PURGABLE,
                                    &entry, 0);
-    CHECK(kr == KERN_SUCCESS && entry != MACH_PORT_NULL && sz == 32768);
+    if (kr == KERN_NOT_SUPPORTED) {
+        printf("mem_entry_test: existing private-range sharing unsupported\n");
+        CHECK(entry == MACH_PORT_DEAD && sz == 32767);
+    } else {
+        CHECK(kr == KERN_SUCCESS && entry != MACH_PORT_NULL && entry != MACH_PORT_DEAD && sz == 32768);
+        if (kr == KERN_SUCCESS) {
+            uint64_t alias = 0;
+            int rw = VM_PROT_READ | VM_PROT_WRITE;
+            kr = mach_vm_map(0x103, &alias, sz, 0, VM_FLAGS_ANYWHERE, entry, 0, 0, rw, rw, 2);
+            CHECK(kr == KERN_SUCCESS && alias && alias != src);
+            if (kr == KERN_SUCCESS && alias) {
+                *(volatile char *)src = 'P';
+                CHECK(*(volatile char *)alias == 'P');
+                *(volatile char *)alias = 'p';
+                CHECK(*(volatile char *)src == 'p');
+                CHECK(mach_vm_deallocate(0x103, alias, sz) == KERN_SUCCESS);
+            }
+            CHECK(ipc_port_deallocate(0x103, entry) == KERN_SUCCESS);
+        }
+    }
+    CHECK(strcmp((const char *)src, "page0-hello") == 0);
+    CHECK(strcmp((const char *)(src + 16384), "page1-world") == 0);
+    CHECK(mach_vm_deallocate(0x103, src, 32768) == KERN_SUCCESS);
+}
+
+/* Exact WebCore::SharedMemory::allocate (VM_FLAGS_ANYWHERE | VM_FLAGS_PURGABLE)
+ * + createSendRight (0x00500043) -> live bidirectional shared memory alias. */
+static void test_purgable_live_sharing(void) {
+    uint64_t src = 0;
+    int kr = mach_vm_allocate(0x103, &src, 65536, VM_FLAGS_ANYWHERE | 0x0002 /* VM_FLAGS_PURGABLE */);
+    CHECK(kr == KERN_SUCCESS && src != 0);
+    strcpy((char *)src, "wk-stream-init");
+
+    uint64_t sz = 65536;
+    uint32_t entry = MACH_PORT_NULL;
+    kr = mach_make_memory_entry_64(0x103, &sz, src, 0x00500043, &entry, 0);
+    CHECK(kr == KERN_SUCCESS && entry != MACH_PORT_NULL && sz == 65536);
+
+    uint64_t alias = 0;
+    int rw = VM_PROT_READ | VM_PROT_WRITE;
+    kr = mach_vm_map(0x103, &alias, sz, 0, VM_FLAGS_ANYWHERE, entry, 0, 0, rw, rw, 2);
+    CHECK(kr == KERN_SUCCESS && alias != 0 && alias != src);
+    CHECK(strcmp((const char *)alias, "wk-stream-init") == 0);
+
+    strcpy((char *)src, "from-webcontent");
+    CHECK(strcmp((const char *)alias, "from-webcontent") == 0);
+    strcpy((char *)alias, "from-uiprocess");
+    CHECK(strcmp((const char *)src, "from-uiprocess") == 0);
+
+    CHECK(mach_vm_deallocate(0x103, alias, sz) == KERN_SUCCESS);
+    CHECK(ipc_port_deallocate(0x103, entry) == KERN_SUCCESS);
+    CHECK(mach_vm_deallocate(0x103, src, 65536) == KERN_SUCCESS);
+}
+
+static void test_parent_subrange(void) {
+    uint64_t sz = 32768, src = 0;
+    uint32_t entry = 0;
+    int rw = VM_PROT_READ | VM_PROT_WRITE;
+    int kr = mach_make_memory_entry_64(0, &sz, 0, rw | MAP_MEM_NAMED_CREATE, &entry, 0);
+    CHECK(kr == KERN_SUCCESS && entry != MACH_PORT_NULL);
+    CHECK(mach_vm_map(0x103, &src, sz, 0, VM_FLAGS_ANYWHERE, entry, 0, 0, rw, rw, 2) == KERN_SUCCESS);
+    strcpy((char *)src, "page0-hello");
+    strcpy((char *)(src + 16384), "page1-world");
 
     /* Exact _xpc_shmem_map flags: cur_prot = 0x43, max_prot = 0x43 */
     uintptr_t dst = 0;
@@ -173,6 +265,10 @@ static void test_existing_range_xpc_shmem_pattern(void) {
     CHECK(kr == KERN_SUCCESS && dst != 0 && (uint64_t)dst != src);
     CHECK(strcmp((const char *)dst, "page0-hello") == 0);
     CHECK(strcmp((const char *)(dst + 16384), "page1-world") == 0);
+
+    /* Attempting to publish a shared VA must leave its old aliases intact. */
+    uint32_t alias = 0;
+    CHECK(mach_make_memory_entry_64(0x103, &sz, src, rw, &alias, 0) == KERN_NOT_SUPPORTED && !alias);
 
     /* Mutate src -> visible in dst; mutate dst -> visible in src */
     strcpy((char *)src, "from-src");
@@ -195,18 +291,22 @@ static void test_existing_range_xpc_shmem_pattern(void) {
     strcpy((char *)sub_dst, "via-sub");
     CHECK(strcmp((const char *)(src + 16384), "via-sub") == 0);
 
-    /* Create a second entry on the same live range -> still shares */
+    /* The legacy entry point can derive a less privileged second child. */
     uintptr_t sz2 = 16384;
     uint32_t entry2 = 0;
-    kr = mach_make_memory_entry(0x103, &sz2, (uintptr_t)(src + 16384),
-                                VM_PROT_READ, &entry2, 0);
+    kr = mach_make_memory_entry(0x103, &sz2, 0, VM_PROT_READ, &entry2, sub_entry);
     CHECK(kr == KERN_SUCCESS && entry2 != MACH_PORT_NULL);
+    CHECK(ipc_port_deallocate(0x103, sub_entry) == KERN_SUCCESS);
+    CHECK(ipc_port_deallocate(0x103, entry) == KERN_SUCCESS);
 
     /* Without VM_PROT_IS_MASK, requesting WRITE on a READ-only entry fails */
     uint64_t ro_bad = 0;
     kr = mach_vm_map(0x103, &ro_bad, 16384, 0, VM_FLAGS_ANYWHERE, entry2, 0, 0,
                      VM_PROT_READ | VM_PROT_WRITE, VM_PROT_READ | VM_PROT_WRITE, 2);
     CHECK(kr == KERN_PROTECTION_FAILURE);
+    kr = mach_vm_map(0x103, &ro_bad, 16384, 0, VM_FLAGS_ANYWHERE, entry2, 0, 0,
+                     VM_PROT_READ, rw, 2);
+    CHECK(kr == KERN_PROTECTION_FAILURE && ro_bad == 0);
 
     /* With VM_PROT_IS_MASK (0x43), it clamps to READ-only and succeeds */
     uint64_t ro_ok = 0;
@@ -221,8 +321,51 @@ static void test_existing_range_xpc_shmem_pattern(void) {
     CHECK(mach_vm_deallocate(0x103, (uint64_t)dst, 32768) == KERN_SUCCESS);
     CHECK(mach_vm_deallocate(0x103, src, 32768) == KERN_SUCCESS);
     CHECK(ipc_port_deallocate(0x103, entry2) == KERN_SUCCESS);
-    CHECK(ipc_port_deallocate(0x103, sub_entry) == KERN_SUCCESS);
-    CHECK(ipc_port_deallocate(0x103, entry) == KERN_SUCCESS);
+}
+
+static void test_placement_and_failures(void) {
+    uint64_t sz = 32768, view = 0;
+    uint32_t entry = 0;
+    int rw = VM_PROT_READ | VM_PROT_WRITE;
+    CHECK(mach_make_memory_entry_64(0, &sz, 0, rw | MAP_MEM_NAMED_CREATE, &entry, 0) == KERN_SUCCESS);
+    CHECK(mach_vm_map(0x103, &view, 16384, 0, VM_FLAGS_ANYWHERE, entry, 16384, 0, rw, rw, 2) == KERN_SUCCESS);
+    *(volatile uint32_t *)view = 1234;
+
+    uint64_t dest = view;
+    CHECK(mach_vm_map(0x103, &dest, 16384, 0, 0, entry, 0, 0, rw, rw, 2) == KERN_NO_SPACE);
+    CHECK(dest == view && *(volatile uint32_t *)view == 1234);
+    CHECK(mach_vm_map(0x103, &dest, 1, 0, VM_FLAGS_OVERWRITE, entry, 1, 0, rw, rw, 2) == KERN_INVALID_ARGUMENT);
+    CHECK(mach_vm_map(0x103, &dest, 16385, 0, VM_FLAGS_OVERWRITE, entry, 16384, 0, rw, rw, 2) == KERN_INVALID_ARGUMENT);
+    CHECK(mach_vm_map(0x103, &dest, UINT64_MAX, 0, VM_FLAGS_OVERWRITE, entry, 0, 0, rw, rw, 2) == KERN_INVALID_ARGUMENT);
+    CHECK(mach_vm_map(0x103, &dest, 16384, UINT64_MAX, VM_FLAGS_ANYWHERE, entry, 0, 0, rw, rw, 2) == KERN_INVALID_ARGUMENT);
+    CHECK(vm_map(0x103, NULL, 16384, 0, VM_FLAGS_ANYWHERE, entry, 0, 0, rw, rw, 2) == KERN_INVALID_ARGUMENT);
+    CHECK(dest == view && *(volatile uint32_t *)view == 1234);
+
+    uint32_t child = 0;
+    uint64_t child_size = 16385;
+    CHECK(mach_make_memory_entry_64(0x103, &child_size, 16384, rw, &child, entry) == KERN_INVALID_ARGUMENT);
+    CHECK(child_size == 16385 && child == 0);
+    struct ipc_mem_entry ref;
+    CHECK(ipc_mem_entry_lookup(entry, &ref) == KERN_SUCCESS);
+    CHECK(fcntl(ref.fd, F_GETFD) == FD_CLOEXEC);
+    close(ref.fd);
+
+    struct rlimit limit;
+    CHECK(getrlimit(RLIMIT_NOFILE, &limit) == 0);
+    struct rlimit no_fds = limit;
+    no_fds.rlim_cur = 0;
+    CHECK(setrlimit(RLIMIT_NOFILE, &no_fds) == 0);
+    CHECK(mach_make_memory_entry_64(0, &child_size, 0, rw | MAP_MEM_NAMED_CREATE, &child, 0) == KERN_RESOURCE_SHORTAGE);
+    CHECK(mach_vm_map(0x103, &dest, 16384, 0, VM_FLAGS_OVERWRITE, entry, 0, 0, rw, rw, 2) == KERN_RESOURCE_SHORTAGE);
+    CHECK(setrlimit(RLIMIT_NOFILE, &limit) == 0);
+    CHECK(child_size == 16385 && !child && dest == view && *(volatile uint32_t *)view == 1234);
+
+    CHECK(mach_vm_map(0x103, &dest, 16384, 0, VM_FLAGS_OVERWRITE, entry, 0, 0, rw, rw, 2) == KERN_SUCCESS);
+    CHECK(dest == view && *(volatile uint32_t *)view == 0);
+    CHECK(ipc_port_destroy(0x103, entry) == KERN_SUCCESS);
+    *(volatile uint32_t *)view = 5678; /* VMA outlives the port's last fd. */
+    CHECK(*(volatile uint32_t *)view == 5678);
+    CHECK(mach_vm_deallocate(0x103, view, 16384) == KERN_SUCCESS);
 }
 
 static void test_ipc_transfer_and_errors(void) {
@@ -231,7 +374,7 @@ static void test_ipc_transfer_and_errors(void) {
     uint32_t port = 0;
     CHECK(mach_make_memory_entry_64(0x103, &sz, 0, MAP_MEM_NAMED_CREATE, &port, 0) == KERN_INVALID_ARGUMENT);
     sz = 16384;
-    CHECK(mach_make_memory_entry_64(0x103, &sz, 0x10000000ULL, VM_PROT_READ, &port, 0) == KERN_INVALID_ADDRESS);
+    CHECK(mach_make_memory_entry_64(0x103, &sz, 0, VM_PROT_READ, &port, 0) == KERN_INVALID_ADDRESS);
     uint64_t bogus = 0;
     CHECK(mach_vm_map(0x103, &bogus, 16384, 0, VM_FLAGS_ANYWHERE, 0xdeadbeefU, 0, 0,
                       VM_PROT_READ, VM_PROT_READ, 2) == KERN_INVALID_ARGUMENT);
@@ -301,9 +444,15 @@ static void test_ipc_transfer_and_errors(void) {
 
 int main(void) {
     ipc_init();
+    int fd_before = count_open_fds();
+    CHECK(fd_before > 0);
     test_named_create_and_share();
-    test_existing_range_xpc_shmem_pattern();
+    test_private_range_unchanged();
+    test_purgable_live_sharing();
+    test_parent_subrange();
+    test_placement_and_failures();
     test_ipc_transfer_and_errors();
+    CHECK(count_open_fds() == fd_before);
     printf("mem_entry_test: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures ? 1 : 0;
 }

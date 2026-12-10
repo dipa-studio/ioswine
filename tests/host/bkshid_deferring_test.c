@@ -1,19 +1,23 @@
-/* bkshid_deferring_test.c: host test for the fake
- * BackBoard HID event delivery service (bkshid.c).
+/* bkshid_deferring_test.c: lane D host test for the task 018 fake
+ * BackBoard HID event delivery service (bkshid.c, lane B).
  *
- * Covers event-deferring flows and wire checks:
+ * This file does NOT repeat lane B's bkshid_test.c wire checks
+ * (connect shape, unknown-selector fallback, txn/record flags,
+ * teardown, second connect, handler-level malformed input, direct
+ * handler fuzz). It covers what that file leaves open, per the lane
+ * D brief and contract lane-a-bks-hid.md section 8:
  *
  *   1. Registration negative: bkshid_init() publishes ONLY
  *      "com.apple.backboard.hid-services.xpc". The raw
  *      "com.apple.backboard.hid.services" Mach port is NOT
- *      registered by it (never touch the raw event port).
- *      Env gate IOSWINE_BKSHID=0 registers nothing; a second
- *      init is idempotent.
- *   2. The reply rule, end to end through
+ *      registered by it (lane A 3.1 / 8.2 rule 1: never touch the
+ *      raw event port). Env gate IOSWINE_BKSHID=0 registers
+ *      nothing; a second init is idempotent.
+ *   2. The task 015 reply rule, end to end through
  *      svchost_process_msg: a one-way connect (msgh_id 0x10000000)
- *      WITH a reply port still gets a reply (refuting the earlier
- *      assumption that 0x10000000 never replies); with no reply port
- *      there is no reply.
+ *      WITH a reply port still gets a reply (the task 014 msgh_id
+ *      rule was refuted on device); with no reply port there is no
+ *      reply.
  *   3. Event-deferring flow, simulated end to end with a mock ObjC
  *      layer (snapshot_test mock pattern): manager init ->
  *      connection established by the connect reply (observed
@@ -24,7 +28,8 @@
  *      transaction") and saves nothing. A record-like selector sent
  *      through the fake is counted server-side (record_saves) while
  *      the mock save succeeds.
- *   4. Malformed input at the svchost / Mach layer: NULL header,
+ *   4. Malformed input at the svchost / Mach layer (lane B's
+ *      malformed checks run at the handler level): NULL header,
  *      short send size, truncated XPC body, garbage bytes, and
  *      reply buffers too small for the minimal error dict never
  *      crash and never write past the reply buffer.
@@ -33,23 +38,25 @@
  *      return is always 0 or 1, out_reply_size never exceeds the
  *      reply cap.
  *
- * Protocol details:
- *   service "com.apple.backboard.hid-services.xpc";
- *   raw port "com.apple.backboard.hid.services" is NOT served;
+ * Contract literals (from lane-a-bks-hid.md, NOT from bkshid.h):
+ *   service "com.apple.backboard.hid-services.xpc" [lane A 3.2,
+ *   guess strong; the pinned framework string 0x1869d03e7];
+ *   raw port "com.apple.backboard.hid.services" [lane A 3.1;
+ *   the pinned framework string 0x1869cc03d] is NOT served;
  *   BSXPC keys "bsxpc", "bsxpc_context", "bsxpc_CID", "bsxpc_CIDr",
  *   "bsxpc_SEL"; message ids 0x10000000 / 0x40000000 / 0x20000000;
- *   w00t 0x77303074 [device 2026-11-12];
- *   reply iff a reply port is present;
+ *   w00t 0x77303074 [device 2026-11-12, tasks 014/015];
+ *   reply iff a reply port is present [task 015 device round];
  *   unknown selector gets a benign success-shaped reply (CID
  *   echoed, CIDr true, NO "error" key), never a bare
- *   {"error": ...} dict;
- *   deferring assertion string.
+ *   {"error": ...} dict [lane A 8.3; task 017 lesson];
+ *   deferring assertion string [task 018 brief].
  *
  * The selector spellings used for the record / transaction traffic
  * ("setLocalRecord:forEnvironment:", "beginTransaction:",
- * "endTransaction:") are heuristic inputs, not facts
- * (the real spellings come from the first device trace).
- * This file pins the behaviour around them, not the
+ * "endTransaction:") are lane B's heuristic inputs, not facts
+ * (lane A O2/O3: the real spellings come from the first device
+ * trace). This file pins the behaviour around them, not the
  * spellings: any selector gets a benign success reply, and the
  * mock save succeeds exactly when the mock transaction exists.
  *
@@ -96,7 +103,7 @@
 #define DEF_KEY_PID "pid"
 #define DEF_KEY_ENDPOINT "endpoint"
 
-/* Heuristic selector spellings. */
+/* Heuristic selector spellings (lane B's inputs, not facts). */
 #define DEF_SEL_RECORD "setLocalRecord:forEnvironment:"
 #define DEF_SEL_TXN_BEGIN "beginTransaction:"
 #define DEF_SEL_TXN_END "endTransaction:"
@@ -326,8 +333,8 @@ static int build_bsxpc_msg(uint8_t *body, uint32_t cap,
 }
 
 /* The connect handshake: kind "connect", CID 1, CIDr false, no
- * bsxpc_SEL key. No selector spelling is asserted here:
- * the init selector set is [open], and the protocol
+ * bsxpc_SEL key. No selector spelling is asserted here: lane A
+ * section 5 leaves the init selector set [open], and the contract
  * fixes the connect KIND, not a selector. */
 static int build_connect(uint8_t *body, uint32_t cap, uint32_t *out_len) {
     return build_bsxpc_msg(body, cap, DEF_MSG_CONNECT, NULL, 1, 0,
@@ -556,8 +563,9 @@ static void test_registration(void) {
     g_xpc_port = svchost_lookup_port(DEF_XPC_SERVICE);
     CHECK(g_xpc_port != MACH_PORT_NULL);
     /* The raw HID event port is intentionally NOT served by this
-     * fake. If another component fakes it, it gets its own service
-     * and its own test; this fake must not claim the name. */
+     * fake (lane A 3.1 / 8.2 rule 1). If a later lane fakes it, it
+     * gets its own service and its own test; this fake must not
+     * claim the name. */
     CHECK(svchost_lookup_port(DEF_MACH_SERVICE) == MACH_PORT_NULL);
     CHECK(svchost_lookup_port("com.apple.backboard.no-such-service") ==
           MACH_PORT_NULL);
@@ -568,7 +576,7 @@ static void test_registration(void) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Scenario 2: reply rule through svchost.                             */
+/* Scenario 2: task 015 reply rule through svchost.                    */
 /* ------------------------------------------------------------------ */
 
 static void test_reply_rule(void) {
@@ -580,7 +588,7 @@ static void test_reply_rule(void) {
     uint64_t cid = 0;
     int cidr = -1;
     const mach_msg_header_t *rh;
-    SCEN_BEGIN(2, "reply rule (reply iff a reply port exists)");
+    SCEN_BEGIN(2, "task 015 reply rule (reply iff a reply port exists)");
     CHECK(g_xpc_port != MACH_PORT_NULL);
     CHECK_RC(build_connect(body, sizeof(body), &body_len));
 
@@ -600,9 +608,9 @@ static void test_reply_rule(void) {
     CHECK_RC(reply_error_code(reply, reply_size, &err));
     CHECK(err == 0);
 
-    /* A one-way connect (0x10000000) WITH a reply port still gets a reply.
-     * The earlier rule (no reply for 0x10000000) was refuted on device
-     * and must not come back. */
+    /* Task 015 rule: a one-way connect (0x10000000) WITH a reply
+     * port still gets a reply. The task 014 rule (no reply for
+     * 0x10000000) was refuted on device and must not come back. */
     reply_size = 0;
     ret = send_via_svchost(body, body_len,
                            DEF_MSGH_ID_XPC_NO_REPLY, DEF_REPLY_PORT, 1,
@@ -689,7 +697,7 @@ static void test_deferring_flow(void) {
     /* Record traffic through the fake is counted server-side while
      * the mock save succeeds: the client's save and the server's
      * count agree that a record went through. The selector spelling
-     * is a heuristic input, not a fact; what is pinned is
+     * is lane B's heuristic input, not a fact; what is pinned is
      * that the reply is success-shaped and the save is counted. */
     CHECK_RC(build_bsxpc_msg(body, sizeof(body), NULL, DEF_SEL_RECORD,
                              11, 0, NULL, &body_len));
@@ -708,7 +716,7 @@ static void test_deferring_flow(void) {
     CHECK(dmgr.records_saved == 2);
     CHECK(dmgr.assertion_fired == 0);
 
-    /* Transaction begin/end flags track the traffic (internal
+    /* Transaction begin/end flags track the traffic (lane B's
      * diagnostic flags, asserted here only as the setup for the
      * save above, not as a wire contract). */
     CHECK_RC(build_bsxpc_msg(body, sizeof(body), NULL, DEF_SEL_TXN_BEGIN,
@@ -731,8 +739,8 @@ static void test_deferring_flow(void) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Scenario 4 (new): a valid transaction, end to end.        */
-/* The exact device failure removed here is                            */
+/* Scenario 4 (task 019, new): a valid transaction, end to end.        */
+/* The exact device failure this lane removes is                       */
 /* -[_UIEventDeferringManager _setLocalRecord:forEnvironment:] firing */
 /* "Invalid state. Saving records without a transaction" during      */
 /* key-window evaluation. This scenario drives the whole chain       */
@@ -827,7 +835,7 @@ static void test_setlocalrecord_valid_transaction(void) {
     /* Step 5: transaction end closes the server-side flag. A later
      * save still succeeds: the flag is diagnostic only, and the
      * fake never refuses a record save (that refusal would
-     * re-create the failure). */
+     * re-create the failure this lane removes). */
     CHECK_RC(build_bsxpc_msg(body, sizeof(body), NULL, DEF_SEL_TXN_END,
                              22, 0, NULL, &body_len));
     reply_size = 0;

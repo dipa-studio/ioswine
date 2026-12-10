@@ -1,9 +1,14 @@
 #!/bin/sh
 # qtap - boot Aidoku under qemu with hostpresent, run ctl actions, save shots.
 # usage: tools/qtap OUTDIR "tap 995 3165" "wait 10" "shot" ...
-# Optional: QCARENDER=1 (use carender path), QID=n (isolated instance).
-OUT=${1:?outdir}; shift
-D=/data/local/tmp/ioswine
+# "wait-render TEXT" waits for TEXT after the last input and two submitted snapshot frames.
+# Optional: QCARENDER=1 (carender), QID=n (isolated instance), QEXE=/path/to/App.app.
+OUT=${1:?outdir}
+SCRIPT=$(readlink -f "$0" 2>/dev/null || echo "$0")
+REPO=$(cd "$(dirname "$SCRIPT")/.." && pwd)
+case "${QID:-}" in *[!A-Za-z0-9._-]*) echo 'qtap: invalid QID' >&2; exit 2;; esac
+. "$REPO/tools/qsession.sh"
+shift
 if [ -n "${QID:-}" ]; then
   SFX="-q${QID}"
 else
@@ -11,12 +16,6 @@ else
 fi
 C="$D/hostpresent${SFX}.ctl"
 QLOG="$D/q${SFX}.log"
-PNG="$D/host-frame${SFX}.png"
-QPIDFILE="$D/qemu${SFX}.pid"
-mkdir -p "$OUT"
-rm -f "$QLOG"
-QPRESENT=1 QCARENDER="${QCARENDER:-0}" tools/qrun 400 > "$OUT/qrun.txt" 2>&1 &
-QR=$!
 
 count_frames() {
   if [ -f "$QLOG" ]; then
@@ -27,18 +26,61 @@ count_frames() {
   fi
 }
 
-cleanup_run() {
-  if [ -n "${QID:-}" ]; then
-    kill "$QR" 2>/dev/null
-    if [ -f "$QPIDFILE" ]; then
-      qp=$(cat "$QPIDFILE" 2>/dev/null)
-      [ -n "$qp" ] && kill "$qp" 2>/dev/null
-    fi
-  else
-    kill $(pidof qemu-aarch64-ios) 2>/dev/null
-  fi
-  wait "$QR" 2>/dev/null
+send_ctl() {
+  [ -p "$C" ] && timeout 2 sh -c 'printf "%s\n" "$1" > "$2"' _ "$1" "$C"
 }
+
+finish_run() {
+  trap '' INT TERM HUP
+  if [ -n "$DELAY" ]; then
+    kill "$DELAY" 2>/dev/null
+    wait "$DELAY" 2>/dev/null
+  fi
+  kill "$QR" 2>/dev/null
+  wait "$QR" 2>/dev/null
+  rm -f "$SHOT_DIR/frame.png"
+  rmdir "$SHOT_DIR" 2>/dev/null || true
+  [ ! -f "$QLOG" ] || cp "$QLOG" "$OUT/q.log"
+  cat "$OUT/qrun.txt"
+}
+
+take_shot() {
+  # hostpresent publishes this PNG atomically with its session/present ID.
+  # Request a new file each time so an earlier session cannot satisfy it.
+  send_ctl "shot $SHOT_DIR/frame.png" || return 1
+  tries=0
+  while [ ! -f "$SHOT_DIR/frame.png" ]; do
+    kill -0 "$QR" 2>/dev/null && [ "$tries" -lt 100 ] || return 1
+    tries=$((tries+1)); sleep 0.05
+  done
+  mv "$SHOT_DIR/frame.png" "$OUT/shot-$1.png"
+}
+
+wait_render() {
+  # A shot reads the last published frame even if the main thread is still
+  # handling the tap. Ignore old completions, including those from a prior open.
+  wr_tries=0
+  while [ "$wr_tries" -lt 200 ] && kill -0 "$QR" 2>/dev/null; do
+    if tail -c "+$log_start" "$QLOG" | awk -v text="$1" '
+      index($0, text) { seen=1 }
+      seen && /^\[snapshot\] frame [0-9]+ .* rc=0 / { frames++ }
+      END { exit frames < 2 }
+    '; then return 0; fi
+    wr_tries=$((wr_tries + 1)); sleep 0.2
+  done
+  echo "qtap: no rendered frame after '$1'; see $OUT/q.log" >&2
+  return 1
+}
+mkdir -p "$OUT" || exit 1
+OUT=$(cd "$OUT" && pwd) || exit 1
+defer_run_signals
+SHOT_DIR=$(mktemp -d "$OUT/.qtap.XXXXXX") || exit 1
+rm -f "$QLOG"
+QPRESENT=1 QCARENDER="${QCARENDER:-0}" "$REPO/tools/qrun" 400 "${QEXE:-Aidoku.app/Aidoku}" > "$OUT/qrun.txt" 2>&1 &
+QR=$!
+DELAY=
+trap finish_run EXIT
+handle_run_signals
 
 i=0
 last_f=0
@@ -55,20 +97,26 @@ while true; do
       [ "$idle_s" -ge 8 ] && break
     fi
   fi
-  kill -0 "$QR" 2>/dev/null || { echo "app exited before boot"; break; }
+  kill -0 "$QR" 2>/dev/null || { echo "app exited before boot"; exit 1; }
   sleep 1
   i=$((i + 1))
-  [ "$i" -gt 200 ] && { echo "no frames"; cleanup_run; exit 1; }
+  [ "$i" -gt 200 ] && { echo "no frames"; exit 1; }
 done
 echo "booted in ${i}s (frames=$(count_frames))"
 n=0
+log_start=1
 for a in "$@"; do
   case "$a" in
-    wait*) sleep ${a#wait } ;;
-    shot) n=$((n+1)); echo shot > "$C"; sleep 3; cp "$PNG" "$OUT/shot-$n.png"; echo "shot-$n" ;;
-    *) echo "$a" > "$C"; echo "$a" ;;
+    wait-render\ *) wait_render "${a#wait-render }" || exit 1 ;;
+    wait\ *)
+      defer_run_signals
+      sleep "${a#wait }" &
+      DELAY=$!
+      handle_run_signals
+      wait "$DELAY" || exit 1
+      DELAY= ;;
+    shot) n=$((n+1)); take_shot "$n" || exit 1; echo "shot-$n" ;;
+    *) log_start=$(( $(wc -c < "$QLOG") + 1 )); send_ctl "$a" || exit 1; echo "$a" ;;
   esac
-  kill -0 "$QR" 2>/dev/null || { echo "app exited"; break; }
+  kill -0 "$QR" 2>/dev/null || { echo "app exited"; exit 1; }
 done
-cleanup_run
-cp "$QLOG" "$OUT/q.log"; cat "$OUT/qrun.txt"

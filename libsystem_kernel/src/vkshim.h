@@ -1,6 +1,7 @@
 /*
- * vkshim.h: runtime-filled table of Vulkan entry points for ioswine
- *
+ * vkshim.h: guest/driver interfaces. The original Turnip v1 entry table
+ * is retained for existing users. See vkshim_draw below for the separate
+ * offscreen pass protocol used by Metal command buffers.
  *
  * A runtime-filled table of Vulkan entry points. No static
  * initializers: vkshim_load() fills the table by looking each entry
@@ -32,11 +33,8 @@
  * pass's entries; the caller resolves device-level entries through
  * the same get_proc_addr callback in this skeleton).
  *
- * All entries are void *: the skeleton never calls them, because it
- * has no VkDevice/VkQueue handles yet. metaldev_commit() checks that
- * the submit-path entries (vk_queue_submit, vk_queue_wait_idle) are
- * present when a shim is attached and records the submission; the
- * real calls with real handles land with device/queue creation.
+ * All entries are void * for compatibility with the v1 proc resolver.
+ * A resolved entry table alone does not indicate submission or completion.
  * vkshim_load() records every entry that fails to resolve in
  * missing_names so the caller can log it.
  *
@@ -121,3 +119,27 @@ struct vk_shim {
    logging). Every required entry is attempted even after a failure,
    so all missing names are recorded, not just the first. */
 int vkshim_load(vk_get_proc_addr_fn get_proc_addr, struct vk_shim *out);
+
+/* Pass-level RPC, separate from the Turnip v1 per-Vk-call socket. No
+ * pointers, Vulkan handles or client-provided SPIR-V cross this boundary.
+ * One request/response per SOCK_SEQPACKET connection, little-endian. */
+#define VKSHIM_DRAW_MAGIC 0x3144544du /* MTD1 */
+#define VKSHIM_SIDE 64u
+#define VKSHIM_RGBA_BYTES (VKSHIM_SIDE * VKSHIM_SIDE * 4u)
+#define VKSHIM_DRAW_SOCKET "/data/local/tmp/ioswine/metal-draw.sock"
+struct vkshim_draw {
+    uint32_t magic, frame;
+    float clear[4], positions[3][4], tint[4];
+    float fragment_scale; /* literal in the supported fragment expression */
+};
+struct vkshim_result {
+    uint32_t magic, frame;
+    int32_t result; /* VkResult; a success includes all RGBA bytes */
+    uint8_t rgba[VKSHIM_RGBA_BYTES];
+};
+_Static_assert(sizeof(struct vkshim_draw) == 92, "draw wire layout");
+_Static_assert(sizeof(struct vkshim_result) == 12 + VKSHIM_RGBA_BYTES, "result wire layout");
+
+int vkshim_submit_draw(const char *socket_path, const struct vkshim_draw *pass);
+/* Consumes fd on both success and failure. Never publishes partial pixels. */
+int vkshim_wait_draw(int fd, uint32_t frame, uint8_t *rgba);

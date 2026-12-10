@@ -1,7 +1,7 @@
 /*
  * turnip_wire.h: shared wire protocol between the lsk-side Turnip
  * stubs (turnip.c) and the GPU helper process (gpu-helper.c).
- *
+ * (ioswine task 013, lane C.)
  *
  * Transport: one Unix stream socket at a filesystem path given to
  * turnip_init(). Synchronous request/response: the client sends one

@@ -1,6 +1,6 @@
 /*
  * Host shim for the aarch64-only linux.h in
- * libsystem_kernel/src/linux.h.
+ * ~/workspace/ioswine/work/ioswine/libsystem_kernel/src/linux.h.
  *
  * svchost.c and fakeboard.c include "linux.h" and use sys0/sys3/sys4
  * (getpid, futex, write) with aarch64 syscall numbers and inline
@@ -11,8 +11,12 @@
  * are the same on both arches). The test is single-threaded, so the
  * futex wait path is never taken; the wake is a real syscall.
  *
- * This file is build scaffolding only. It must come FIRST on the -I path
- * so it shadows the target linux.h; see the build commands in sim_test.c.
+ * This file is build scaffolding only. It lives in the deliver
+ * tree at tests/host/host-shim/linux.h so the simulator test is
+ * buildable from the zip; its full contents are also reproduced in
+ * the header comment of sim_test.c so the build can be recreated
+ * from scratch. It must come FIRST on the -I path so it shadows
+ * the target linux.h; see the build commands in sim_test.c.
  */
 #pragma once
 #include <stdint.h>
@@ -41,6 +45,7 @@ static inline long sim_sys6(long n, long a, long b, long c, long d,
                             long e, long f) {
     if (n == 172) return (long)getpid();
     if (n == 64) return (long)write((int)a, (const void *)b, (size_t)c);
+    if (n == 166) return syscall(95 /* x86_64 umask */, a); /* arm64 SYS_umask */
     if (n == 98) {
         return syscall(202, (void *)a, (int)b, (int)c, (void *)d,
                        (void *)e, (int)f);
@@ -65,7 +70,7 @@ static inline long sys_write(int fd, const void *buf, size_t count) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Syscall extension (kevent_pset_test): kevent.c and ipc.c need
+/* Task 016 extension (kevent_pset_test): kevent.c and ipc.c need
  * more syscalls than the original shim provided. Same approach:
  * aarch64 numbers in, x86_64 syscall() numbers out. Argument order
  * is the same on both arches for every call below.
@@ -87,6 +92,9 @@ static inline long sys_write(int fd, const void *buf, size_t count) {
 #endif
 #ifndef SYS_close
 #define SYS_close 57
+#endif
+#ifndef SYS_clock_nanosleep
+#define SYS_clock_nanosleep 115
 #endif
 #ifndef SYS_clock_gettime
 #define SYS_clock_gettime 113
@@ -120,6 +128,24 @@ static inline long sys_write(int fd, const void *buf, size_t count) {
 #ifndef SYS_msync
 #define SYS_msync 227
 #endif
+#ifndef SYS_mlock
+#define SYS_mlock 228
+#endif
+#ifndef SYS_munlock
+#define SYS_munlock 229
+#endif
+#ifndef SYS_mlockall
+#define SYS_mlockall 230
+#endif
+#ifndef SYS_munlockall
+#define SYS_munlockall 231
+#endif
+#ifndef SYS_sched_yield
+#define SYS_sched_yield 124
+#endif
+#ifndef SYS_gettid
+#define SYS_gettid 178
+#endif
 #ifndef SYS_mincore
 #define SYS_mincore 232
 #endif
@@ -141,6 +167,35 @@ static inline long sys_write(int fd, const void *buf, size_t count) {
 #ifndef SYS_memfd_create
 #define SYS_memfd_create 279
 #endif
+#ifndef SYS_process_vm_readv
+#define SYS_process_vm_readv 270
+#endif
+#define SYS_socket 198
+#define SYS_socketpair 199
+#define SYS_bind 200
+#define SYS_listen 201
+#define SYS_accept 202
+#define SYS_connect 203
+#define SYS_getsockname 204
+#define SYS_getpeername 205
+#define SYS_sendto 206
+#define SYS_recvfrom 207
+#define SYS_setsockopt 208
+#define SYS_getsockopt 209
+#define SYS_shutdown 210
+#define SYS_sendmsg 211
+#define SYS_recvmsg 212
+#define SYS_readv 65
+#define SYS_writev 66
+#define SYS_fcntl 25
+#define SYS_ioctl 29
+#define SYS_pread64 67
+#define SYS_pselect6 72
+#define SYS_mkdirat 34
+#define SYS_renameat 38
+#define SYS_renameat2 276
+#define SYS_readlinkat 78
+#define SYS_getuid 174
 
 #ifndef AT_FDCWD
 #define AT_FDCWD (-100)
@@ -162,6 +217,48 @@ static inline long sys_mprotect(void *addr, size_t len, int prot) {
  * untouched. */
 static inline long host_sys6(long n, long a, long b, long c, long d,
                              long e, long f) {
+    /* Linux x86_64 syscall numbers for the Darwin socket-stream bridge. */
+    long io_syscall;
+    switch (n) {
+        case SYS_fcntl:      io_syscall = 72; break;
+        case SYS_mkdirat:    io_syscall = 258; break;
+        case SYS_renameat:   io_syscall = 264; break;
+        case SYS_renameat2:  io_syscall = 316; break;
+        case SYS_readlinkat: io_syscall = 267; break;
+        case SYS_getuid:     io_syscall = 102; break;
+        case SYS_ioctl:      io_syscall = 16; break;
+        case SYS_pread64:    io_syscall = 17; break;
+        case SYS_readv:      io_syscall = 19; break;
+        case SYS_writev:     io_syscall = 20; break;
+        case SYS_pselect6:   io_syscall = 270; break;
+        case SYS_socketpair: io_syscall = 53; break;
+        case SYS_bind:       io_syscall = 49; break;
+        case SYS_listen:     io_syscall = 50; break;
+        case SYS_accept:     io_syscall = 43; break;
+        case SYS_connect:    io_syscall = 42; break;
+        case SYS_getsockname: io_syscall = 51; break;
+        case SYS_getpeername: io_syscall = 52; break;
+        case SYS_setsockopt: io_syscall = 54; break;
+        case SYS_getsockopt: io_syscall = 55; break;
+        case SYS_shutdown:   io_syscall = 48; break;
+        case SYS_sendmsg:    io_syscall = 46; break;
+        case SYS_recvmsg:    io_syscall = 47; break;
+        case SYS_epoll_ctl:  io_syscall = 233; break;
+        case SYS_process_vm_readv: io_syscall = 310; break;
+        default:             io_syscall = -1; break;
+    }
+    if (io_syscall >= 0) {
+        long r = syscall(io_syscall, a, b, c, d, e, f);
+        return r < 0 ? -(long)errno : r;
+    }
+    /* NET_RT_IFLIST host check uses a real NETLINK_ROUTE dump. */
+    if (n == 198 || n == 206 || n == 207) {
+        long host = 41;           /* socket */
+        if (n == 206) host = 44;  /* sendto */
+        if (n == 207) host = 45;  /* recvfrom */
+        long r = syscall(host, a, b, c, d, e, f);
+        return r < 0 ? -(long)errno : r;
+    }
     /* mmap must return the raw kernel value (-errno on failure),
      * not glibc's -1: vm.c distinguishes EEXIST (-17) from other
      * errors to decide between the MAP_FIXED_NOREPLACE retry and the
@@ -177,7 +274,6 @@ static inline long host_sys6(long n, long a, long b, long c, long d,
     if (n == 113) return syscall(228, (int)a, (void *)b);
     if (n == 20) return syscall(291, (int)a);
     if (n == 19) return syscall(290, (unsigned int)a, (int)b);
-    if (n == 21) return syscall(233, (int)a, (int)b, (int)c, (void *)d);
     if (n == 22) return syscall(281, (int)a, (void *)b, (int)c, (int)d, (void *)e, (int)f);
     if (n == 23) {
         long r = syscall(32, (int)a);
@@ -191,6 +287,11 @@ static inline long host_sys6(long n, long a, long b, long c, long d,
         long r = syscall(257, (int)a, (const char *)b, (int)c, (int)d);
         return r < 0 ? -(long)errno : r;
     }
+    /* getdents64 61->217 (kevent.c's /proc/self/fd alias prefilter). */
+    if (n == 61) {
+        long r = syscall(217, (int)a, (void *)b, (unsigned int)c);
+        return r < 0 ? -(long)errno : r;
+    }
     if (n == 68) {
         long r = syscall(18, (int)a, (const void *)b, (size_t)c, (long)d);
         return r < 0 ? -(long)errno : r;
@@ -199,22 +300,40 @@ static inline long host_sys6(long n, long a, long b, long c, long d,
         long r = syscall(319, (const char *)a, (unsigned int)b);
         return r < 0 ? -(long)errno : r;
     }
-    /* vm.c's msync / mincore / madvise (and the
+    /* timerfd_create 85->283, timerfd_settime 86->286 (kevent.c timers). */
+    if (n == 85 || n == 86) {
+        long r = syscall(n == 85 ? 283 : 286, a, b, c, d);
+        return r < 0 ? -(long)errno : r;
+    }
+    /* 067 lane 02: vm.c's msync / mincore / madvise (and the
      * vm_copy range validator built on msync) need real syscalls,
      * not the sim_sys6 -1 fallback. aarch64 -> x86_64: msync
-     * 227->26, mincore 232->21, madvise 233->28. Raw kernel style
+     * 227->26, mincore 232->27, madvise 233->28. Raw kernel style
      * (-errno on failure) like mmap above, so vm.c's
      * linux_to_darwin_errno translates the real errno. */
     if (n == 227) {
         long r = syscall(26, (void *)a, (size_t)b, (int)c);
         return r < 0 ? -(long)errno : r;
     }
+    if (n == 124) {
+        long r = syscall(24);
+        return r < 0 ? -(long)errno : r;
+    }
+    if (n == 178) {
+        long r = syscall(186);
+        return r < 0 ? -(long)errno : r;
+    }
     if (n == 232) {
-        long r = syscall(21, (void *)a, (size_t)b, (void *)c);
+        long r = syscall(27, (void *)a, (size_t)b, (void *)c);
         return r < 0 ? -(long)errno : r;
     }
     if (n == 233) {
         long r = syscall(28, (void *)a, (size_t)b, (int)c);
+        return r < 0 ? -(long)errno : r;
+    }
+    /* clock_nanosleep 115->230 (thread.c __semwait_signal). */
+    if (n == 115) {
+        long r = syscall(230, (int)a, (int)b, (void *)c, (void *)d);
         return r < 0 ? -(long)errno : r;
     }
     return sim_sys6(n, a, b, c, d, e, f);

@@ -1,5 +1,6 @@
 [constants]
-ndk_path = '/opt/android-ndk'
+# build-turnip.sh writes the configured NDK path here before running Meson.
+ndk_path = '/path/to/android-ndk-r28c'
 
 [binaries]
 ar = ndk_path / 'toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar'

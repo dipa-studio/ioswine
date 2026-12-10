@@ -1,0 +1,9 @@
+--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-ios ]
+install-name: '/System/Library/PrivateFrameworks/UIFoundation.framework/UIFoundation'
+exports:
+  - targets: [ arm64-ios ]
+    objc-classes: [ NSShadow, NSTextAttachment, UIFont ]
+    symbols: [ _NSBackgroundColorAttributeName, _NSFontAttributeName, _NSForegroundColorAttributeName, _NSKernAttributeName, _NSLinkAttributeName, _NSShadowAttributeName, _NSStrikethroughStyleAttributeName, _NSStrokeColorAttributeName, _NSStrokeWidthAttributeName, _NSUnderlineStyleAttributeName, _UIFontDescriptorSystemDesignRounded, _UIFontDescriptorSystemDesignSerif, _UIFontWeightBlack, _UIFontWeightBold, _UIFontWeightLight, _UIFontWeightRegular, _UIFontWeightSemibold, _UIFontWeightUltraLight ]
+...

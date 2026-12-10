@@ -1,11 +1,12 @@
 /*
- * fakeboard.c: in-process fake FrontBoard workspace service for ioswine.
+ * fakeboard.c: in-process fake FrontBoard workspace service for ioswine
+ * (task 004, Part 2; reworked to the real BSXPC wire in task 014).
  *
  * Answers the workspace service endpoints and drives the scene
  * lifecycle from the server side. See fakeboard.h for the endpoint
  * discovery and trigger decisions; this file implements them.
  *
- * Dispatch is keyed by bsxpc_SEL (via
+ * Task 014 rework. Dispatch is keyed by bsxpc_SEL (via
  * bsxpc_message_parse), NOT by the old "message" key. The old
  * envelope keys "message"/"arguments"/"reply" were WRONG; the fake
  * answered error=1 (unknown) for every real message. The real keys
@@ -14,15 +15,24 @@
  * same CID, CIDr=true, plus the result fields. The scene-create and
  * settings-update callout envelopes use the same real keys. The
  * lifecycle-action callouts (activate / destroy) stay bare BSAction
- * dicts: whether real lifecycle actions travel bare or
- * enveloped is still [guess].
+ * dicts, as before: whether real lifecycle actions travel bare or
+ * enveloped is still [guess], and the envelope question is flagged
+ * for the research lane.
  *
- * THE "connect" REPLY RULE (working default; see
+ * THE "connect" REPLY RULE (working default, task 014; see
  * fakeboard.h). The incoming msgh_id is the reply-expectation
  * signal: 0x40000000 means a reply is expected, 0x10000000 means
  * the message is one-way and NO reply may be sent. This is enforced
  * in fakeboard_process_msg, which sees the Mach header. The svchost
- * adapter handler cannot enforce it (it never sees the header).
+ * adapter handler cannot enforce it (it never sees the header); see
+ * the report that accompanies this file for the live-path gap.
+ *
+ * The IOSWINE_FB_CONNECT experiment switch that the orchestrator
+ * added to the tree copy of this file is REMOVED here: the msgh_id
+ * rule above is the principled version of that experiment (its
+ * "none" mode is exactly what the rule does for a one-way
+ * "connect"). If the "empty dict" reply experiment is ever needed
+ * again, re-add it at the dispatch site, not in the envelope path.
  *
  * Entry points: fakeboard_init registers the four service names with
  * svchost_register (the svchost adapter handler feeds the same
@@ -31,7 +41,7 @@
  * in the message). fakeboard_process_msg is the full kobject entry
  * for a future ipc.c branch and for the host simulator.
  *
- * Every wire string comes from fakeboard_names.h. This file contains
+ * Wire names come from the fakeboard headers. This file contains
  * no wire-string literals (checked by grep); the only string-like
  * tokens are macro names from that header.
  *
@@ -40,6 +50,8 @@
  * xpcwire), every read bounds-checked by the reader. No em dashes.
  */
 #include "fakeboard.h"
+#include "lsk_klock.h"
+#include "screen_geometry.h"
 #include "fakeboard_names.h"
 #include "bsxpc.h"
 #include "linux.h"
@@ -96,7 +108,7 @@ static void fb_copy_str(char *dst, uint32_t cap, const char *src) {
 
 /* Map a builder/reader XW_ERR_* to a KERN_* code for the public API.
  * Positive KERN_* codes pass through unchanged; next_callout keeps
- * the XW_ERR_* negatives. */
+ * the XW_ERR_* negatives as its own contract says. */
 static int fb_xw_to_kern(int r) {
     if (r == XW_OK) return KERN_SUCCESS;
     if (r > 0) return r;
@@ -104,12 +116,85 @@ static int fb_xw_to_kern(int r) {
     return KERN_FAILURE;
 }
 
+/* Weak hook to wake the snapshot pump outside ipc_lock when a scene
+ * callout is delivered or acknowledged. snapshot.c provides the strong
+ * definition in libsystem_kernel.dylib; standalone host tests link
+ * against this no-op stub. */
+__attribute__((weak)) void snapshot_request_frame(void) {
+}
+
+static int g_fb_snap_wake;
+
+enum {
+    FB_BOOT_ENQUEUED  = 1u << 0,
+    FB_BOOT_DELIVERED = 1u << 1,
+    FB_BOOT_ACKED     = 1u << 2,
+};
+static uint32_t g_fb_boot_marks;
+
+static int fb_boot_timing_enabled(void) {
+    const char *v = lsk_getenv("IOSWINE_BOOT_TIMING");
+    return v && v[0] == '1' && v[1] == '\0';
+}
+
+static uint64_t fb_now_ns(void) {
+    int64_t ts[2] = { 0, 0 };
+    if (sys2(SYS_clock_gettime, 1 /* CLOCK_MONOTONIC */, (long)ts) < 0) return 0;
+    return (uint64_t)ts[0] * 1000000000ULL + (uint64_t)ts[1];
+}
+
+static uint64_t fb_tid(void) {
+#ifdef SYS_gettid
+    long tid = sys0(SYS_gettid);
+#else
+    long tid = sys0(SYS_getpid);
+#endif
+    return tid > 0 ? (uint64_t)tid : 0;
+}
+
+static void fb_buf_add(char *buf, uint32_t *n, uint32_t cap, const char *s) {
+    while (s && *s && *n + 1 < cap) buf[(*n)++] = *s++;
+}
+
+static void fb_buf_u64(char *buf, uint32_t *n, uint32_t cap, uint64_t v) {
+    char tmp[24];
+    uint32_t k = 0;
+    if (v == 0) {
+        if (*n + 1 < cap) buf[(*n)++] = '0';
+        return;
+    }
+    while (v > 0 && k < sizeof(tmp)) {
+        tmp[k++] = (char)('0' + (v % 10));
+        v /= 10;
+    }
+    while (k > 0 && *n + 1 < cap) buf[(*n)++] = tmp[--k];
+}
+
+static void fb_boot_mark_once(uint32_t bit, const char *event) {
+    char line[192];
+    uint32_t n = 0;
+    uint64_t now;
+    if (!fb_boot_timing_enabled()) return;
+    if (__atomic_fetch_or(&g_fb_boot_marks, bit, __ATOMIC_ACQ_REL) & bit) return;
+    now = fb_now_ns();
+    fb_buf_add(line, &n, sizeof(line), "[boot-timing] clock=CLOCK_MONOTONIC tid=");
+    fb_buf_u64(line, &n, sizeof(line), fb_tid());
+    fb_buf_add(line, &n, sizeof(line), " event=");
+    fb_buf_add(line, &n, sizeof(line), event);
+    fb_buf_add(line, &n, sizeof(line), " mono_ms=");
+    fb_buf_u64(line, &n, sizeof(line), now / 1000000ULL);
+    fb_buf_add(line, &n, sizeof(line), " now_ns=");
+    fb_buf_u64(line, &n, sizeof(line), now);
+    line[n++] = '\n';
+    (void)sys_write(2, line, n);
+}
+
 /* ------------------------------------------------------------------ */
 /* BSXPC key tables, built from fakeboard_names.h only.                */
 /* ------------------------------------------------------------------ */
 
-/* Real envelope keys (device 2026-11-12). Designated
- * initializers, so the field order in bsxpc_envelope_keys
+/* Real envelope keys (task 014, device 2026-11-12). Designated
+ * initializers, so the field order in Lane B's bsxpc_envelope_keys
  * does not matter, only the field names. */
 static const bsxpc_envelope_keys FB_ENV_KEYS = {
     .key_bsxpc = FB_BSXPC_KEY_BSXPC,
@@ -149,7 +234,7 @@ static fb_service_t g_fb_services[FB_NUM_SERVICES] = {
 };
 
 static int g_fb_inited;
-static int g_fb_state = FB_SCENE_NONE;
+static _Atomic int g_fb_state = FB_SCENE_NONE;
 static uint32_t g_fb_self_pid;
 static int g_fb_pid_set;
 static char g_fb_bundle_id[128];
@@ -167,32 +252,70 @@ static int g_fb_handshake_done[FB_NUM_SERVICES];
  * Server->client callouts must echo this CID with CIDr=true [src: 0x19ba9ccd0]. */
 static uint64_t g_fb_workspace_cid = 1;
 
-/* Outbound callout queue: complete XPC bodies plus their msgh_id.
+/* Bind updates to the persistent endpoint that received create, not to the
+ * last endpoint seen on an unrelated systemappservices child connection.
+ * The only writer of edges is the serialized presenter decoder. Even =
+ * started (the launch setting), odd = stopped. Counting received edges
+ * preserves a stop/start pair read in a single recvmsg, without replaying
+ * revisions that were never received during a disconnect. */
+static _Atomic uint64_t g_fb_visibility_edges;
+static struct {
+    unsigned lock;
+    unsigned sending;
+    uint32_t generation;
+    mach_port_name_t endpoint;
+    uint64_t cid;
+    char scene_id[sizeof(g_fb_scene_id)];
+    _Atomic uint64_t delivered;
+    int ready;
+} g_fb_visibility;
+
+static void fb_visibility_lock(void) {
+    lsk_kenter();
+    while (__atomic_exchange_n(&g_fb_visibility.lock, 1, __ATOMIC_ACQUIRE)) {
+        while (__atomic_load_n(&g_fb_visibility.lock, __ATOMIC_RELAXED)) {}
+    }
+}
+
+static void fb_visibility_unlock(void) {
+    __atomic_store_n(&g_fb_visibility.lock, 0, __ATOMIC_RELEASE);
+    lsk_kexit();
+}
+
+/* Outbound callout queue: one-way XPC bodies, with the create tagged so
+ * visibility updates can retain its route.
  * The Mach header is filled at dequeue time, when the endpoint is
  * known, so queued callouts survive an endpoint arriving late. */
 typedef struct {
     uint8_t body[FB_CALLOUT_MAX_BODY];
     uint32_t body_len;
-    uint32_t msgh_id;
+    int is_create;
 } fb_callout_t;
 
 static fb_callout_t g_fb_queue[FB_CALLOUT_QUEUE_LEN];
 static uint32_t g_fb_q_head;
 static uint32_t g_fb_q_tail;
-static uint32_t g_fb_q_count;
+static _Atomic uint32_t g_fb_q_count;
 
-static int fb_queue_callout(const uint8_t *body, uint32_t body_len,
-                            uint32_t msgh_id) {
+static int fb_queue_callout_locked(const uint8_t *body, uint32_t body_len,
+                                   int is_create) {
     fb_callout_t *slot;
     if (g_fb_q_count >= FB_CALLOUT_QUEUE_LEN) return XW_ERR_NOSPACE;
     if (body_len > FB_CALLOUT_MAX_BODY) return XW_ERR_NOSPACE;
     slot = &g_fb_queue[g_fb_q_tail];
     fb_memcpy(slot->body, body, body_len);
     slot->body_len = body_len;
-    slot->msgh_id = msgh_id;
+    slot->is_create = is_create;
     g_fb_q_tail = (g_fb_q_tail + 1) % FB_CALLOUT_QUEUE_LEN;
     g_fb_q_count++;
     return XW_OK;
+}
+
+static int fb_queue_callout(const uint8_t *body, uint32_t body_len) {
+    fb_visibility_lock();
+    int r = fb_queue_callout_locked(body, body_len, 0);
+    fb_visibility_unlock();
+    return r;
 }
 
 /* ------------------------------------------------------------------ */
@@ -277,8 +400,7 @@ static int fb_reply_begin(xw_builder *b, const bsxpc_message *m) {
 
 /* ------------------------------------------------------------------ */
 /* Verified BaseBoard / FrontBoard XPC object builders.               */
-/* Every schema matches iOS 26.6.2 (23G90) dsc decoders                */
-/*. Zero string literals.    */
+/* Schemas match the iOS 26.6.2 (23G90) DSC decoders. No string literals. */
 /* ------------------------------------------------------------------ */
 
 static int fb_add_double_arr2(xw_builder *b, const char *key,
@@ -343,27 +465,32 @@ static int fb_obj_num_double(xw_builder *b, uint64_t setting_id, double v) {
     return r;
 }
 
-/* NSValue(CGRect) encoded as {"data": <32B IEEE754 double[4]>, "type": "..."}. */
-static int fb_obj_cgrect(xw_builder *b, uint64_t setting_id,
-                         double x, double y, double w, double h) {
-    double rect[4];
+/* NSValue of four doubles (CGRect, UIEdgeInsets) encoded as
+ * {"data": <32B IEEE754 double[4]>, "type": objc_type}. */
+static int fb_obj_value4(xw_builder *b, uint64_t setting_id, double a,
+                         double c, double d, double e, const char *objc_type) {
+    double v[4];
     int r;
-    rect[0] = x;
-    rect[1] = y;
-    rect[2] = w;
-    rect[3] = h;
+    v[0] = a;
+    v[1] = c;
+    v[2] = d;
+    v[3] = e;
     r = fb_obj_entry_begin(b, setting_id, FB_CLS_NSVALUE);
     if (r == XW_OK) r = xw_dict_add_dict_begin(b, FB_BSX_KEY_SEC_VALUE);
     /* Device 2026-11-15: without bsx_class the dict decodes as __NSDictionaryI
      * ("does not match expected class NSValue", BSServiceConnectionErrorDomain 4). */
     if (r == XW_OK) r = xw_dict_add_string(b, FB_BSX_KEY_CLASS, FB_CLS_NSVALUE);
-    if (r == XW_OK) r = xw_dict_add_data(b, FB_NSVALUE_DATA, rect,
-                                         (uint32_t)sizeof(rect));
-    if (r == XW_OK) r = xw_dict_add_string(b, FB_NSVALUE_TYPE,
-                                           FB_OBJC_TYPE_CGRECT);
+    if (r == XW_OK) r = xw_dict_add_data(b, FB_NSVALUE_DATA, v,
+                                         (uint32_t)sizeof(v));
+    if (r == XW_OK) r = xw_dict_add_string(b, FB_NSVALUE_TYPE, objc_type);
     if (r == XW_OK) r = xw_dict_end(b);
     if (r == XW_OK) r = fb_obj_entry_end(b);
     return r;
+}
+
+static int fb_obj_cgrect(xw_builder *b, uint64_t setting_id,
+                         double x, double y, double w, double h) {
+    return fb_obj_value4(b, setting_id, x, y, w, h, FB_OBJC_TYPE_CGRECT);
 }
 
 static int fb_display_identity(xw_builder *b, const char *key) {
@@ -384,17 +511,17 @@ static int fb_display_identity(xw_builder *b, const char *key) {
     return r;
 }
 
-static int fb_display_mode(xw_builder *b, const char *key) {
+static int fb_display_mode(xw_builder *b, const char *key, screen_geometry_t g) {
     int r = xw_dict_add_dict_begin(b, key);
     if (r == XW_OK) r = xw_dict_add_string(b, FB_BSX_KEY_CLASS,
                                            FB_CLS_DISPLAY_MODE);
     if (r == XW_OK) r = xw_dict_add_uint64(b, FB_DISPMODE_WIDTH,
-                                            (uint64_t)FB_DISPLAY_WIDTH_PX);
+                                            (uint64_t)g.width_px);
     if (r == XW_OK) r = xw_dict_add_uint64(b, FB_DISPMODE_HEIGHT,
-                                            (uint64_t)FB_DISPLAY_HEIGHT_PX);
+                                            (uint64_t)g.height_px);
     if (r == XW_OK) r = xw_dict_add_uint64(b, FB_DISPMODE_PREF_SCALE,
-                                            (uint64_t)FB_DISPLAY_SCALE);
-    if (r == XW_OK) r = xw_dict_add_double(b, FB_DISPMODE_SCALE_OVERRIDE, 0.0);
+                                            screen_preferred_scale(g));
+    if (r == XW_OK) r = xw_dict_add_double(b, FB_DISPMODE_SCALE_OVERRIDE, screen_scale_override(g));
     if (r == XW_OK) r = xw_dict_add_double(b, FB_DISP_REFRESH_RATE, 60.0);
     if (r == XW_OK) r = xw_dict_add_int64(b, FB_DISPMODE_GAMUT, 0);
     if (r == XW_OK) r = xw_dict_add_int64(b, FB_DISPMODE_HDR, 0);
@@ -404,23 +531,20 @@ static int fb_display_mode(xw_builder *b, const char *key) {
     return r;
 }
 
-static int fb_obj_display_configuration(xw_builder *b, uint64_t setting_id) {
+static int fb_obj_display_configuration(xw_builder *b, uint64_t setting_id, screen_geometry_t g) {
     int r = fb_obj_entry_begin(b, setting_id, FB_CLS_DISPLAY_CONFIG);
     if (r == XW_OK) r = xw_dict_add_dict_begin(b, FB_BSX_KEY_SEC_VALUE);
     if (r == XW_OK) r = xw_dict_add_string(b, FB_BSX_KEY_CLASS,
                                            FB_CLS_DISPLAY_CONFIG);
     if (r == XW_OK) r = fb_display_identity(b, FB_DISP_IDENTITY);
-    if (r == XW_OK) r = fb_display_mode(b, FB_DISP_CURRENT_MODE);
-    if (r == XW_OK) r = fb_display_mode(b, FB_DISP_PREFERRED_MODE);
+    if (r == XW_OK) r = fb_display_mode(b, FB_DISP_CURRENT_MODE, g);
+    if (r == XW_OK) r = fb_display_mode(b, FB_DISP_PREFERRED_MODE, g);
     if (r == XW_OK) r = fb_add_double_arr4(b, FB_DISP_BOUNDS, 0.0, 0.0,
-                                           FB_DISPLAY_WIDTH_PT,
-                                           FB_DISPLAY_HEIGHT_PT);
+                                           g.width_px / g.scale, g.height_px / g.scale);
     if (r == XW_OK) r = fb_add_double_arr4(b, FB_DISP_NATIVE_BOUNDS, 0.0, 0.0,
-                                           FB_DISPLAY_WIDTH_PX,
-                                           FB_DISPLAY_HEIGHT_PX);
+                                           g.width_px, g.height_px);
     if (r == XW_OK) r = fb_add_double_arr2(b, FB_DISP_PIXEL_SIZE,
-                                           FB_DISPLAY_WIDTH_PX,
-                                           FB_DISPLAY_HEIGHT_PX);
+                                           g.width_px, g.height_px);
     if (r == XW_OK) r = fb_add_double_arr2(b, FB_DISP_SAFE_OVERSCAN_RATIO,
                                            1.0, 1.0);
     if (r == XW_OK) r = xw_dict_add_double(b, FB_DISP_LATENCY, 0.0);
@@ -444,7 +568,7 @@ static int fb_obj_display_configuration(xw_builder *b, uint64_t setting_id) {
  * FBSSceneSettingsCore keys) + otherDiff (BSSettingsDiff for legacy
  * UIApplicationSceneSettings numeric IDs). */
 static int fb_build_scene_settings_diff(xw_builder *b, const char *key,
-                                        int foreground) {
+                                        int foreground, int full_settings) {
     int r = xw_dict_add_dict_begin(b, key);
     if (r == XW_OK) r = xw_dict_add_string(b, FB_BSX_KEY_CLASS,
                                            FB_CLS_SCENE_SETTINGS_DIFF);
@@ -454,26 +578,45 @@ static int fb_build_scene_settings_diff(xw_builder *b, const char *key,
     if (r == XW_OK) r = xw_dict_add_dict_begin(b, FB_DIFF_MAIN);
     if (r == XW_OK) r = xw_dict_add_string(b, FB_BSX_KEY_CLASS,
                                            FB_CLS_KEYED_SETTINGS_DIFF);
+    /* FBSSceneSettingsCore setForeground:NO passes nil (0x1a474200c).
+     * BSKeyedSettingsDiff sends the removed key by name (0x1906e9738),
+     * not a changed flag with a stored false value. */
+    if (!full_settings && !foreground) {
+        if (r == XW_OK) r = xw_dict_add_array_begin(b, FB_DIFF_FLAG_REMOVALS);
+        if (r == XW_OK) r = xw_add_string(b, FB_SET_FOREGROUND);
+        if (r == XW_OK) r = xw_array_end(b);
+        if (r == XW_OK) r = xw_dict_end(b); /* mainDiff */
+        if (r == XW_OK) r = xw_dict_end(b); /* FBSSceneSettingsDiff */
+        return r;
+    }
     if (r == XW_OK) r = xw_dict_add_dict_begin(b, FB_DIFF_CHANGES);
     if (r == XW_OK) r = xw_dict_add_string(b, FB_BSX_KEY_CLASS,
-                                           FB_CLS_KEYED_SETTINGS);
+        full_settings ? FB_CLS_KEYED_SETTINGS : FB_CLS_MUTABLE_KEYED_SETTINGS);
     if (r == XW_OK) r = xw_dict_add_array_begin(b, FB_SETTINGS_BSKEYS);
     if (r == XW_OK) r = xw_add_string(b, FB_SET_FOREGROUND);
-    if (r == XW_OK) r = xw_add_string(b, FB_SET_FRAME);
-    if (r == XW_OK) r = xw_add_string(b, FB_SET_DISPLAY_CONFIGURATION);
-    if (r == XW_OK) r = xw_add_string(b, FB_SET_LEVEL);
-    if (r == XW_OK) r = xw_add_string(b, FB_SET_INTERFACE_ORIENTATION);
+    if (full_settings) {
+        if (r == XW_OK) r = xw_add_string(b, FB_SET_FRAME);
+        if (r == XW_OK) r = xw_add_string(b, FB_SET_DISPLAY_CONFIGURATION);
+        if (r == XW_OK) r = xw_add_string(b, FB_SET_LEVEL);
+        if (r == XW_OK) r = xw_add_string(b, FB_SET_INTERFACE_ORIENTATION);
+    }
     if (r == XW_OK) r = xw_array_end(b); /* BSKeys */
     if (r == XW_OK) r = xw_dict_add_array_begin(b, FB_SETTINGS_FLAGS);
     if (r == XW_OK) r = fb_add_flag_entry(b, FB_CORE_HASH_FOREGROUND,
                                           foreground ? 1 : 0);
     if (r == XW_OK) r = xw_array_end(b); /* flags */
+    if (!full_settings) {
+        if (r == XW_OK) r = xw_dict_end(b); /* _changes */
+        if (r == XW_OK) r = xw_dict_end(b); /* mainDiff */
+        if (r == XW_OK) r = xw_dict_end(b); /* FBSSceneSettingsDiff */
+        return r;
+    }
     if (r == XW_OK) r = xw_dict_add_array_begin(b, FB_SETTINGS_OBJECTS);
+    screen_geometry_t g = screen_geometry(lsk_getenv("IOSWINE_SCREEN"));
     if (r == XW_OK) r = fb_obj_cgrect(b, FB_CORE_HASH_FRAME, 0.0, 0.0,
-                                      FB_DISPLAY_WIDTH_PT,
-                                      FB_DISPLAY_HEIGHT_PT);
+                                      g.width_px / g.scale, g.height_px / g.scale);
     if (r == XW_OK) r = fb_obj_display_configuration(
-        b, FB_CORE_HASH_DISPLAY_CONFIG);
+        b, FB_CORE_HASH_DISPLAY_CONFIG, g);
     if (r == XW_OK) r = fb_obj_num_double(b, FB_CORE_HASH_LEVEL,
                                           FB_SETTINGS_LEVEL);
     if (r == XW_OK) r = fb_obj_num_int64(b, FB_CORE_HASH_INTERFACE_ORIENTATION,
@@ -500,6 +643,16 @@ static int fb_build_scene_settings_diff(xw_builder *b, const char *key,
     if (r == XW_OK) r = fb_obj_num_int64(b, FB_UI_SET_DEVICE_ORIENTATION,
                                          FB_ORIENTATION_PORTRAIT);
     if (r == XW_OK) r = fb_obj_num_int64(b, FB_UI_SET_INTERFACE_ORIENT_MODE, 1);
+    /* UIEdgeInsets {top, left, bottom, right}. Without them every app
+     * lays its navigation bar out under the status bar at y = 0. */
+    if (r == XW_OK) r = fb_obj_value4(b, FB_UI_SET_SAFE_AREA_PORTRAIT,
+                                      FB_SAFE_AREA_TOP_PT, 0.0,
+                                      FB_SAFE_AREA_BOTTOM_PT, 0.0,
+                                      FB_OBJC_TYPE_UIEDGEINSETS);
+    if (r == XW_OK) r = fb_obj_num_double(b, FB_UI_SET_STATUS_BAR_HEIGHT,
+                                          FB_STATUS_BAR_HEIGHT_PT);
+    if (r == XW_OK) r = fb_obj_num_double(b, FB_UI_SET_DEFAULT_STATUS_BAR_HEIGHT_PORTRAIT,
+                                          FB_STATUS_BAR_HEIGHT_PT);
     if (r == XW_OK) r = xw_array_end(b); /* objects */
     if (r == XW_OK) r = xw_dict_end(b);   /* _changes */
     if (r == XW_OK) r = xw_dict_end(b);   /* otherDiff */
@@ -507,14 +660,15 @@ static int fb_build_scene_settings_diff(xw_builder *b, const char *key,
     return r;
 }
 
-static int fb_build_scene_identity_arg(xw_builder *b, const char *key) {
+static int fb_build_scene_identity_arg(xw_builder *b, const char *key,
+                                       const char *scene_id) {
     int r = xw_dict_add_dict_begin(b, key);
     if (r == XW_OK) r = xw_dict_add_string(b, FB_BSX_KEY_CLASS,
                                            FB_CLS_SCENE_IDENTITY);
-    if (r == XW_OK) r = xw_dict_add_string(b, FB_ID_KEY_I, g_fb_scene_id);
+    if (r == XW_OK) r = xw_dict_add_string(b, FB_ID_KEY_I, scene_id);
     if (r == XW_OK) r = xw_dict_add_string(b, FB_ID_KEY_W,
                                            FB_DEFAULT_WORKSPACE_NAME);
-    if (r == XW_OK) r = xw_dict_add_string(b, FB_ID_KEY_IW, g_fb_scene_id);
+    if (r == XW_OK) r = xw_dict_add_string(b, FB_ID_KEY_IW, scene_id);
     if (r == XW_OK) r = xw_dict_end(b);
     return r;
 }
@@ -588,14 +742,14 @@ static int fb_build_create_body(uint8_t *buf, uint32_t cap,
     int r = xw_builder_init(&b, buf, cap);
     if (r == XW_OK) r = fb_callout_begin(&b, FB_MSG_CREATE_SCENE,
                                           g_fb_workspace_cid);
-    if (r == XW_OK) r = fb_build_scene_identity_arg(&b, FB_BSXPC_ARG_1);
+    if (r == XW_OK) r = fb_build_scene_identity_arg(&b, FB_BSXPC_ARG_1, g_fb_scene_id);
     /* "2": FBSSceneParameters ("specification" is a raw xpc_string). */
     if (r == XW_OK) r = xw_dict_add_dict_begin(&b, FB_BSXPC_ARG_2);
     if (r == XW_OK) r = xw_dict_add_string(&b, FB_BSX_KEY_CLASS,
                                            FB_CLS_SCENE_PARAMETERS);
     if (r == XW_OK) r = xw_dict_add_string(&b, FB_ENV_SPECIFICATION,
                                            FB_SPEC_UIAPPLICATION_SCENE);
-    if (r == XW_OK) r = fb_build_scene_settings_diff(&b, FB_ENV_SETTINGS, 1);
+    if (r == XW_OK) r = fb_build_scene_settings_diff(&b, FB_ENV_SETTINGS, 1, 1);
     if (r == XW_OK) r = xw_dict_end(&b); /* "2" */
     if (r == XW_OK) r = fb_build_transition_ctx_arg(&b, FB_BSXPC_ARG_3);
     if (r == XW_OK) r = xw_dict_end(&b); /* root */
@@ -608,14 +762,15 @@ static int fb_build_create_body(uint8_t *buf, uint32_t cap,
  * -[FBSWorkspaceScenesClient sceneID:updateWithSettingsDiff:transitionContext:completion:]
  * [src: 0x1eca1c9c8]. Positional args "1".."3". */
 static int fb_build_update_body(uint8_t *buf, uint32_t cap,
-                                uint32_t *out_len, int foreground) {
+                                uint32_t *out_len, uint64_t cid,
+                                const char *scene_id, int foreground,
+                                int full_settings) {
     xw_builder b;
     int r = xw_builder_init(&b, buf, cap);
-    if (r == XW_OK) r = fb_callout_begin(&b, FB_MSG_UPDATE_SETTINGS_DIFF,
-                                          g_fb_workspace_cid);
-    if (r == XW_OK) r = fb_build_scene_identity_arg(&b, FB_BSXPC_ARG_1);
+    if (r == XW_OK) r = fb_callout_begin(&b, FB_MSG_UPDATE_SETTINGS_DIFF, cid);
+    if (r == XW_OK) r = fb_build_scene_identity_arg(&b, FB_BSXPC_ARG_1, scene_id);
     if (r == XW_OK) r = fb_build_scene_settings_diff(&b, FB_BSXPC_ARG_2,
-                                                     foreground);
+                                                     foreground, full_settings);
     if (r == XW_OK) r = fb_build_transition_ctx_arg(&b, FB_BSXPC_ARG_3);
     if (r == XW_OK) r = xw_dict_end(&b);
     if (r != XW_OK) return r;
@@ -630,7 +785,9 @@ static int fb_build_update_body(uint8_t *buf, uint32_t cap,
  * optional info block, so it cannot be nested inside a message
  * envelope. The action kind carries the message identity instead of
  * an envelope message name. Whether real lifecycle actions travel
- * bare or enveloped is [guess]; this body is deliberately left bare. */
+ * bare or enveloped is [guess];
+ * the envelope question is flagged for the research lane, and this
+ * body is deliberately left bare, as before. */
 static int fb_build_action_body(uint8_t *buf, uint32_t cap,
                                 uint32_t *out_len, const char *kind) {
     xw_builder b;
@@ -655,8 +812,7 @@ static int fb_do_create(const char *bundle_id) {
     uint8_t body[FB_CALLOUT_MAX_BODY];
     uint32_t body_len = 0;
     int r;
-    if (g_fb_state == FB_SCENE_CREATING ||
-        g_fb_state == FB_SCENE_FOREGROUND) {
+    if (g_fb_state != FB_SCENE_NONE && g_fb_state != FB_SCENE_INVALIDATED) {
         return KERN_ALREADY_IN_SET;
     }
     fb_copy_str(g_fb_bundle_id, sizeof(g_fb_bundle_id), bundle_id);
@@ -664,10 +820,24 @@ static int fb_do_create(const char *bundle_id) {
     fb_uuid_next(g_fb_persistence_id, sizeof(g_fb_persistence_id));
     r = fb_build_create_body(body, sizeof(body), &body_len);
     if (r != XW_OK) return r;
-    r = fb_queue_callout(body, body_len, XW_MSGH_ID_XPC);
-    if (r != XW_OK) return r;
-    g_fb_state = FB_SCENE_CREATING;
-    return XW_OK;
+    fb_visibility_lock();
+    r = fb_queue_callout_locked(body, body_len, 1);
+    if (r == XW_OK) {
+        ++g_fb_visibility.generation;
+        g_fb_visibility.endpoint = MACH_PORT_NULL;
+        g_fb_visibility.cid = g_fb_workspace_cid;
+        fb_copy_str(g_fb_visibility.scene_id, sizeof(g_fb_visibility.scene_id), g_fb_scene_id);
+        g_fb_visibility.ready = 0;
+        /* Launch is foreground. Before a scene existed only the latest
+         * snapshot matters, including an initial STOPPED. */
+        g_fb_visibility.delivered = g_fb_visibility_edges & ~(uint64_t)1;
+        g_fb_state = FB_SCENE_CREATING;
+    }
+    fb_visibility_unlock();
+    if (r == XW_OK) {
+        fb_boot_mark_once(FB_BOOT_ENQUEUED, "fb_scene_enqueued");
+    }
+    return r;
 }
 
 /* ------------------------------------------------------------------ */
@@ -829,11 +999,12 @@ static void fb_extract_bundle_id(const bsxpc_message *m, xw_reader *msg,
 /* initializeClientWithParameters:completion: (device 2026-11-12).
  * The connection handshake method: the client passes its parameters
  * in bsxpc_context and takes a completion block, so it expects a
- * reply (the message arrives
+ * reply (Lane A, the BSXPC wire observations; the message arrives
  * with msgh_id 0x40000000). The parameters are accepted, not
  * validated, in v1; the reply is the completion (CID echo, CIDr=true
  * via fb_reply_begin, plus error 0). The parameter keys are not in
- * the names table yet, so no parameter is read here. */
+ * the names table yet, so no parameter is read here; if Lane A lists
+ * them, a later change can learn the bundle id from the parameters. */
 static int fb_handle_initialize(const bsxpc_message *m, xw_builder *reply) {
     int r = fb_reply_begin(reply, m);
     if (r == XW_OK) r = xw_dict_add_int64(reply, FB_ENV_ERROR, 0);
@@ -850,8 +1021,7 @@ static int fb_handle_create_request(const bsxpc_message *m, xw_reader *msg,
     char bundle[128];
     int r;
     fb_extract_bundle_id(m, msg, bundle, sizeof(bundle));
-    if (g_fb_state != FB_SCENE_CREATING &&
-        g_fb_state != FB_SCENE_FOREGROUND) {
+    if (g_fb_state == FB_SCENE_NONE || g_fb_state == FB_SCENE_INVALIDATED) {
         r = fb_do_create(bundle);
         if (r != XW_OK) {
             if (r == KERN_ALREADY_IN_SET) return SVCHOST_ERR_UNKNOWN_MESSAGE;
@@ -930,22 +1100,24 @@ static int fb_handle_request(xw_reader *msg, xw_builder *reply,
     if (pr != XW_OK) return SVCHOST_ERR_BAD_MESSAGE;
     /* Endpoint rule 1 (mach_send in the message root or context),
      * then rule 2 (reply port as a one-shot channel). */
+    fb_visibility_lock();
     fb_learn_endpoint_from_reader(msg, &parsed);
     if (ctx->have_reply_port && g_fb_client_endpoint == MACH_PORT_NULL) {
         g_fb_client_endpoint = ctx->reply_port;
         g_fb_endpoint_one_shot = 1;
     }
+    fb_visibility_unlock();
     if (ctx->service_index >= 0 && ctx->service_index < FB_NUM_SERVICES)
         g_fb_handshake_done[ctx->service_index] = 1;
 
-    /* THE "connect" REPLY RULE (see
+    /* THE "connect" REPLY RULE (task 014; Lane A confirms it, see
      * fakeboard.h). The incoming msgh_id is the reply-expectation
      * signal: 0x40000000 means a reply is expected, 0x10000000 means
      * the message is one-way and NO reply may be sent, even when it
      * carries a reply port. Replying to a one-way "connect" crashes
-     * libxpc in its async-reply hook (the
+     * libxpc in its async-reply hook (lsk-notes section 18: the
      * crash follows fakeboard's reply to "connect" arriving on reply
-     * port knote 0x2103). "connect" itself arrives
+     * port knote 0x2103). Lane A confirms "connect" itself arrives
      * with 0x40000000, so the rule does NOT suppress its reply; the
      * rule only bites for genuinely one-way messages. The dispatch
      * below still runs when the rule fires: its side effects (e.g.
@@ -961,8 +1133,8 @@ static int fb_handle_request(xw_reader *msg, xw_builder *reply,
 
     /* Dispatch on the bsxpc kind, then the selector. The device
      * message carries both at once: kind "connect" and SEL
-     * "initializeClientWithParameters:completion:", so the kind
-     * branch and the SEL branch agree on the same handler for it. */
+     * "initializeClientWithParameters:completion:", so the kind branch and the SEL branch agree on
+     * the same handler for it. */
     if (parsed.has_kind && fb_streq(parsed.kind, FB_MSG_CONNECT)) {
         int is_ws = (ctx->service_index == 0);
         if (parsed.has_ctx) {
@@ -1003,10 +1175,12 @@ static int fb_handle_request(xw_reader *msg, xw_builder *reply,
                     unsigned n = fb_strlen(pre);
                     if (n > sizeof(m) - 16) n = sizeof(m) - 16;
                     fb_memcpy((uint8_t *)m, (const uint8_t *)pre, n);
+                    fb_visibility_lock();
                     if (g_fb_sas_endpoint != MACH_PORT_NULL) {
                         g_fb_client_endpoint = g_fb_sas_endpoint;
                         g_fb_endpoint_one_shot = 0;
                     }
+                    fb_visibility_unlock();
                     cr = fb_do_create(bundle);
                     {
                         int v = cr < 0 ? -cr : cr;
@@ -1027,6 +1201,32 @@ static int fb_handle_request(xw_reader *msg, xw_builder *reply,
         return fb_build_ack(reply, &parsed, 0);
     }
     if (parsed.has_sel) {
+        if (fb_streq(parsed.sel, FB_MSG_CLIENT_SETTINGS_DIFF)) {
+            /* A UIKit window publishes its initial layers on this method.
+             * It identifies the created scene even when create was one-way.
+             * Never send a diff ahead of create, or use another child's CID. */
+            xw_value identity, identifier;
+            const char *scene_id;
+            uint32_t len;
+            if (parsed.has_cid && xw_dict_find(msg, FB_BSXPC_ARG_1, &identity) == XW_OK &&
+                xw_dict_find_v(&identity, FB_ID_KEY_I, &identifier) == XW_OK &&
+                xw_as_string(&identifier, &scene_id, &len) == XW_OK) {
+                int acked = 0;
+                fb_visibility_lock();
+                if (g_fb_state == FB_SCENE_CREATING && g_fb_visibility.endpoint &&
+                    parsed.cid == g_fb_visibility.cid && fb_streq(scene_id, g_fb_visibility.scene_id)) {
+                    g_fb_visibility.ready = 1;
+                    g_fb_state = FB_SCENE_FOREGROUND;
+                    acked = 1;
+                }
+                fb_visibility_unlock();
+                if (acked) {
+                    fb_boot_mark_once(FB_BOOT_ACKED, "fb_scene_acked");
+                    __atomic_store_n(&g_fb_snap_wake, 1, __ATOMIC_RELEASE);
+                }
+            }
+            return fb_build_ack(reply, &parsed, 0);
+        }
         if (fb_streq(parsed.sel, FB_MSG_INITIALIZE_CLIENT)) {
             return fb_handle_initialize(&parsed, reply);
         }
@@ -1046,6 +1246,8 @@ static int fb_handle_request(xw_reader *msg, xw_builder *reply,
         }
         if (fb_streq(parsed.sel, FB_MSG_DID_CREATE_SCENE)) {
             /* Client acknowledgement of the create callout. */
+            fb_boot_mark_once(FB_BOOT_ACKED, "fb_scene_acked");
+            __atomic_store_n(&g_fb_snap_wake, 1, __ATOMIC_RELEASE);
             return fb_build_ack(reply, &parsed, 0);
         }
         if (fb_streq(parsed.sel, FB_MSG_UPDATE_SETTINGS)) {
@@ -1235,7 +1437,7 @@ int fakeboard_process_msg(const mach_msg_header_t *hdr, uint32_t send_size,
         return 1;
     }
     {
-        /* Reply header: msgh_id
+        /* Reply header (Lane A): msgh_id
          * 0x20000000, bits remote MOVE_SEND_ONCE / local 0 / voucher
          * NULL, remote = the request's reply port. The trailer (CTX
          * msgh_context, seqno, audit pid 1 / euid 0) is ipc.c's
@@ -1257,8 +1459,18 @@ int fakeboard_next_callout(uint8_t *buf, uint32_t cap, uint32_t *out_len,
     fb_callout_t *c;
     uint32_t total;
     mach_msg_header_t *hdr;
+    int was_create = 0;
     if (!buf || !out_len || !out_msgh_id) return XW_ERR_BAD_ENVELOPE;
+    if (__atomic_load_n(&g_fb_snap_wake, __ATOMIC_RELAXED) &&
+        __atomic_exchange_n(&g_fb_snap_wake, 0, __ATOMIC_ACQ_REL)) {
+        snapshot_request_frame();
+    }
     if (g_fb_q_count == 0) return 0;
+    fb_visibility_lock();
+    if (!g_fb_q_count) {
+        fb_visibility_unlock();
+        return 0;
+    }
     /* No endpoint yet: callouts stay queued. */
     if (g_fb_client_endpoint == MACH_PORT_NULL) {
         static int warned;
@@ -1266,26 +1478,39 @@ int fakeboard_next_callout(uint8_t *buf, uint32_t cap, uint32_t *out_len,
             const char *msg = FB_TRACE_NO_EP;
             (void)sys_write(2, msg, fb_strlen(msg));
         }
+        fb_visibility_unlock();
         return 0;
     }
     c = &g_fb_queue[g_fb_q_head];
     total = sizeof(mach_msg_header_t) + c->body_len;
-    if (cap < total) return XW_ERR_NOSPACE;
+    if (cap < total) {
+        fb_visibility_unlock();
+        return XW_ERR_NOSPACE;
+    }
     hdr = (mach_msg_header_t *)buf;
     hdr->msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_MAKE_SEND, 0); /* endpoint is the client's receive right, same task */
     hdr->msgh_size = total;
     hdr->msgh_remote_port = g_fb_client_endpoint;
     hdr->msgh_local_port = MACH_PORT_NULL; /* completion reply not needed */
     hdr->msgh_voucher_port = MACH_PORT_NULL;
-    hdr->msgh_id = c->msgh_id;
+    hdr->msgh_id = XW_MSGH_ID_XPC;
     fb_memcpy(buf + sizeof(mach_msg_header_t), c->body, c->body_len);
     *out_len = total;
-    *out_msgh_id = c->msgh_id;
+    *out_msgh_id = hdr->msgh_id;
+    was_create = c->is_create;
+    if (was_create && !g_fb_endpoint_one_shot) {
+        g_fb_visibility.endpoint = hdr->msgh_remote_port;
+    }
     g_fb_q_head = (g_fb_q_head + 1) % FB_CALLOUT_QUEUE_LEN;
     g_fb_q_count--;
     if (g_fb_endpoint_one_shot) {
         g_fb_client_endpoint = MACH_PORT_NULL;
         g_fb_endpoint_one_shot = 0;
+    }
+    fb_visibility_unlock();
+    if (was_create) {
+        fb_boot_mark_once(FB_BOOT_DELIVERED, "fb_scene_delivered");
+        snapshot_request_frame();
     }
     return 1;
 }
@@ -1295,9 +1520,10 @@ int fakeboard_next_callout(uint8_t *buf, uint32_t cap, uint32_t *out_len,
  * for server-to-client invocations on that connection. Only the workspace service's
  * endpoint is kept (scene callouts go there). */
 void fakeboard_note_w00t(uint32_t service_port, uint32_t endpoint) {
+    fb_visibility_lock();
     for (int i = 0; i < FB_NUM_SERVICES; i++) {
         if (g_fb_services[i].port == service_port && g_fb_services[i].port != MACH_PORT_NULL &&
-            fb_streq(g_fb_services[i].name, FB_SVC_SYSTEMAPP_SERVICES)) {
+            fb_streq(g_fb_services[i].name, FB_SVC_SYSTEMAPP_SERVICES) && endpoint != MACH_PORT_NULL) {
             g_fb_sas_endpoint = endpoint;
             if (g_fb_q_count > 0 && g_fb_state == FB_SCENE_CREATING) {
                 g_fb_client_endpoint = endpoint;
@@ -1312,6 +1538,7 @@ void fakeboard_note_w00t(uint32_t service_port, uint32_t endpoint) {
             (void)sys_write(2, msg, fb_strlen(msg));
         }
     }
+    fb_visibility_unlock();
 }
 
 int fakeboard_scene_create(const char *bundle_id) {
@@ -1335,9 +1562,9 @@ int fakeboard_scene_update_settings(void) {
         g_fb_state != FB_SCENE_BACKGROUND) {
         return KERN_INVALID_VALUE;
     }
-    r = fb_build_update_body(body, sizeof(body), &body_len, 1);
+    r = fb_build_update_body(body, sizeof(body), &body_len, g_fb_workspace_cid, g_fb_scene_id, 1, 1);
     if (r != XW_OK) return fb_xw_to_kern(r);
-    r = fb_queue_callout(body, body_len, XW_MSGH_ID_XPC);
+    r = fb_queue_callout(body, body_len);
     return fb_xw_to_kern(r);
 }
 
@@ -1353,7 +1580,7 @@ int fakeboard_scene_activate(void) {
     r = fb_build_action_body(body, sizeof(body), &body_len,
                              FB_ACTION_ACTIVATE);
     if (r != XW_OK) return fb_xw_to_kern(r);
-    r = fb_queue_callout(body, body_len, XW_MSGH_ID_XPC);
+    r = fb_queue_callout(body, body_len);
     if (r != XW_OK) return fb_xw_to_kern(r);
     g_fb_state = FB_SCENE_FOREGROUND;
     return KERN_SUCCESS;
@@ -1364,9 +1591,9 @@ int fakeboard_scene_background(void) {
     uint32_t body_len = 0;
     int r;
     if (g_fb_state != FB_SCENE_FOREGROUND) return KERN_INVALID_VALUE;
-    r = fb_build_update_body(body, sizeof(body), &body_len, 0);
+    r = fb_build_update_body(body, sizeof(body), &body_len, g_fb_workspace_cid, g_fb_scene_id, 0, 1);
     if (r != XW_OK) return fb_xw_to_kern(r);
-    r = fb_queue_callout(body, body_len, XW_MSGH_ID_XPC);
+    r = fb_queue_callout(body, body_len);
     if (r != XW_OK) return fb_xw_to_kern(r);
     g_fb_state = FB_SCENE_BACKGROUND;
     return KERN_SUCCESS;
@@ -1381,14 +1608,63 @@ int fakeboard_scene_invalidate(void) {
     r = fb_build_action_body(body, sizeof(body), &body_len,
                              FB_ACTION_DESTROY);
     if (r != XW_OK) return fb_xw_to_kern(r);
-    r = fb_queue_callout(body, body_len, XW_MSGH_ID_XPC);
+    r = fb_queue_callout(body, body_len);
     if (r != XW_OK) return fb_xw_to_kern(r);
+    fb_visibility_lock();
+    g_fb_visibility.ready = 0;
     g_fb_state = FB_SCENE_INVALIDATED;
+    fb_visibility_unlock();
     return KERN_SUCCESS;
 }
 
 int fakeboard_scene_state(void) {
     return g_fb_state;
+}
+
+void fakeboard_note_visibility(uint32_t started) {
+    /* present.c calls this in receive order, only for accepted snapshots.
+     * Its lock can nest no IPC work. The very first STARTED is a no-op. */
+    uint64_t edges = g_fb_visibility_edges;
+    int was_started = (edges & 1) == 0;
+    if (was_started != (int)started) g_fb_visibility_edges = edges + 1;
+}
+
+void fakeboard_flush_visibility(void) {
+    if (g_fb_visibility_edges == g_fb_visibility.delivered) return;
+    /* The receiver and renderer may both pump. Do not wait for a sender,
+     * or take either the route lock or presenter lock into ipc_msg. */
+    if (__atomic_exchange_n(&g_fb_visibility.sending, 1, __ATOMIC_ACQUIRE)) return;
+    fb_visibility_lock();
+    while (g_fb_visibility.ready && g_fb_visibility.delivered != g_fb_visibility_edges) {
+        struct {
+            mach_msg_header_t header;
+            uint8_t body[1024]; /* one key, even at maximum scene ID length */
+        } msg;
+        uint32_t body_len = 0;
+        uint32_t generation = g_fb_visibility.generation;
+        uint64_t next = g_fb_visibility.delivered + 1;
+        int foreground = (next & 1) == 0;
+        int r = fb_build_update_body(msg.body, sizeof(msg.body), &body_len,
+                                     g_fb_visibility.cid, g_fb_visibility.scene_id,
+                                     foreground, 0);
+        if (r != XW_OK) break;
+        msg.header = (mach_msg_header_t){
+            .msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_MAKE_SEND, 0),
+            .msgh_size = sizeof(msg.header) + body_len,
+            .msgh_remote_port = g_fb_visibility.endpoint,
+            .msgh_id = XW_MSGH_ID_XPC
+        };
+        fb_visibility_unlock();
+        r = ipc_msg(&msg, MACH_SEND_MSG | MACH_SEND_TIMEOUT, msg.header.msgh_size,
+                    0, MACH_PORT_NULL, 0, MACH_PORT_NULL, NULL, 0);
+        fb_visibility_lock();
+        if (r != MACH_MSG_SUCCESS || generation != g_fb_visibility.generation ||
+            !g_fb_visibility.ready) break;
+        g_fb_visibility.delivered = next;
+        g_fb_state = foreground ? FB_SCENE_FOREGROUND : FB_SCENE_BACKGROUND;
+    }
+    fb_visibility_unlock();
+    __atomic_store_n(&g_fb_visibility.sending, 0, __ATOMIC_RELEASE);
 }
 
 int fakeboard_is_inited(void) {

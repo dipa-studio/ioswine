@@ -1,5 +1,5 @@
 /*
- * mg.h: MobileGestalt service for ioswine.
+ * mg.h: MobileGestalt service for ioswine (task 009, S3 lane).
  *
  * Two mechanisms answer a MobileGestalt question, and this service
  * owns both:
@@ -28,10 +28,11 @@
  * here so mg.c compiles freestanding against that tree. The host
  * test provides libc-backed stubs with the same signatures.
  *
- * mg.c includes container.h and calls only container_group().
- * container_group() does NOT build a path from the id: groups are
- * pre-registered by the launcher with container_set_group(), and an
- * unregistered id returns XW_ERR_NOT_FOUND. LAUNCHER REQUIREMENT: before daemons_init(),
+ * container.h is the S5 lane's file; mg.c includes it
+ * and calls only container_group(). container_group() does NOT build
+ * a path from the id: groups are pre-registered by the launcher
+ * with container_set_group(), and an unregistered id returns
+ * XW_ERR_NOT_FOUND. LAUNCHER REQUIREMENT: before daemons_init(),
  * the launcher must register
  *   container_set_group("systemgroup.com.apple.mobilegestaltcache",
  *       "<system-group root>")
@@ -77,10 +78,11 @@ int lsk_mkdir(const char *path, int mode) __asm__("_mkdir");
 /* Cache constants.                                                    */
 /* ------------------------------------------------------------------ */
 
-/* CacheData blob length. The blob is opaque and zero-filled.
- * DeepWiki reports the iPhone13,4 blob at about 130 base64 lines
- * (lines 8-131 of the XML plist), roughly 6-7 KB depending on line
- * width; 7168 bytes (7 KiB) is used [guess]. */
+/* CacheData blob length. The blob is opaque and zero-filled
+ * in the observed MobileGestalt caches. DeepWiki reports the
+ * iPhone13,4 blob at about 130 base64 lines (lines 8-131 of the XML
+ * plist), roughly 6-7 KB depending on line width; 7168 bytes (7 KiB)
+ * is used [guess]. */
 #define MG_CACHEDATA_LEN 7168
 
 /* Static buffers. The built cache is CacheData plus the CacheExtra
@@ -106,8 +108,72 @@ typedef enum {
     MG_ANS_DATA,
     MG_ANS_STRING_ARRAY,
     MG_ANS_INT_ARRAY,
-    MG_ANS_ARTWORK_DICT  /* nested ArtworkTraits dict; no scalar fields */
+    MG_ANS_ARTWORK_DICT,    /* nested ArtworkTraits dict; no scalar fields */
+    MG_ANS_DISK_USAGE_DICT  /* live statfs-backed DiskUsage dict */
 } mg_answer_kind_t;
+
+/* Additional iPhone 16 (iPhone17,3 / D47AP / t8140) and live host-backed
+ * MobileGestalt questions. Every obfuscated key below is computed with
+ * base64(md5("MGCopyAnswer" + question)) minus trailing "==". */
+#define MG_Q_USER_ASSIGNED_DEVICE_NAME "UserAssignedDeviceName"
+#define MG_K_USER_ASSIGNED_DEVICE_NAME "ghpAuGJlPoauWijdtPi7sQ"
+#define MG_V_USER_ASSIGNED_DEVICE_NAME "iPhone"
+
+#define MG_Q_MARKETING_PRODUCT_NAME "MarketingProductName"
+#define MG_K_MARKETING_PRODUCT_NAME "j9Th5smJpdztHwc+i39zIg"
+#define MG_V_MARKETING_PRODUCT_NAME "iPhone 16"
+
+#define MG_Q_MARKETING_NAME_SHORT "MarketingName"
+#define MG_K_MARKETING_NAME_SHORT "aS/S7hCcobxbRgwdTuv4bw"
+
+#define MG_Q_PHYSICAL_HW_NAME "PhysicalHardwareNameString"
+#define MG_K_PHYSICAL_HW_NAME "bbtR9jQx50Fv5Af/affNtA"
+
+#define MG_Q_HARDWARE_PLATFORM "HardwarePlatform"
+#define MG_K_HARDWARE_PLATFORM "5pYKlGnYYBzGvAlIU8RjEQ"
+#define MG_V_HARDWARE_PLATFORM "t8140"
+
+#define MG_Q_COMPUTER_NAME "ComputerName"
+#define MG_K_COMPUTER_NAME "v5YVEwERRin1v+reUNjJ5w"
+
+#define MG_Q_LOCALIZED_DEVICE_NAME "LocalizedDeviceNameString"
+#define MG_K_LOCALIZED_DEVICE_NAME "Lfx1lF4WO7V2u7mKQTQXGA"
+
+#define MG_Q_HAS_BATTERY "HasBattery"
+#define MG_K_HAS_BATTERY "pX2TxZTxWKS7QSXZDC/Z6A"
+
+#define MG_Q_DEVICE_SUPPORTS_BATTERY "DeviceSupportsBattery"
+#define MG_K_DEVICE_SUPPORTS_BATTERY "sJXb/4+W221dxy+60XsOnA"
+
+#define MG_Q_MAIN_SCREEN_WIDTH_CC "MainScreenWidth"
+#define MG_K_MAIN_SCREEN_WIDTH_CC "yAP29WFvj9TYheRKoEJDIw"
+
+#define MG_Q_MAIN_SCREEN_HEIGHT_CC "MainScreenHeight"
+#define MG_K_MAIN_SCREEN_HEIGHT_CC "x7jCqsR180Lcm6rYguygmg"
+
+#define MG_Q_MAIN_SCREEN_SCALE_CC "MainScreenScale"
+#define MG_K_MAIN_SCREEN_SCALE_CC "O3i4ewDkn5ARnjq2xIm/Sg"
+
+#define MG_Q_MAIN_SCREEN_PITCH_CC "MainScreenPitch"
+#define MG_K_MAIN_SCREEN_PITCH_CC "5Xri+ec5Inj/4XBalFenVQ"
+
+#define MG_Q_DISK_USAGE "DiskUsage"
+#define MG_K_DISK_USAGE "uyejyEdaxNWSRQQwHmXz1A"
+
+#define MG_Q_TOTAL_DISK_CAPACITY "TotalDiskCapacity"
+#define MG_K_TOTAL_DISK_CAPACITY "VGgUE8ENLhWPEjtVcwVzaA"
+
+#define MG_Q_TOTAL_DATA_CAPACITY "TotalDataCapacity"
+#define MG_K_TOTAL_DATA_CAPACITY "IsJ70crbx4EbG+9YFNxTUA"
+
+#define MG_Q_TOTAL_DATA_AVAILABLE "TotalDataAvailable"
+#define MG_K_TOTAL_DATA_AVAILABLE "IaoIYQwaTm3iGrdqziGl/Q"
+
+#define MG_Q_TOTAL_SYSTEM_CAPACITY "TotalSystemCapacity"
+#define MG_K_TOTAL_SYSTEM_CAPACITY "l4o5cnEilhg/c2HTRFvD5g"
+
+#define MG_Q_TOTAL_SYSTEM_AVAILABLE "TotalSystemAvailable"
+#define MG_K_TOTAL_SYSTEM_AVAILABLE "1zVvaH6bAIZwSxGQXE3vyg"
 
 typedef struct {
     int kind;                    /* mg_answer_kind_t */
@@ -164,13 +230,16 @@ int mg_cache_valid(void);
 int mg_ensure_cache(void);
 
 /* ------------------------------------------------------------------ */
-/* Service.                                      */
+/* Service (the service contract pattern).                                      */
 /* ------------------------------------------------------------------ */
 
 /* Register com.apple.mobilegestalt.xpc with svchost (idempotent)
  * and best-effort write the cache file first. Returns KERN_SUCCESS
  * or the registration error; a cache-write failure does not fail
  * init, the XPC service still answers. */
+/* Register the MobileGestalt cache group under the app home unless a
+ * launcher already did (mg_init calls it). Returns XW_OK or an error. */
+int mg_register_default_group(void);
 int mg_init(void);
 
 /* Kobject entry point, same shape as svchost_process_msg. The mg

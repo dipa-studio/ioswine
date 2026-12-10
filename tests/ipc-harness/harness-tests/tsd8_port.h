@@ -1,6 +1,6 @@
 /*
  * tsd8_port.h - host port of the mach.c TSD[8] special-reply-port
- * logic.
+ * logic (task 011, Wave 2, Harness-Tests lane).
  *
  * The real functions live in libsystem_kernel/src/mach.c and read
  * the thread's Darwin TSD base from tpidr_el0
@@ -20,7 +20,7 @@
  * -DTSD8_PATCHED=0 for IPC_SRC=base and =1 for IPC_SRC=patched.
  *
  * The patched mode validates this host port of the intended fix,
- * not actual mach.c; the real mach.c fix must be
+ * not the patch lane's actual mach.c; the real mach.c fix must be
  * verified by compiling mach.c for aarch64 and on the device.
  *
  * Host-only code. Nothing here ships inside the freestanding dylib.

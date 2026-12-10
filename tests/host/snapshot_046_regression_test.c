@@ -1,7 +1,7 @@
 /*
- * snapshot_046_regression_test.c - Regression test for debug hooks.
+ * snapshot_046_regression_test.c - Regression test for task 046.
  *
- * Debug hooks in libsystem_kernel/src/snapshot.c (NSError
+ * Task 046: libsystem_kernel/src/snapshot.c gained debug hooks (NSError
  * hook with backtrace, NSException hook, IOSWINE_OBJC_TRACE method
  * tracer, IOSWINE_DUMP_GOT). Afterwards tests/host/snapshot_test.c
  * failed because the hooks logged during a plain run. The fix: the new
@@ -9,7 +9,7 @@
  * are set.
  *
  * This test drives the REAL snapshot.c (SNAPSHOT_HOST_TEST) through
- * snapshot_init() only, with a small mock, and asserts the silence
+ * snapshot_init() only, with a small mock, and asserts the 046
  * property directly:
  *   A. With every debug env var unset, snapshot_init() logs nothing.
  *   B. With IOSWINE_NSERROR_TRACE=1 the hook install path runs and
@@ -28,7 +28,7 @@
  *
  * This test does not duplicate snapshot_test.c (which covers the pump,
  * window selection and PNG logic with its full mock). It covers only
- * the silence property, which snapshot_test.c does not assert.
+ * the 046 silence property, which snapshot_test.c does not assert.
  *
  * Plain cc + ASan/UBSan on a Linux host. No device, no Apple code.
  */

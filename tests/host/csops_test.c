@@ -1,6 +1,6 @@
-/* csops_test.c: host test for csops.
+/* csops_test.c: host test for the task 009 S6 lane (csops).
  *
- * What it covers:
+ * Cases covered:
  *   1. Happy path, XML entitlements (CD 0x20500, SHA-256, slot 5
  *      XML plist, CMS slot); parse, plist lookup, STATUS flags,
  *      team id, identifier, cdhash against a host-computed value.
@@ -42,7 +42,7 @@
  * CD builder (hashlib.sha256):
  *   5d2e10a8883e6c1fd4879baa051c791b15cadf1c5ee9ea6659e85c0ab4779f0c
  *
- * Build:
+ * Build (run from ~/workspace/ioswine/daemons):
  *
  *   Plain:
  *     cc -std=c99 -Wall -Wextra -Werror -O1 -I tests/host/host-shim \
@@ -1493,7 +1493,7 @@ static void scen_15_fuzz(void) {
 /* ------------------------------------------------------------------ */
 
 int main(void) {
-    printf("csops_test: host test\n");
+    printf("csops_test: task 009 S6 lane host test\n");
     if (build_fixtures() != 0) {
         printf("fixture build failed\n");
         return 1;

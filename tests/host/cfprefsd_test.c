@@ -1,12 +1,12 @@
-/* cfprefsd_test.c: host test for the fake cfprefsd.
+/* cfprefsd_test.c: host test for the fake cfprefsd (task 009, S1).
  *
  * Drives cfprefsd_process_msg directly with hand-built Mach
  * messages (header + XPC body from xw_builder) and checks every
- * reply with xw_reader, per the harness rules. The
+ * reply with xw_reader, per the service contract harness rules. The
  * domain plists live in a temp dir under /tmp (mkdtemp), used as
  * HOME, and are removed at the end.
  *
- * Scenarios:
+ * Scenarios (the preferences protocol, plus the extras noted there):
  *   1. init: both service names registered, idempotent second call.
  *   2. T1 op 1 set, verbatim DEF CON sample (pre-created empty
  *      plist, O_RDWR access-token fd).
@@ -45,21 +45,21 @@
  * a reply {"error": 0} with msgh_id 0x20000000 in the same buffer.
  * Any other msgh_id returns MACH_SEND_INVALID_DEST.
  *
- * container: the test links the real container.c and sets the
- * home with container_set_home(). container.c needs lsk_getuid
+ * container: the test links the real container.c (S5) and supplies
+ * CFFIXED_USER_HOME as a guest launch would. container.c needs lsk_getuid
  * (asm symbol _getuid on target); the host stub below returns 501.
  *
- * File I/O: cfprefsd.c calls the plain Darwin names (openat, read,
- * write, close, renameat, fcntl) with Darwin flag values. On host
- * those calls are redirected to the cfp_host_* translators below,
- * which translate the Darwin flags to Linux flags and call libc.
- * The redirection MUST apply to cfprefsd.c only: the test file
- * itself calls libc open/fcntl, so cfprefsd.c is compiled to an
- * object file on its own first, with the -D flags, and linked in.
+ * File I/O: the service uses raw Linux file syscalls. host-shim/linux.h
+ * maps their arm64 numbers to host calls. The old -DCFP_CLOSE override
+ * in host_tests.sh is a trap for regression to the guest close path.
  *
- * Build: The target linux.h
+ * Build (run from ~/workspace/ioswine/daemons). The target linux.h
  * is aarch64-only, so the build needs the host shim first on the
- * -I path (tests/host/host-shim/linux.h).
+ * -I path (tests/host/host-shim/linux.h). (An earlier revision
+ * staged svchost.c from a scratch copy because a tree linux.h sat
+ * in src/ and shadowed the shim for quote-includes; that copy was
+ * removed 2026-11-12 and svchost.c now compiles from src/
+ * directly.)
  *
  *   Plain:
  *     cc -std=c99 -Wall -Wextra -Werror -O1 -I tests/host/host-shim \
@@ -96,10 +96,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <errno.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <pthread.h>
+#include <sys/wait.h>
 #include <limits.h>
 #include "xpcwire.h"
 #include "bsxpc.h"
@@ -128,6 +131,10 @@
 /* ------------------------------------------------------------------ */
 
 int g_ipc_trace = 0;
+
+/* Boundary to the separately tested immutable LaunchServices bundle record. */
+static const char *test_bundle_id;
+const char *lsd_main_bundle_id(void) { return test_bundle_id; }
 
 const char *lsk_getenv(const char *name) {
     return getenv(name);
@@ -242,10 +249,9 @@ int ipc_msg(void *msg, uint64_t option, uint32_t send_size,
 }
 
 /* ------------------------------------------------------------------ */
-/* container: the test links the real container.c. It needs
+/* container (S5): the test links the real container.c. It needs
  * lsk_getuid (bsd.c provides it as asm symbol _getuid on target);
- * the host stub below returns the mobile uid. The test sets the
- * home with container_set_home() in main. */
+ * the host stub below returns the mobile uid. */
 uint32_t _getuid(void) {
     return 501;
 }
@@ -273,8 +279,9 @@ static int join3(char *out, size_t cap, const char *a, const char *b,
 }
 
 /* ------------------------------------------------------------------ */
-/* cfp_host_* file translators (Darwin flags in, libc out).             */
-/* See the file header: these are the -D targets for cfprefsd.c.       */
+/* The previous backend entered these guest file APIs. They are kept
+ * as link targets for the baseline regression; guest close takes the
+ * knote lock even for a plain fd. */
 /* ------------------------------------------------------------------ */
 
 #define DARWIN_O_RDONLY    0
@@ -316,7 +323,14 @@ long cfp_host_write(int fd, const void *buf, unsigned long count) {
     return (long)write(fd, buf, (size_t)count);
 }
 
+static pthread_mutex_t guest_fd_lock = PTHREAD_MUTEX_INITIALIZER;
+static int guest_close_blocked;
+
 int cfp_host_close(int fd) {
+    /* Avoid hanging the baseline: report the conflicting acquisition. */
+    int rc = pthread_mutex_trylock(&guest_fd_lock);
+    if (rc != 0) guest_close_blocked++;
+    else pthread_mutex_unlock(&guest_fd_lock);
     return close(fd);
 }
 
@@ -608,8 +622,7 @@ static int build_no_op_msg(uint8_t *body, uint32_t cap,
     return XW_OK;
 }
 
-/* Build the exact 11-message batch from the Aidoku device log
- * (measured 2026-11-15). */
+/* Build the exact 11-message batch from the November 15 Aidoku device log. */
 static int build_aidoku_batch_msg(uint8_t *body, uint32_t cap, uint32_t *out_len) {
     xw_builder b;
     int r = xw_builder_init(&b, body, cap);
@@ -887,6 +900,259 @@ static void scen_1_init(void) {
     CHECK(svchost_lookup_port(CFP_SVC_AGENT) == g_agent_port);
     CHECK(svchost_lookup_port(CFP_SVC_DAEMON) == g_daemon_port);
     SCEN_END(1);
+}
+
+/* Mirror the two lock owners: Mach service delivery owns IPC and a concurrent
+ * EVFILT_MACHPORT registration owns kqueue before requesting IPC. The real
+ * daemon handles a bulk read while the second thread holds the guest fd lock.
+ * The guest-close probe records an inversion instead of deadlocking the test. */
+static pthread_mutex_t test_ipc_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_barrier_t locks_owned;
+
+static void *register_machport(void *unused) {
+    (void)unused;
+    pthread_mutex_lock(&guest_fd_lock);
+    pthread_barrier_wait(&locks_owned);
+    pthread_mutex_lock(&test_ipc_lock);
+    pthread_mutex_unlock(&test_ipc_lock);
+    pthread_mutex_unlock(&guest_fd_lock);
+    return NULL;
+}
+
+static void test_private_bulk_read(void) {
+    uint8_t body[4096], reply[SVCHOST_MAX_REPLY];
+    uint32_t len = 0, n = 0;
+    pthread_t reader;
+    CHECK_RC(build_aidoku_batch_msg(body, sizeof(body), &len));
+    if (pthread_barrier_init(&locks_owned, NULL, 2) != 0) {
+        CHECK(0);
+        return;
+    }
+    pthread_mutex_lock(&test_ipc_lock);
+    int rc = pthread_create(&reader, NULL, register_machport, NULL);
+    CHECK(rc == 0);
+    if (rc == 0) {
+        pthread_barrier_wait(&locks_owned);
+        CHECK(deliver(g_agent_port, TEST_REPLY_PORT, body, len, 0, 0, reply, sizeof(reply), &n) == 1);
+        CHECK(guest_close_blocked == 0);
+        xw_envelope env;
+        xw_reader rd;
+        xw_value replies;
+        CHECK(parse_reply(reply, n, &env, &rd) == XW_OK);
+        CHECK(xw_dict_find(&rd, CFP_KEY_MESSAGES, &replies) == XW_OK);
+    }
+    pthread_mutex_unlock(&test_ipc_lock);
+    if (rc == 0) pthread_join(reader, NULL);
+    pthread_barrier_destroy(&locks_owned);
+}
+
+static void test_wire_set_types(void) {
+    const char *domain = "com.example.typed";
+    char path[PATH_MAX];
+    prefs_path(path, sizeof(path), "com.example.typed.plist");
+    uint8_t body[512], reply[1024], plist[64];
+    uint32_t len = 0, n = 0;
+    xw_builder w;
+    CHECK_RC(xw_builder_init(&w, body, sizeof(body)));
+    CHECK_RC(xw_dict_begin(&w));
+    CHECK_RC(xw_dict_add_int64(&w, CFP_KEY_OPERATION, CFP_OP_SET));
+    CHECK_RC(xw_dict_add_string(&w, CFP_KEY_DOMAIN, domain));
+    CHECK_RC(xw_dict_add_string(&w, CFP_KEY_KEY, "mode"));
+    CHECK_RC(xw_dict_add_string(&w, CFP_KEY_VALUE, "queue"));
+    CHECK_RC(xw_dict_end(&w));
+    CHECK(deliver(g_agent_port, TEST_REPLY_PORT, body, xw_builder_len(&w), 0, 0, reply, sizeof(reply), &n) == 1);
+    bp_value *root = NULL;
+    CHECK(parse_plist_file(path, &root) == 0);
+    if (root) check_string_value(root, "mode", "queue");
+    if (!root) CHECK(make_empty_file(path) == 0);
+
+    /* Use an authorized fd for the existing file: the decoded value must
+     * round-trip as a real number/Bool rather than an NSData holding bytes. */
+    const bp_value values[] = {{.type = BP_REAL, .d = 1.0}, {.type = BP_BOOL, .b = 1}};
+    for (unsigned i = 0; i < 2; i++) {
+        uint32_t plist_len = 0;
+        int fd = open(path, O_RDWR);
+        CHECK(fd >= 0);
+        if (fd < 0) break;
+        CHECK_RC(bp_write(&values[i], plist, sizeof(plist), &plist_len));
+        CHECK_RC(build_set_msg(body, sizeof(body), domain, "typed", plist, plist_len, 0, 1, fd, &len));
+        CHECK(deliver(g_agent_port, TEST_REPLY_PORT, body, len, 1, fd, reply, sizeof(reply), &n) == 1);
+        close(fd);
+        CHECK(reply_is_empty_dict(reply, n));
+        CHECK(parse_plist_file(path, &root) == 0);
+        const bp_value *v = bp_dict_get(root, "typed");
+        CHECK(v && v->type == values[i].type);
+        if (v) CHECK(i ? v->b == 1 : v->d == 1.0);
+        if (i == 1 && root) check_string_value(root, "mode", "queue");
+    }
+    int fd = open(path, O_RDWR);
+    CHECK(fd >= 0);
+    if (fd >= 0) {
+        CHECK_RC(build_set_msg(body, sizeof(body), domain, "typed", (const uint8_t *)"bplist00", 8,
+                               0, 1, fd, &len));
+        CHECK(deliver(g_agent_port, TEST_REPLY_PORT, body, len, 1, fd, reply, sizeof(reply), &n) == 1);
+        int64_t error = 0;
+        CHECK(reply_error_code(reply, n, &error) == 0 && error == SVCHOST_ERR_BAD_MESSAGE);
+        close(fd);
+        CHECK(parse_plist_file(path, &root) == 0);
+        const bp_value *v = bp_dict_get(root, "typed");
+        CHECK(v && v->type == BP_BOOL && v->b == 1);
+    }
+    unlink(path);
+}
+
+#define OWNER_DOMAIN "org.example.Settings"
+
+typedef struct {
+    const char *domain, *user, *host_id;
+    int current_app, by_host, managed, token_fd;
+} test_write_scope;
+
+static int write_switch(test_write_scope s, int on) {
+    uint8_t body[1024], reply[1024];
+    uint32_t size = 0;
+    xw_builder b;
+    CHECK_RC(xw_builder_init(&b, body, sizeof(body)));
+    CHECK_RC(xw_dict_begin(&b));
+    CHECK_RC(xw_dict_add_int64(&b, CFP_KEY_OPERATION, CFP_OP_SET));
+    CHECK_RC(xw_dict_add_string(&b, CFP_KEY_DOMAIN, s.domain));
+    if (s.user) CHECK_RC(xw_dict_add_string(&b, CFP_KEY_USER, s.user));
+    if (s.host_id) CHECK_RC(xw_dict_add_string(&b, CFP_KEY_HOST_BUNDLE_ID, s.host_id));
+    if (s.current_app >= 0) CHECK_RC(xw_dict_add_bool(&b, CFP_KEY_CURRENT_APP_DOMAIN, s.current_app));
+    if (s.by_host) CHECK_RC(xw_dict_add_bool(&b, CFP_KEY_BY_HOST, 1));
+    if (s.managed) CHECK_RC(xw_dict_add_bool(&b, CFP_KEY_IS_MANAGED, 1));
+    if (s.token_fd >= 0) CHECK_RC(xw_dict_add_fd(&b, CFP_KEY_ACCESS_TOKEN, s.token_fd, MACH_MSG_TYPE_COPY_SEND));
+    CHECK_RC(xw_dict_add_bool(&b, CFP_KEY_VALUE, on));
+    CHECK_RC(xw_dict_add_string(&b, CFP_KEY_KEY, "showFiles"));
+    CHECK_RC(xw_dict_end(&b));
+    CHECK(deliver(g_agent_port, TEST_REPLY_PORT, body, xw_builder_len(&b), s.token_fd >= 0,
+                  s.token_fd, reply, sizeof(reply), &size) == 1);
+    if (reply_is_empty_dict(reply, size)) return 0;
+    int64_t err = -1;
+    CHECK_RC(reply_error_code(reply, size, &err));
+    return (int)err;
+}
+
+/* This mode is entered via exec: no cached plist, daemon or shmem state. */
+static int check_relaunched_value(int expected) {
+    uint8_t msg[512], reply[SVCHOST_MAX_REPLY];
+    uint32_t len = 0, n = 0;
+    test_bundle_id = OWNER_DOMAIN;
+    scen_1_init();
+    CHECK_RC(build_read_msg(msg, sizeof(msg), OWNER_DOMAIN, 1, 0, 0, OWNER_DOMAIN, &len));
+    CHECK(deliver(g_agent_port, TEST_REPLY_PORT, msg, len, 0, 0, reply, sizeof(reply), &n) == 1);
+    xw_reader rd;
+    xw_envelope env;
+    xw_value payload;
+    if (parse_reply(reply, n, &env, &rd) != XW_OK ||
+        xw_dict_find(&rd, CFP_KEY_PLIST_DATA, &payload) != XW_OK || payload.type != XW_TYPE_DATA) return 1;
+    bp_arena arena;
+    bp_value *root = NULL;
+    bp_arena_init(&arena, g_plist_arena_buf, sizeof(g_plist_arena_buf));
+    CHECK_RC(bp_parse(payload.ptr, payload.len, &arena, &root));
+    const bp_value *value = bp_dict_get(root, "showFiles");
+    CHECK(value && value->type == BP_BOOL && value->b == expected);
+    if (root) check_string_value(root, "mode", "queue");
+    char shm[128];
+    if (join2(shm, sizeof(shm), CFP_DEV_SHM_DIR, cfprefsd_shm_name()) == 0) unlink(shm);
+    return !!g_failures;
+}
+
+static void test_owner_domain(void) {
+    char path[PATH_MAX], byhost[PATH_MAX], foreign[PATH_MAX], tmp[PATH_MAX];
+    prefs_path(path, sizeof(path), OWNER_DOMAIN ".plist");
+    byhost_path(byhost, sizeof(byhost), OWNER_DOMAIN "." CFP_HOST_ID ".plist");
+    prefs_path(foreign, sizeof(foreign), "org.example.Other.plist");
+    prefs_path(tmp, sizeof(tmp), OWNER_DOMAIN ".plist.cfptmp");
+    CHECK(make_empty_file(foreign) == 0 && make_empty_file(byhost) == 0);
+    test_bundle_id = OWNER_DOMAIN;
+    const test_write_scope owner = {OWNER_DOMAIN, CFP_USER_CURRENT, OWNER_DOMAIN, 1, 0, 0, -1};
+
+    /* A previously written, typed application plist, like io-final's first write. */
+    uint8_t arena_buf[512], serialized[256];
+    bp_arena arena;
+    bp_arena_init(&arena, arena_buf, sizeof(arena_buf));
+    bp_value *d = bp_new(&arena, BP_DICT);
+    uint32_t n = 0;
+    CHECK_RC(bp_dict_set(&arena, d, "mode", bp_new_string(&arena, "queue")));
+    CHECK_RC(bp_write(d, serialized, sizeof(serialized), &n));
+    int seed = open(path, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    CHECK(seed >= 0 && write(seed, serialized, n) == n);
+    if (seed >= 0) close(seed);
+    /* A stale temporary name must never cause an unrelated inode to be truncated. */
+    CHECK(link(foreign, tmp) == 0);
+    for (int on = 1; on >= 0; on--) {
+        CHECK(write_switch(owner, on) == 0);
+        pid_t child = fork();
+        if (child == 0) {
+            execl("/proc/self/exe", "cfprefsd_test", "--read-owner", on ? "1" : "0", (char *)NULL);
+            _exit(127);
+        }
+        int status = 0;
+        CHECK(child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    }
+    struct stat st;
+    CHECK(stat(foreign, &st) == 0 && st.st_size == 0);
+    size_t before_len, after_len;
+    uint8_t *before = read_file(path, &before_len);
+    test_write_scope others[] = {
+        {"org.example.Other", CFP_USER_CURRENT, OWNER_DOMAIN, 1, 0, 0, -1},
+        {"org.example.Other", CFP_USER_CURRENT, "org.example.Other", 1, 0, 0, -1},
+        {OWNER_DOMAIN, CFP_USER_CURRENT, "org.example.Other", 1, 0, 0, -1},
+        {OWNER_DOMAIN, CFP_USER_ANY, OWNER_DOMAIN, 1, 0, 0, -1},
+        {OWNER_DOMAIN, NULL, OWNER_DOMAIN, 1, 0, 0, -1},
+        {OWNER_DOMAIN, CFP_USER_CURRENT, OWNER_DOMAIN, -1, 0, 0, -1},
+        {OWNER_DOMAIN, CFP_USER_CURRENT, OWNER_DOMAIN, 0, 0, 0, -1},
+        {OWNER_DOMAIN, CFP_USER_CURRENT, OWNER_DOMAIN, 1, 1, 0, -1},
+        {OWNER_DOMAIN, CFP_USER_CURRENT, OWNER_DOMAIN, 1, 0, 1, -1},
+    };
+    for (unsigned i = 0; i < sizeof(others) / sizeof(*others); i++)
+        CHECK(write_switch(others[i], 1) == SVCHOST_ERR_BAD_MESSAGE);
+    test_bundle_id = NULL;
+    CHECK(write_switch(owner, 1) == SVCHOST_ERR_BAD_MESSAGE);
+    test_bundle_id = "org.example.Other";
+    CHECK(write_switch(owner, 1) == SVCHOST_ERR_BAD_MESSAGE);
+    test_bundle_id = OWNER_DOMAIN;
+    test_write_scope bad = owner;
+    bad.token_fd = open(path, O_RDONLY);
+    CHECK(bad.token_fd >= 0 && write_switch(bad, 1) == SVCHOST_ERR_BAD_MESSAGE);
+    if (bad.token_fd >= 0) close(bad.token_fd);
+    bad.token_fd = open(foreign, O_RDWR);
+    CHECK(bad.token_fd >= 0 && write_switch(bad, 1) == SVCHOST_ERR_BAD_MESSAGE);
+    if (bad.token_fd >= 0) close(bad.token_fd);
+    uint8_t *after = read_file(path, &after_len);
+    CHECK(before && after && before_len == after_len && memcmp(before, after, before_len) == 0);
+    free(before); free(after);
+    char aliased_home[PATH_MAX];
+    CHECK(join2(aliased_home, sizeof(aliased_home), g_test_home, "/.") == 0);
+    CHECK_RC(container_set_home(aliased_home));
+    test_write_scope suite = others[0];
+    suite.token_fd = open(foreign, O_RDWR);
+    CHECK(suite.token_fd >= 0 && write_switch(suite, 1) == 0);
+    if (suite.token_fd >= 0) close(suite.token_fd);
+    CHECK_RC(container_set_home(g_test_home));
+    CHECK(stat(foreign, &st) == 0 && st.st_size > 0);
+    CHECK(stat(byhost, &st) == 0 && st.st_size == 0);
+    unlink(path);
+    CHECK(symlink(foreign, path) == 0);
+    CHECK(write_switch(owner, 1) == SVCHOST_ERR_BAD_MESSAGE);
+    CHECK(lstat(path, &st) == 0 && S_ISLNK(st.st_mode));
+    unlink(path);
+    unlink(foreign);
+    unlink(byhost);
+    unlink(tmp);
+
+    /* Do not follow a Preferences-directory link into a different home. */
+    char saved[PATH_MAX], library[PATH_MAX];
+    CHECK(join2(saved, sizeof(saved), g_test_home, "/saved-prefs") == 0);
+    CHECK(join2(library, sizeof(library), g_test_home, "/Library") == 0);
+    if (rename(g_prefs_dir, saved) == 0) {
+        CHECK(symlink(library, g_prefs_dir) == 0);
+        CHECK(write_switch(owner, 1) == SVCHOST_ERR_BAD_MESSAGE);
+        unlink(g_prefs_dir);
+        CHECK(rename(saved, g_prefs_dir) == 0);
+    } else CHECK(0);
+    test_bundle_id = NULL;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1706,6 +1972,83 @@ static void scen_16_aidoku_batch_empty(void) {
     SCEN_END(16);
 }
 
+/* Decode the same 11-source launch reply used by Aidoku, with the production
+ * Mach message budget. Only index 3 is the ordinary current-user UIKit suite. */
+static void check_clock_batch(int expected, int has_other) {
+    uint8_t body[4096], reply[SVCHOST_MAX_REPLY];
+    uint32_t len = 0, size = 0, count = 0;
+    CHECK_RC(build_aidoku_batch_msg(body, sizeof(body), &len));
+    CHECK(deliver(g_agent_port, TEST_REPLY_PORT, body, len, 0, 0, reply, sizeof(reply), &size) == 1);
+    xw_envelope env;
+    xw_reader rd;
+    xw_value arr;
+    CHECK_RC(parse_reply(reply, size, &env, &rd));
+    if (xw_dict_find(&rd, CFP_KEY_MESSAGES, &arr) != XW_OK) { CHECK(0); return; }
+    CHECK_RC(xw_array_len_v(&arr, &count));
+    CHECK(count == 11);
+    for (uint32_t i = 0; i < count; i++) {
+        xw_value item, payload;
+        CHECK_RC(xw_array_at_v(&arr, i, &item));
+        if (i == 2 || i == 4 || i == 8 || i == 10) {
+            CHECK(item.type == XW_TYPE_NULL);
+            continue;
+        }
+        CHECK(item.type == XW_TYPE_DICTIONARY);
+        int found = xw_dict_find_v(&item, CFP_KEY_PLIST_DATA, &payload);
+        if (i != 3 || (expected < 0 && !has_other)) {
+            CHECK(found == XW_ERR_NOT_FOUND);
+            continue;
+        }
+        if (found != XW_OK || payload.type != XW_TYPE_DATA) { CHECK(0); continue; }
+        bp_arena arena;
+        bp_value *root = NULL;
+        bp_arena_init(&arena, g_plist_arena_buf, sizeof(g_plist_arena_buf));
+        CHECK_RC(bp_parse(payload.ptr, payload.len, &arena, &root));
+        const bp_value *v = bp_dict_get(root, "UpdateCycleEnabled");
+        CHECK(expected < 0 ? !v : (v && v->type == BP_BOOL && v->b == expected));
+        if (has_other) check_string_value(root, "AnotherKey", "preserved");
+    }
+}
+
+static void test_clock_at_first_read(void) {
+    char path[PATH_MAX];
+    prefs_path(path, sizeof(path), "com.apple.UIKit.plist");
+    CHECK(setenv("IOSWINE_SNAPSHOT", "1", 1) == 0);
+    check_clock_batch(0, 0);
+    CHECK(access(path, F_OK) == -1 && errno == ENOENT);
+    CHECK(setenv("IOSWINE_NO_CADISPLAYLINK", "1", 1) == 0);
+    check_clock_batch(-1, 0);
+    unsetenv("IOSWINE_NO_CADISPLAYLINK");
+    unsetenv("IOSWINE_SNAPSHOT");
+    CHECK(setenv("IOSWINE_CARENDER", "1", 1) == 0);
+    for (int explicit = -1; explicit <= 1; explicit++) {
+        bp_arena arena;
+        bp_arena_init(&arena, g_plist_arena_buf, sizeof(g_plist_arena_buf));
+        bp_value *root = bp_new(&arena, BP_DICT);
+        CHECK_RC(bp_dict_set(&arena, root, "AnotherKey", bp_new_string(&arena, "preserved")));
+        if (explicit >= 0) CHECK_RC(bp_dict_set(&arena, root, "UpdateCycleEnabled", bp_new_bool(&arena, explicit)));
+        uint8_t bytes[256];
+        uint32_t len = 0;
+        CHECK_RC(bp_write(root, bytes, sizeof(bytes), &len));
+        FILE *f = fopen(path, "wb");
+        CHECK(f != NULL);
+        if (!f) break;
+        CHECK(fwrite(bytes, 1, len, f) == len);
+        CHECK(fclose(f) == 0);
+        check_clock_batch(explicit > 0, 1);
+        size_t disk_len = 0;
+        uint8_t *disk = read_file(path, &disk_len);
+        CHECK(disk && disk_len == len && !memcmp(disk, bytes, len));
+        free(disk);
+    }
+    unlink(path);
+    unsetenv("IOSWINE_CARENDER");
+    CHECK(setenv("IOSWINE_CA_LAYERS", "1", 1) == 0);
+    check_clock_batch(0, 0);
+    CHECK(access(path, F_OK) == -1 && errno == ENOENT);
+    unsetenv("IOSWINE_CA_LAYERS");
+}
+
 /* ------------------------------------------------------------------ */
 /* Scenario 17: Aidoku Op 5 batch with existing plist data.           */
 /* ------------------------------------------------------------------ */
@@ -2121,8 +2464,183 @@ static void scen_20_shmem_cache_and_bump(void) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Scenario 21: Batch cache invalidation on write & external change.  */
+/* ------------------------------------------------------------------ */
+
+static void scen_21_batch_cache_coherence(void) {
+    uint8_t body[4096], reply[SVCHOST_MAX_REPLY];
+    uint32_t body_len = 0, reply_size = 0;
+    char path[PATH_MAX];
+    const char *dom = "com.example.batchcoh";
+    xw_builder b;
+    int r;
+
+    SCEN_BEGIN(21, "Batch read-cache invalidation on write + external change");
+    prefs_path(path, sizeof(path), "com.example.batchcoh.plist");
+    unlink(path);
+
+    /* Single Op 5 batch: [0] read absent domain, [1] set key (first write),
+     * [2] read same domain -> must see newly written data, not cached miss. */
+    r = xw_builder_init(&b, body, sizeof(body));
+    if (r == XW_OK) r = xw_dict_begin(&b);
+    if (r == XW_OK) r = xw_dict_add_int64(&b, CFP_KEY_OPERATION, CFP_OP_MULTI);
+    if (r == XW_OK) r = xw_dict_add_array_begin(&b, CFP_KEY_MESSAGES);
+    /* [0] read */
+    if (r == XW_OK) r = xw_dict_begin(&b);
+    if (r == XW_OK) r = xw_dict_add_int64(&b, CFP_KEY_OPERATION, CFP_OP_READ);
+    if (r == XW_OK) r = xw_dict_add_string(&b, CFP_KEY_DOMAIN, dom);
+    if (r == XW_OK) r = xw_dict_end(&b);
+    /* [1] set */
+    if (r == XW_OK) r = xw_dict_begin(&b);
+    if (r == XW_OK) r = xw_dict_add_int64(&b, CFP_KEY_OPERATION, CFP_OP_SET);
+    if (r == XW_OK) r = xw_dict_add_string(&b, CFP_KEY_DOMAIN, dom);
+    if (r == XW_OK) r = xw_dict_add_string(&b, CFP_KEY_KEY, "k");
+    if (r == XW_OK) r = xw_dict_add_string(&b, CFP_KEY_VALUE, "v1");
+    if (r == XW_OK) r = xw_dict_end(&b);
+    /* [2] read */
+    if (r == XW_OK) r = xw_dict_begin(&b);
+    if (r == XW_OK) r = xw_dict_add_int64(&b, CFP_KEY_OPERATION, CFP_OP_READ);
+    if (r == XW_OK) r = xw_dict_add_string(&b, CFP_KEY_DOMAIN, dom);
+    if (r == XW_OK) r = xw_dict_end(&b);
+    if (r == XW_OK) r = xw_array_end(&b);
+    if (r == XW_OK) r = xw_dict_end(&b);
+    CHECK(r == XW_OK);
+    body_len = xw_builder_len(&b);
+
+    CHECK(deliver(g_agent_port, TEST_REPLY_PORT, body, body_len,
+                  0, 0, reply, sizeof(reply), &reply_size) == 1);
+    {
+        xw_envelope env;
+        xw_reader rd;
+        xw_value arr, e0, e2, pv;
+        CHECK(parse_reply(reply, reply_size, &env, &rd) == XW_OK);
+        CHECK(xw_dict_find(&rd, CFP_KEY_MESSAGES, &arr) == XW_OK);
+        CHECK(xw_array_at_v(&arr, 0, &e0) == XW_OK);
+        CHECK(xw_dict_find_v(&e0, CFP_KEY_PLIST_DATA, &pv) != XW_OK);
+        CHECK(xw_array_at_v(&arr, 2, &e2) == XW_OK);
+        CHECK(xw_dict_find_v(&e2, CFP_KEY_PLIST_DATA, &pv) == XW_OK);
+    }
+
+    /* External unlink between calls must be immediately visible. */
+    unlink(path);
+    CHECK_RC(build_read_msg(body, sizeof(body), dom, 0, 0, 0, NULL, &body_len));
+    CHECK(deliver(g_agent_port, TEST_REPLY_PORT, body, body_len,
+                  0, 0, reply, sizeof(reply), &reply_size) == 1);
+    {
+        xw_envelope env;
+        xw_reader rd;
+        xw_value pv;
+        CHECK(parse_reply(reply, reply_size, &env, &rd) == XW_OK);
+        CHECK(xw_dict_find(&rd, CFP_KEY_PLIST_DATA, &pv) != XW_OK);
+    }
+
+    SCEN_END(21);
+}
+
+/* ------------------------------------------------------------------ */
 /* Cleanup and main.                                                   */
 /* ------------------------------------------------------------------ */
+
+static void test_native_multikey(void) {
+    char path[PATH_MAX];
+    prefs_path(path, sizeof(path), "example.consent.plist");
+    uint8_t body[1024], reply[SVCHOST_MAX_REPLY];
+    for (unsigned step = 0; step < 4; step++) {
+        /* First write creates the suite; later writes use its actual token. */
+        int fd = step ? open(path, O_RDWR) : -1;
+        if (step) CHECK(fd >= 0);
+        xw_builder b;
+        CHECK_RC(xw_builder_init(&b, body, sizeof(body)));
+        CHECK_RC(xw_dict_begin(&b));
+        if (step) CHECK_RC(xw_dict_add_fd(&b, CFP_KEY_ACCESS_TOKEN, fd, MACH_MSG_TYPE_COPY_SEND));
+        if (step == 1) {
+            CHECK_RC(xw_dict_add_int64(&b, CFP_KEY_OPERATION, CFP_OP_MULTI));
+            CHECK_RC(xw_dict_add_array_begin(&b, CFP_KEY_MESSAGES));
+            CHECK_RC(xw_dict_begin(&b));
+        }
+        CHECK_RC(xw_dict_add_int64(&b, CFP_KEY_OPERATION, CFP_OP_SET));
+        CHECK_RC(xw_dict_add_string(&b, CFP_KEY_DOMAIN, "example.consent"));
+        if (step < 3) {
+            CHECK_RC(xw_dict_add_bool(&b, "MultiKeySet", 1));
+            CHECK_RC(xw_dict_add_dict_begin(&b, CFP_KEY_VALUE));
+            CHECK_RC(xw_dict_add_bool(&b, "saved", step != 0));
+            if (!step) CHECK_RC(xw_dict_add_string(&b, "obsolete", "remove me"));
+            else CHECK_RC(xw_dict_add_null(&b, "obsolete"));
+            if (step == 2) {
+                CHECK_RC(xw_dict_add_bool(&b, "would-change", 1));
+                CHECK_RC(xw_dict_add_uuid(&b, "unsupported", (const uint8_t[16]){1}));
+            }
+            CHECK_RC(xw_dict_end(&b));
+        } else {
+            CHECK_RC(xw_dict_add_string(&b, CFP_KEY_KEY, "saved"));
+            CHECK_RC(xw_dict_add_null(&b, CFP_KEY_VALUE));
+        }
+        if (step == 1) { CHECK_RC(xw_dict_end(&b)); CHECK_RC(xw_array_end(&b)); }
+        CHECK_RC(xw_dict_end(&b));
+        uint32_t size = 0;
+        CHECK(deliver(g_agent_port, TEST_REPLY_PORT, body, xw_builder_len(&b), step != 0, fd,
+                      reply, sizeof(reply), &size) == 1);
+        if (fd >= 0) close(fd);
+        int64_t error;
+        int is_error = reply_error_code(reply, size, &error) == XW_OK;
+        CHECK(is_error == (step == 2));
+        bp_value *root = NULL;
+        CHECK(parse_plist_file(path, &root) == 0);
+        bp_value *saved = bp_dict_get(root, "saved");
+        if (step < 3) CHECK(saved && saved->type == BP_BOOL && saved->b == (step != 0));
+        else CHECK(!saved);
+        CHECK((bp_dict_get(root, "obsolete") != NULL) == (step == 0));
+        CHECK(!bp_dict_get(root, "would-change"));
+    }
+    unlink(path);
+}
+
+static void test_domain_size_boundary(void) {
+    char path[PATH_MAX];
+    prefs_path(path, sizeof(path), "example.large.plist");
+    uint8_t *serialized = malloc(CFP_MAX_PLIST_BYTES + 512u);
+    uint8_t *reply = malloc(CFP_MAX_PLIST_BYTES + 512u);
+    uint8_t *bytes = calloc(CFP_MAX_PLIST_BYTES, 1);
+    CHECK(serialized && reply && bytes);
+    if (!serialized || !reply || !bytes) goto out;
+    bp_value data = {.type = BP_DATA, .key = "saved", .len = CFP_MAX_PLIST_BYTES - 256, .s = bytes};
+    bp_value dict = {.type = BP_DICT, .child = &data};
+    uint32_t len = 0;
+    CHECK_RC(bp_write(&dict, serialized, CFP_MAX_PLIST_BYTES, &len));
+    data.len += CFP_MAX_PLIST_BYTES - len;
+    CHECK_RC(bp_write(&dict, serialized, CFP_MAX_PLIST_BYTES, &len));
+    CHECK(len == CFP_MAX_PLIST_BYTES);
+    int fd = open(path, O_CREAT | O_TRUNC | O_RDWR, 0600);
+    CHECK(fd >= 0);
+    if (fd < 0) goto out;
+    CHECK(write(fd, serialized, len) == len);
+    uint8_t body[512];
+    uint32_t size, msg_len;
+    CHECK_RC(build_read_msg(body, sizeof(body), "example.large", 0, 0, 0, NULL, &msg_len));
+    xw_reader rd;
+    xw_envelope env;
+    xw_value value;
+    CHECK(deliver(g_agent_port, TEST_REPLY_PORT, body, msg_len, 0, 0, reply,
+                  CFP_MAX_PLIST_BYTES + 512u, &size) == 1);
+    CHECK_RC(parse_reply(reply, size, &env, &rd));
+    CHECK(xw_dict_find(&rd, CFP_KEY_PLIST_DATA, &value) == XW_OK && value.ptr &&
+          value.len == len && !memcmp(serialized, value.ptr, len));
+    for (int extra = 0; extra <= 1; extra++) {
+        /* First the production reply limit, then the domain-file limit. */
+        if (extra) CHECK(write(fd, "x", 1) == 1);
+        CHECK(deliver(g_agent_port, TEST_REPLY_PORT, body, msg_len, 0, 0, reply,
+                      SVCHOST_MAX_REPLY, &size) == 1);
+        CHECK_RC(parse_reply(reply, size, &env, &rd));
+        CHECK(xw_dict_find(&rd, "CFPreferencesErrorDescription", &value) == XW_OK);
+        CHECK(xw_dict_find(&rd, CFP_KEY_ERROR, &value) == XW_OK && value.i64 == SVCHOST_ERR_NO_MEMORY);
+    }
+    close(fd);
+    unlink(path);
+out:
+    free(serialized);
+    free(reply);
+    free(bytes);
+}
 
 static void test_cleanup(void) {
     char path[PATH_MAX];
@@ -2184,7 +2702,12 @@ static void test_cleanup(void) {
     }
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc == 3 && strcmp(argv[1], "--read-owner") == 0) return check_relaunched_value(atoi(argv[2]));
+    unsetenv("IOSWINE_SNAPSHOT");
+    unsetenv("IOSWINE_CARENDER");
+    unsetenv("IOSWINE_CA_LAYERS");
+    unsetenv("IOSWINE_NO_CADISPLAYLINK");
     char tmpl[PATH_MAX];
     char home[PATH_MAX];
     char lib[PATH_MAX];
@@ -2200,8 +2723,8 @@ int main(void) {
         return 1;
     }
     snprintf(g_test_home, sizeof(g_test_home), "%s", home);
-    if (container_set_home(g_test_home) != 0) {
-        printf("container_set_home failed\n");
+    if (setenv("CFFIXED_USER_HOME", g_test_home, 1) != 0) {
+        printf("setenv CFFIXED_USER_HOME failed\n");
         return 1;
     }
     if (join3(g_prefs_dir, sizeof(g_prefs_dir), g_test_home,
@@ -2223,6 +2746,10 @@ int main(void) {
         return 1;
     }
     scen_1_init();
+    CHECK(container_home() && strcmp(container_home(), g_test_home) == 0);
+    test_private_bulk_read();
+    test_wire_set_types();
+    test_owner_domain();
     scen_2_set();
     scen_3_first_write();
     scen_4_multi();
@@ -2238,10 +2765,14 @@ int main(void) {
     scen_14_trace();
     scen_15_fuzz();
     scen_16_aidoku_batch_empty();
+    test_clock_at_first_read();
     scen_17_aidoku_batch_with_data();
     scen_18_standalone_read_empty();
     scen_19_standalone_read_data();
     scen_20_shmem_cache_and_bump();
+    scen_21_batch_cache_coherence();
+    test_domain_size_boundary();
+    test_native_multikey();
     test_cleanup();
     printf("TOTAL: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures ? 1 : 0;

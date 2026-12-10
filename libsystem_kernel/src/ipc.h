@@ -127,6 +127,7 @@ typedef int      kern_return_t;
 #define KERN_RIGHT_EXISTS            21
 #define KERN_INVALID_HOST            22
 #define KERN_MEMORY_PRESENT          23
+#define KERN_NOT_SUPPORTED           46
 
 /* mach_msg errors */
 #define MACH_MSG_SUCCESS             0x00000000
@@ -159,6 +160,7 @@ typedef int      kern_return_t;
 /* Notifications */
 #define MACH_NOTIFY_FIRST            0100
 #define MACH_NOTIFY_PORT_DELETED     (MACH_NOTIFY_FIRST + 001)
+#define MACH_NOTIFY_SEND_POSSIBLE    (MACH_NOTIFY_FIRST + 002) /* 0x42 */
 #define MACH_NOTIFY_PORT_DESTROYED   (MACH_NOTIFY_FIRST + 005)
 #define MACH_NOTIFY_NO_SENDERS       (MACH_NOTIFY_FIRST + 006) /* 0x46 */
 #define MACH_NOTIFY_SEND_ONCE        (MACH_NOTIFY_FIRST + 007)
@@ -251,7 +253,10 @@ typedef struct {
 typedef struct {
     uint32_t              flags;
     mach_port_limits_t    mpl;
-    uint64_t              reserved[2];
+    union {
+        uint64_t          reserved[2];
+        mach_port_name_t  service_port_name; /* MPO_CONNECTION_PORT */
+    };
 } mach_port_options_t;
 
 typedef struct {
@@ -294,12 +299,31 @@ typedef struct {
 #define PORT_KOBJECT_IOKIT       8
 #define PORT_KOBJECT_NOTIFYD     9
 #define PORT_KOBJECT_MEM_ENTRY   11
+#define PORT_KOBJECT_SEMAPHORE   14
+#define PORT_KOBJECT_FILEPORT    15
 
 struct ipc_port;
 
 /* IPC Subsystem Interface */
 void ipc_init(void);
+/* Linux child bootstrap: create the pair before fork/spawn. Both fds are
+ * CLOEXEC. Arrange for only the child end to survive its loader exec, close
+ * the other end in each process, then attach independently (after exec in
+ * the child). Attach consumes the supplied fd only on KERN_SUCCESS. Call
+ * without ipc_lock; blocking Mach/kevent receivers are woken automatically. */
+kern_return_t ipc_relay_pair(int fds[2]);
+kern_return_t ipc_relay_parent(int fd, mach_port_t *send);
+kern_return_t ipc_relay_child(int fd, mach_port_t *receive);
+/* Like child attach, on a fresh receive port already owned by libxpc. */
+__attribute__((visibility("hidden"))) kern_return_t ipc_relay_child_listener(int fd, mach_port_t listener);
+/* A MIG/service handler already holding ipc_lock uses this parent variant.
+ * ipc_relay_pair itself never takes ipc_lock. */
+kern_return_t ipc_relay_parent_locked(int fd, mach_port_t *send);
+int ipc_relay_active_locked(void);
 void ipc_set_trace(int trace);
+/* Raw IOKit traps enter outside the MIG dispatcher and share its mutex. */
+__attribute__((visibility("hidden"))) void ipc_lock(void);
+__attribute__((visibility("hidden"))) void ipc_unlock(void);
 
 struct ipc_port *ipc_port_from_name(mach_port_name_t name);
 void ipc_port_retain_send(struct ipc_port *port);
@@ -315,8 +339,32 @@ mach_port_t ipc_mach_reply_port(void);
 mach_port_t ipc_mach_special_reply_port(void);
 mach_port_name_t ipc_svchost_port_create(void);
 mach_port_name_t ipc_iokit_port_create(void);
+/* Under ipc_lock: NULL owner creates a persistent service port; a client
+ * slot receives an opaque object and is cleared only after its last right. */
+mach_port_name_t ipc_iokit_port_create_locked(struct ipc_port **owner);
+struct ipc_port *ipc_iokit_import_object_locked(struct ipc_port **owner);
+void ipc_iokit_retain_object_locked(struct ipc_port *object);
+void ipc_iokit_drop_client_send_locked(mach_port_name_t name);
 
-/* notifyd (S2). The NOTIFYD kobject branch in
+/* IOSurface event operations only; called with ipc_lock held. The wake right
+ * is kernel-held (no new guest name) and cannot resolve to a recycled port.
+ * Preparing a callout reserves a queue credit and the complete message so a
+ * later signal cannot lose a successfully armed notification under pressure. */
+struct ipc_iokit_wake { uint32_t token[2]; };
+struct ipc_kmsg;
+int ipc_iokit_reserve_event_reply_locked(uint32_t size);
+void ipc_iokit_return_event_locked(mach_port_name_t name);
+void ipc_iokit_on_last_right_locked(struct ipc_port *object, void (*cleanup)(struct ipc_port *));
+int ipc_iokit_make_wake_locked(mach_port_name_t receive, struct ipc_iokit_wake *wake);
+int ipc_iokit_wake_live_locked(const struct ipc_iokit_wake *wake);
+struct ipc_port *ipc_iokit_send_object_locked(mach_port_name_t name);
+void ipc_iokit_drop_wake_locked(struct ipc_iokit_wake *wake);
+struct ipc_iokit_callout { uint64_t callback, refcon, block, event, value; };
+int ipc_iokit_prepare_callout_locked(const struct ipc_iokit_wake *wake,
+                                     const struct ipc_iokit_callout *args, struct ipc_kmsg **out);
+void ipc_iokit_finish_callout_locked(const struct ipc_iokit_wake *wake, struct ipc_kmsg *msg, int deliver);
+
+/* notifyd (task 009, S2). The NOTIFYD kobject branch in
  * ipc_send_locked routes messages for the notifyd port to
  * notifyd_process_msg (see notifyd.h). */
 mach_port_name_t ipc_notifyd_port_create(void);
@@ -344,6 +392,8 @@ int ipc_port_allocate(mach_port_t task, int right, mach_port_name_t *name);
 int ipc_port_allocate_name(mach_port_t task, int right, mach_port_name_t name);
 int ipc_port_allocate_full(mach_port_t task, int right, mach_port_t proto, void *qos, mach_port_name_t *name);
 int ipc_port_construct(mach_port_t task, mach_port_options_t *options, uint64_t context, mach_port_name_t *name);
+int ipc_port_is_connection_for_service(mach_port_t task, mach_port_name_t connection,
+                                       mach_port_name_t service, uint64_t *filter_policy);
 int ipc_port_destruct(mach_port_t task, mach_port_name_t name, int delta, uint64_t guard);
 int ipc_port_deallocate(mach_port_t task, mach_port_name_t name);
 int ipc_port_destroy(mach_port_t task, mach_port_name_t name);
@@ -377,21 +427,44 @@ int ipc_mk_timer_cancel(mach_port_name_t name, uint64_t *result_time);
 
 /* Messaging */
 uint32_t ipc_port_peek_size(mach_port_name_t name);
-/* Port set of a port: the name of the port set the named port is
- * a member of, or MACH_PORT_NULL when it is in no set. */
+/* Port set of a port (task 016): the name of the first port set the named
+ * port is a member of, or MACH_PORT_NULL when it is in no set. */
 uint32_t ipc_port_get_pset_name(mach_port_name_t name);
+/* All port sets the port belongs to (XNU allows several; CFRunLoop puts its
+ * wakeup port in every mode's set). Returns the count copied into out. */
+uint32_t ipc_port_get_pset_names(mach_port_name_t name, uint32_t *out, uint32_t max);
+/* Diagnostics (IOSWINE_RN_TRACE): log CFRunLoopWakeUp-shaped sends and the
+ * threads blocked on the destination's port sets. */
+void ipc_set_wake_trace(int on);
 typedef void (*ipc_enqueue_hook_t)(mach_port_name_t name, uint32_t msgh_size);
 void ipc_set_enqueue_hook(ipc_enqueue_hook_t hook);
 
 int ipc_msg(void *msg, uint64_t option, uint32_t send_size, uint32_t rcv_size,
             mach_port_name_t rcv_name, uint32_t timeout, mach_port_name_t notify,
             void *scatter, uint32_t scatter_size);
+int ipc_service_send(mach_msg_header_t *msg, uint32_t size);
 int ipc_msg2(void *data, uint64_t options, uint64_t msgh_bits_and_send_size, uint64_t msgh_remote_and_local_port,
              uint64_t msgh_voucher_and_id, uint64_t desc_count_and_rcv_name, uint64_t rcv_size_and_priority, uint64_t timeout);
 
 void ipc_msg_destroy(void *msg);
 
-/* Named memory entries (PORT_KOBJECT_MEM_ENTRY) */
-mach_port_name_t ipc_mem_entry_create(int fd, uint64_t size, uint64_t offset, int prot, uint64_t vaddr);
-int ipc_mem_entry_lookup(mach_port_name_t name, int *out_dup_fd, uint64_t *out_size, uint64_t *out_offset, int *out_prot);
-int ipc_mem_entry_find_by_vaddr(uint64_t vaddr, uint64_t size, int *out_dup_fd, uint64_t *out_offset, int *out_prot);
+/* Named memory entries (PORT_KOBJECT_MEM_ENTRY). Create takes ownership of
+ * fd only on success. Lookup returns an independently owned close-on-exec fd. */
+struct ipc_mem_entry {
+    int fd;
+    int prot;
+    uint64_t offset;
+    uint64_t size;
+};
+mach_port_name_t ipc_mem_entry_create(const struct ipc_mem_entry *entry);
+kern_return_t ipc_mem_entry_lookup(mach_port_name_t name, struct ipc_mem_entry *entry);
+long ipc_mem_entry_peek_locked(mach_port_name_t name, void *buf, uint32_t len);
+
+/* Mach semaphores (PORT_KOBJECT_SEMAPHORE, eventfd-backed for cross-process relay). */
+kern_return_t ipc_sem_create(int policy, int value, mach_port_name_t *out_name);
+kern_return_t ipc_sem_destroy(mach_port_name_t name);
+kern_return_t ipc_sem_signal(mach_port_name_t name);
+kern_return_t ipc_sem_signal_all(mach_port_name_t name);
+kern_return_t ipc_sem_signal_thread(mach_port_name_t name, mach_port_name_t thread);
+kern_return_t ipc_sem_wait(mach_port_name_t wait_name, const mach_port_name_t *signal_name,
+                           int has_timeout, uint32_t timeout_sec, int32_t timeout_nsec);

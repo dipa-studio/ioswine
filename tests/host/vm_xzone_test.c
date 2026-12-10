@@ -1,6 +1,6 @@
 /*
  * vm_xzone_test.c -- host test for the libsystem_kernel VM layer
- * (libsystem_kernel/src/vm.c), addressing the xzone segment exhaustion defect.
+ * (libsystem_kernel/src/vm.c), ioswine 021 lane 01 (xzone crash A).
  *
  * The defect: after ~70 s / 449 snapshot frames the app dies with
  * SIGTRAP in __xzm_segment_group_alloc_segment -- the guest malloc
@@ -37,7 +37,7 @@
  * the roundtrip check reports 57,344, and the fixed-branch checks
  * report success-where-failure-was-required. The segment-pattern
  * live-size checks pass on the unpatched tree too (the old path
- * trimmed its slivers correctly); they pin the expected behavior, they are
+ * trimmed its slivers correctly); they pin the contract, they are
  * not RED gates.
  *
  * The live-bytes probe reads /proc/self/maps and measures the mapped
@@ -74,10 +74,13 @@ extern int mach_vm_map(uint32_t target, uint64_t *address, uint64_t size, uint64
                        uint32_t object, uint64_t offset, int copy, int cur_prot, int max_prot, int inherit) __asm__("_mach_vm_map");
 extern void *lsk_mmap_fn(void *addr, size_t len, int prot, int flags, int fd, int64_t offset) __asm__("_mmap");
 extern int lsk_munmap_fn(void *addr, size_t len) __asm__("_munmap");
+extern int lsk_madvise_fn(void *addr, size_t len, int advice) __asm__("_madvise");
+extern int lsk_posix_madvise_fn(void *addr, size_t len, int advice) __asm__("_posix_madvise");
 
 /* errno.c is aarch64-only (tpidr_el0) and is not linked here; vm.c
  * only needs these two names for the mmap error path. */
-void set_errno(int err) { (void)err; }
+static int guest_errno;
+void set_errno(int err) { guest_errno = err; }
 int linux_to_darwin_errno(long linux_err) {
     return linux_err < 0 ? (int)(-linux_err) : 0;
 }
@@ -254,7 +257,7 @@ static void test_fixed_no_overwrite(void) {
     CHECK(kr == KERN_NO_SPACE);
     CHECK(*(volatile uint8_t *)a == 0xab);
 
-    /* With OVERWRITE it succeeds, as the Mach specification allows. */
+    /* With OVERWRITE it succeeds, as the Mach contract allows. */
     uint64_t ow = a;
     kr = mach_vm_allocate(0x103, &ow, 0x4000, VM_FLAGS_OVERWRITE);
     CHECK(kr == KERN_SUCCESS);
@@ -295,6 +298,31 @@ static void test_alloc_free_roundtrip(void) {
     CHECK(leaked == 0);
 }
 
+static void test_zero_advice(void) {
+    const size_t page = 16384;
+    uint64_t addr = 0;
+    CHECK(mach_vm_allocate(0x103, &addr, 3 * page, VM_FLAGS_ANYWHERE) == KERN_SUCCESS);
+    if (!addr) return;
+    unsigned char *p = (void *)addr;
+    memset(p, 0x5a, 3 * page);
+
+    /* xzone relies on successful MADV_ZERO to clear reused allocations. A
+     * kernel without it must report ENOTSUP so xzone runs its bzero fallback. */
+    guest_errno = 0;
+    int rc = lsk_madvise_fn(p + page, page, 11 /* Darwin MADV_ZERO */);
+    if (rc == 0) {
+        size_t i = 0;
+        while (i < page && p[page + i] == 0) i++;
+        CHECK(i == page);
+    } else {
+        CHECK(rc == -1 && guest_errno == 45 /* Darwin ENOTSUP */);
+    }
+    CHECK(p[page - 1] == 0x5a && p[2 * page] == 0x5a);
+    CHECK(lsk_posix_madvise_fn(p, 0, 11) == 0);
+    CHECK(lsk_posix_madvise_fn(p, page, -1) == -1 && guest_errno == 22);
+    CHECK(mach_vm_deallocate(0x103, addr, 3 * page) == KERN_SUCCESS);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     test_dealloc_leak();
@@ -302,6 +330,7 @@ int main(void) {
     test_xzone_segment_pattern();
     test_fixed_no_overwrite();
     test_alloc_free_roundtrip();
+    test_zero_advice();
     printf("vm_xzone_test: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures ? 1 : 0;
 }

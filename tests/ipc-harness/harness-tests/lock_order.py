@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """
-lock_order.py - STATIC lock-order analysis for lock ordering.
+lock_order.py - STATIC lock-order analysis for ioswine task 011
+(Wave 2, Harness-Tests lane, scenario 7).
 
 Traces the ipc_lock -> kq_lock -> wq_lock -> ipc_lock cycle in the
 real source files and the opposite kq_lock -> ipc_lock order in
@@ -41,8 +42,8 @@ in kevent_apply_changes) alone is a consistent order, not a
 violation, once the forward edge is gone: the remaining orders
 are kq_lock -> wq_lock -> ipc_lock (hook drain, poller) and
 kq_lock -> ipc_lock, a total order with no path taking ipc_lock
-then kq_lock. The fix resolves the cycle by deferring
-the enqueue hook out of ipc_lock, so E6 may still be
+then kq_lock. The patch lane resolves the cycle by deferring
+the enqueue hook out of ipc_lock (item 3), so E6 may still be
 present on the patched tree and the check still passes.
 
 Usage:

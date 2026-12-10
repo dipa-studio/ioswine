@@ -1,0 +1,8 @@
+--- libsystem_kernel/src/xpcwire.c
++++ build/trust-bridge/xpcwire.c
+@@ -1259,3 +1259,5 @@
+     *out_len = (uint32_t)total;
+     return XW_OK;
+ }
++
++#include "inspect.h"

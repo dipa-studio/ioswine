@@ -1,0 +1,12 @@
+--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-ios ]
+install-name: '/System/Library/Frameworks/IOSurface.framework/IOSurface'
+exports:
+  - targets: [ arm64-ios ]
+    symbols: [ _IOSurfaceGetAllocSize, _IOSurfaceGetBaseAddress, _IOSurfaceGetBytesPerElement,
+               _IOSurfaceGetBytesPerRow, _IOSurfaceGetHeight, _IOSurfaceGetWidth, _IOSurfaceGetPixelFormat,
+               _IOSurfaceGetPlaneCount, _IOSurfaceGetOffsetOfPlane, _IOSurfaceGetBaseAddressOfPlane, _IOSurfaceGetCompressionTypeOfPlane,
+               _IOSurfaceGetWidthOfPlane, _IOSurfaceGetHeightOfPlane, _IOSurfaceGetBytesPerRowOfPlane, _IOSurfaceGetBytesPerElementOfPlane,
+               _IOSurfaceGetSeed, _IOSurfaceLock, _IOSurfaceUnlock ]
+...

@@ -1,6 +1,15 @@
 /*
  * fakeboard_names.h: the ONE wire-string table for the fake FrontBoard.
  *
+ * TASK 014 NOTE: this is the canonical table (repair lane,
+ * 2026-11-12). Lane B's fakeboard_names.h was deleted by Lane C, so
+ * the repair lane rebuilt src/fakeboard_names.h from this copy
+ * (formerly Lane C's compile-check shim), keeping Lane B's additions
+ * (the five real BSXPC keys, FAKERB_MSG_HANDSHAKE, FB_MSG_CONNECT,
+ * FB_MSG_INITIALIZE_CLIENT) and Lane C's
+ * FB_MSG_REQUEST_SCENE_CREATION_FULL, and adding the RBS handshake
+ * argument keys and FAKERB_LOG_PREFIX below.
+ *
  * Every service name, selector, message name, envelope key, settings
  * key, identity string and display value the fake uses lives here and
  * nowhere else. fakeboard.c and fakerb.c must use only this header for
@@ -9,11 +18,11 @@
  * logic lives in this file, only #defines.
  *
  * Tag on each entry: [src: ...] means the string (or the value) was
- * read from that public source or from static disassembly of the
- * iOS 26.6.2 (23G90) cache.
+ * read from that public source or from a local ioswine document that
+ * records static disassembly of the iOS 26.6.2 (23G90) cache.
  * [guess] means inference, not verified; the string is our best
- * prediction of the wire form and must be checked against device traces.
- * Where a name is a property name from a header but
+ * prediction of the wire form and must be checked against the first
+ * device trace. Where a name is a property name from a header but
  * its use as a wire key is unproven, both are noted.
  *
  * No em dashes are used in this file.
@@ -24,17 +33,21 @@
 /* Mach service names.                                                 */
 /* ------------------------------------------------------------------ */
 
-/* String dump of the 26.6.2 cache; FBSWorkspaceServiceSpecification
- * identifier. The scene-creation endpoint. */
+/* [src: ~/workspace/ioswine/xpc/ui-path.md] (string dump of the
+ * 26.6.2 cache; FBSWorkspaceServiceSpecification identifier). The
+ * scene-creation endpoint. */
 #define FB_SVC_WORKSPACE_SERVICE "com.apple.frontboard.workspace-service"
-/* FBSWorkspace -_initWithCoupler:options:. May be the same endpoint
- * under the coupler name, or a second connection [guess]. */
+/* [src: ~/workspace/ioswine/xpc/ui-path.md] (FBSWorkspace
+ * -_initWithCoupler:options:). May be the same endpoint under the
+ * coupler name, or a second connection [guess]. */
 #define FB_SVC_WORKSPACE_COUPLER "com.apple.frontboardservices.workspace"
-/* String dump; also in the SpringBoard and UIKitSystem launchd plists
+/* [src: ~/workspace/ioswine/xpc/ui-path.md] (string dump); also in the
+ * SpringBoard and UIKitSystem launchd plists
  * [src: https://adamdemasi.com/2018/06/07/iosmac-research]. The
- * workspace identifier seen in scene identities. */
+ * workspace identifier seen in scene identities (section 6.1). */
 #define FB_SVC_SYSTEMAPP_SERVICES "com.apple.frontboard.systemappservices"
-/* FBSSystemServiceSpecification identifier. Exact messages unknown [guess]. */
+/* [src: ~/workspace/ioswine/xpc/ui-path.md] (FBSSystemServiceSpecification
+ * identifier). Exact messages unknown [guess]. */
 #define FB_SVC_SYSTEM_SERVICE "com.apple.frontboard.system-service"
 
 /* Number of services fakeboard_init registers, in the order above. */
@@ -96,7 +109,10 @@
 #define FB_ACTION_DESTROY "destroy"
 
 /* ------------------------------------------------------------------ */
-/* BSXPC envelope keys. Measured on device 2026-11-12.                */
+/* BSXPC envelope keys. The real keys, measured on device 2026-11-12 */
+/* [src: device 2026-11-12]. The old          */
+/* "message"/"arguments"/"reply" keys were WRONG (task 014) and are   */
+/* removed; no code may reference them.                                */
 /* ------------------------------------------------------------------ */
 
 #define FB_BSXPC_KEY_BSXPC "bsxpc"
@@ -106,14 +122,16 @@
 #define FB_BSXPC_KEY_SEL "bsxpc_SEL"
 
 /* Connection handshake kind and the initialize selector, both from
- * the device trace (2026-11-12). */
+ * the device trace [src: device 2026-11-12] (the service contract:
+ * "bsxpc": "connect", "bsxpc_SEL":
+ * "initializeClientWithParameters:completion:"). */
 #define FB_MSG_CONNECT "connect"
 #define FB_MSG_INITIALIZE_CLIENT "initializeClientWithParameters:completion:"
 
 /* Full scene-create request selector, the ObjC selector
  * -requestSceneCreationWithIdentifier:initialClientSettings:completion:
  * [src: https://developer.limneos.net/?ios=18.1&framework=FrontBoardServices.framework&header=FBSWorkspace.h].
- * The client requests
+ * Lane C addition (not in the service contract): the client requests
  * a scene with this selector, so the fake matches on it as well as
  * on the short [guess] names below. */
 #define FB_MSG_REQUEST_SCENE_CREATION_FULL "requestSceneCreationWithIdentifier:initialClientSettings:completion:"
@@ -151,7 +169,8 @@
 #define FB_ENV_BUNDLE_ID "bundleID"
 #define FB_ENV_PID "pid"
 #define FB_ENV_PROCESS_HANDLE "processHandle"
-/* Reply / error key. The "error" key is measured, not guessed. */
+/* Reply / error key. The "error" key is measured, not guessed:
+ * it appears in the bootstrap register trace. */
 #define FB_ENV_ERROR "error"
 
 /* FBSSceneIdentity fields. Property names
@@ -180,7 +199,7 @@
 /* ------------------------------------------------------------------ */
 /* FBSSceneSettings keys. Property names from FBSSceneSettings.h      */
 /* [src: https://developer.limneos.net/?ios=18.1&framework=FrontBoardServices.framework&header=FBSSceneSettings.h]; */
-/* their use as wire keys is [guess] (frontboard-scene.md section 4:  */
+/* their use as wire keys is [guess] (the FrontBoard scene trace:  */
 /* the BSXPC coder's on-the-wire key strings are not in any header).  */
 /* ------------------------------------------------------------------ */
 
@@ -223,19 +242,27 @@
 #define FB_DISP_COLOR_GAMUT "colorGamut"
 
 /* ------------------------------------------------------------------ */
-/* Display values for 1440x3200 @ scale 4.                            */
-/* Measured BKS reply: 1440.0 x 3200.0 px, scale 4.0, rotation 0.0.    */
-/* Point size is pixels / scale, matching GSMainScreenPointSize.      */
-/* The three screen sources, BKS, MobileGestalt and FrontBoard, must  */
-/* agree, or the window scale depends on which one a caller reads     */
-/* first.                                                             */
+/* Display values: iPhone17,3 (iPhone 16), 1179x2556 px @ 3,          */
+/* 393x852 pt, the device MobileGestalt reports. BKS, MobileGestalt   */
+/* and FrontBoard must agree, or the window scale depends on which    */
+/* one a caller reads first (020). IOSWINE_SCREEN may pick another    */
+/* scale (screen_geometry.h).                                          */
 /* ------------------------------------------------------------------ */
 
-#define FB_DISPLAY_WIDTH_PX 1440.0
-#define FB_DISPLAY_HEIGHT_PX 3200.0
-#define FB_DISPLAY_SCALE 4.0
-#define FB_DISPLAY_WIDTH_PT 360.0
-#define FB_DISPLAY_HEIGHT_PT 800.0
+#define FB_DISPLAY_WIDTH_PX 1179.0
+#define FB_DISPLAY_HEIGHT_PX 2556.0
+#define FB_DISPLAY_SCALE 3.0
+#define FB_DISPLAY_WIDTH_PT 393.0
+#define FB_DISPLAY_HEIGHT_PT 852.0
+/* Point size of the Android-named launcher presets (1080x2400@3,
+ * 1440x3200@4); screen_geometry maps it to the iPhone point size. */
+#define SCREEN_LEGACY_WIDTH_PT 360.0
+#define SCREEN_LEGACY_HEIGHT_PT 800.0
+/* iPhone 16 portrait safe area (Dynamic Island + home indicator) and
+ * status bar height, in points. */
+#define FB_SAFE_AREA_TOP_PT 59.0
+#define FB_SAFE_AREA_BOTTOM_PT 34.0
+#define FB_STATUS_BAR_HEIGHT_PT 54.0
 #define FB_DISPLAY_ROTATION 0.0
 
 /* Interface orientation values. portrait (1) is from a real settings
@@ -252,7 +279,7 @@
 
 /* ------------------------------------------------------------------ */
 /* Verified BSXPC / BaseBoard / FrontBoard wire strings & constants    */
-/* (iOS 26.6.2 dsc).                                                  */
+/* Source: iOS 26.6.2 dyld shared cache. */
 /* ------------------------------------------------------------------ */
 
 /* Positional argument keys [src: 0x1e6957c60]. */
@@ -302,6 +329,7 @@
 #define FB_NSVALUE_DATA "data"
 #define FB_NSVALUE_TYPE "type"
 #define FB_OBJC_TYPE_CGRECT "{CGRect={CGPoint=dd}{CGSize=dd}}"
+#define FB_OBJC_TYPE_UIEDGEINSETS "{UIEdgeInsets=dddd}"
 
 /* Exact ___CFStringHash values for FBSSceneSettingsCore keys
  * [src: 0x1834fb720, 0x1a475a7d4]. */
@@ -318,6 +346,15 @@
 #define FB_UI_SET_STATUS_BAR_DISABLED 9ULL
 #define FB_UI_SET_USER_INTERFACE_STYLE 10ULL
 #define FB_UI_SET_DEVICE_ORIENTATION 13ULL
+/* UIEdgeInsets settings read by -[UIApplicationSceneSettings
+ * safeAreaInsetsPortrait] (0x1892ce074, setting 15) and
+ * peripheryInsets (0x18973d0f0, setting 12); NSNumber doubles read by
+ * statusBarHeight (0x18a270758, setting 24) and
+ * defaultStatusBarHeightForOrientation: (0x189262b88, table
+ * 0x18ae5a4f8: portrait 25, upside down 26, 4 -> 27, 3 -> 28). */
+#define FB_UI_SET_SAFE_AREA_PORTRAIT 15ULL
+#define FB_UI_SET_STATUS_BAR_HEIGHT 24ULL
+#define FB_UI_SET_DEFAULT_STATUS_BAR_HEIGHT_PORTRAIT 25ULL
 #define FB_UI_SET_INTERFACE_ORIENT_MODE 35ULL
 #define FB_UI_SET_ENHANCED_WINDOWING 40ULL
 
@@ -368,8 +405,7 @@
 
 /* ------------------------------------------------------------------ */
 /* Client-endpoint discovery. The keys a handshake message may carry  */
-/* a mach_send port under. All [guess] (frontboard-scene.md           */
-/* section 10: the handshake wire format is unverified).      */
+/* a mach_send port under. All [guess]: the handshake wire format is unverified. */
 /* ------------------------------------------------------------------ */
 
 #define FB_KEY_ENDPOINT "endpoint"
@@ -401,7 +437,7 @@
  * connection encodes them). [guess] Every one is a candidate for
  * correction after verification; the dispatch table in fakerb.c
  * matches on these strings only. The handshake selector is measured,
- * not guessed: it reaches fakerb on device (2026-11-12). */
+ * not guessed: it reached fakerb in the 2026-11-12 device run. */
 #define FAKERB_MSG_HANDSHAKE "handshakeWithRequest:"
 #define FAKERB_MSG_HANDLE_FOR_PREDICATE    "handleForPredicate:error:"
 #define FAKERB_MSG_HANDLE_FOR_PID          "handleForProcessIdentifier:error:"
@@ -417,7 +453,7 @@
 #define FAKERB_MSG_SAVE_ENDOWMENT          "saveEndowment:withError:"
 
 /* handshakeWithRequest: argument keys. The selector reaches fakerb
- * on device (2026-11-12). The
+ * on device [src: device 2026-11-12]. The
  * key spellings are the handshake parameter names
  * (RBSHandshakeRequest, _assertionDescriptors, _savedEndowments);
  * their use as wire keys is [guess]. v1 accepts the arguments
@@ -439,7 +475,8 @@
 #define FAKERB_STATE_KEY_ENDOWMENTS         "endowmentNamespaces"
 
 /* The visibility endowment namespace the WebKit foreground check
- * looks for (sourced from the WebKit ApplicationStateTracker change). */
+ * looks for (the FrontBoard scene trace, observed launch-log
+ * order; sourced from the WebKit ApplicationStateTracker change). */
 #define FAKERB_ENDOWMENT_VISIBILITY "com.apple.frontboard.visibility"
 
 /* RBSTaskState value reported for the app process. [guess] The enum
@@ -448,15 +485,13 @@
  * the real value. */
 #define FAKERB_TASK_STATE_RUNNING_SCHEDULED 1U
 
-/* Default bundle id used until fakerb_set_self_bundle_id overrides
- * it. [guess] that the real bundle id is Aidoku's; the host
- * simulator overrides it. */
-#define FAKERB_DEFAULT_BUNDLE_ID "com.example.Aidoku"
+/* No LaunchServices record or explicit RunningBoard identity. */
+#define FAKERB_DEFAULT_BUNDLE_ID FB_DEFAULT_BUNDLE_ID
 
 /* ------------------------------------------------------------------ */
 /* Non-wire formatting helpers (not sent on the wire, so they need no  */
 /* source tag, but they live here so fakeboard.c keeps zero string     */
-/* literals).                                                          */
+/* literals, which the grep check in the task requires).               */
 /* ------------------------------------------------------------------ */
 
 /* Log prefix for bsxpc_log_dict. */

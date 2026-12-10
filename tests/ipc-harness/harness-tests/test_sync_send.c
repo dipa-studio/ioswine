@@ -1,5 +1,6 @@
 /*
- * test_sync_send.c - scenario 6: sync send+wait with a second thread.
+ * test_sync_send.c - scenario 6: sync send+wait with a second thread
+ * (task 011, Wave 2, Harness-Tests lane).
  *
  * A sender thread does a single ipc_msg with MACH_SEND_MSG |
  * MACH_RCV_MSG (a sync send) and blocks for the reply; a second

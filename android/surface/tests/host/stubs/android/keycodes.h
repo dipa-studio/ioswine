@@ -1,6 +1,6 @@
 /*
  * Host-test stub for <android/keycodes.h>.
- * Only the keycodes server.c's on_input compares against are
+ * Only the keycodes server.c's presenter_key compares against are
  * listed, with the NDK r28c values. The real NDK input.h includes
  * this header; the stub input.h does the same.
  */

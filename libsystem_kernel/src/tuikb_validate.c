@@ -1,6 +1,7 @@
-/* tuikb_validate.c - bisect the TUIKB deserializationCache corruption.
+/* tuikb_validate.c - bisect the TUIKB deserializationCache corruption
+ * (task 067 lane 09-wildwrite, second round).
  *
- * See tuikb_validate.h. The deterministic repro
+ * See tuikb_validate.h and FINDINGS.md. The deterministic repro
  * (tap the Library "Find in Library" search field at 320,560)
  * crashes every time in -[TUIKBGraphSerialization objectForOffset:]
  * +72, in the [[self deserializationCache] objectForKey:@(offset)]
@@ -24,7 +25,7 @@
  *
  * This is a DEBUG tool, OFF by default (IOSWINE_TUIKB_VALIDATE=1
  * enables it). It does not lock and does not change the decode.
- * It composes with tuikb_lock: install both and the
+ * It composes with lane 05's tuikb_lock: install both and the
  * validation runs inside the lock.
  *
  * Freestanding C11, no libc, no malloc, no __thread. Follows the
@@ -42,7 +43,7 @@ extern const char *lsk_getenv(const char *name);
 #endif
 
 /* dyld4::gAPIs in libdyld (__TPRO_CONST), pinned 23G90 cache.
- * Same addresses snapshot.c, carender.c, cadisplay.c and
+ * Same addresses snapshot.c, carender.c, cadisplay.c and lane 05's
  * tuikb_lock.c use. */
 #define TUIKBV_GAPIS_ADDR         0x1ec954040ULL
 #define TUIKBV_GAPIS_OBJ_DISC     0x63faULL

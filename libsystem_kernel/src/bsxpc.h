@@ -1,13 +1,19 @@
 /*
- * bsxpc.h: BSXPC coder layer for ioswine.
+ * bsxpc.h: BSXPC coder layer for ioswine (task 004, Part 1).
  *
- * The bsxpc_envelope_keys struct holds the five real key strings
- * measured on device 2026-11-12; bsxpc_message_parse /
- * bsxpc_reply_build are the envelope API. The reply shape (result
- * fields at the top level of the reply dict, not nested under
- * bsxpc_context) is [guess]: the exact reply dict is unobserved;
- * bsxpc_context is documented as the handshake dict, not a general
- * result container.
+ * TASK 014 NOTE: this is the canonical header (repair lane,
+ * 2026-11-12). Lane B's src/bsxpc.c was deleted by Lane C, so the
+ * repair lane rebuilt src/bsxpc.c from the tree against this header
+ * (formerly Lane C's compile-check shim). The bsxpc_envelope_keys
+ * struct holds the five real key strings measured on device
+ * 2026-11-12; the old
+ * message/arguments/reply keys are removed, bsxpc_message_begin /
+ * bsxpc_message_begin_arguments / bsxpc_message_end are removed, and
+ * bsxpc_message_parse / bsxpc_reply_build are the envelope API.
+ * The reply shape (result fields at the top level of the reply dict,
+ * not nested under bsxpc_context) is [guess]: the exact reply dict
+ * is unobserved; bsxpc_context is
+ * documented as the handshake dict, not a general result container.
  *
  * Builder/reader helpers on top of the Part A xpcwire library for the
  * BaseBoard object encodings that FrontBoard/RunningBoard traffic
@@ -15,11 +21,11 @@
  * store), BSAction (scene-action carrier), RBSProcessHandle
  * (process identity plus audit token), audit tokens, and the
  * BSXPCServiceConnection message envelope. Also the verbatim
- * message trace logger.
+ * message trace logger (task 004, item 4).
  *
  * Wire keys are PARAMETERS, never hardcoded here. Every function
  * that writes or reads a named field takes the key string from the
- * caller; the fakeboard names table (fakeboard_names.h)
+ * caller; the fakeboard names table (fakeboard_names.h, Part 2)
  * supplies them, so a wrong string can be corrected after the first
  * device trace without touching this file. The one exception is the
  * geometry field names ("width", "height", "x", "y", "top", "left",
@@ -42,11 +48,11 @@
  *   -setRect:, -setPoint:, -setEdgeInsets:, -setFrame:
  *   [src: https://developer.limneos.net/?ios=18.1&framework=BaseBoard.framework&header=BSSettings.h].
  *   The BSXPC coder's on-the-wire key strings are NOT in any
- *   header. The working
+ *   header [src: the FrontBoard scene trace]. The working
  *   hypothesis in this file is that a BSSettings encodes as a plain
  *   XPC dictionary whose keys are the setting property names as
  *   strings [guess]; the alternative hypothesis is small integer
- *   setting IDs [guess]. Only a device trace can settle it.
+ *   setting IDs [guess]. Only a device trace can distinguish them.
  * - BSAction properties are info, handler, kind, listener,
  *   responder, target, timeout; methods -sendResponse:,
  *   -respondWithError:, -canSendResponse
@@ -66,9 +72,18 @@
  *   BSCreateSerializedBSXPCEncodableObject) is attested by a public
  *   crash log
  *   [src: https://iosgods.com/topic/6413-hack-how-to-get-action-movie-fx-videos-effects-for-free/page/5/].
- *   The device trace (2026-11-12) measured the real envelope keys
+ *   No public source found in this session gives the envelope's
+ *   on-the-wire key strings: the Limneos BSXPCMessage.h fetch
+ *   returned HTTP 403 (do not retry), and no theos header mirror
+ *   was found by search. The key names "message", "arguments" and
+ *   "reply" used by the fakeboard names table are therefore
+ *   [guess]: the most plausible names, consistent with the
+ *   BSXPCMessage class name and with the older
+ *   BSServiceConnection-era naming, but unverified.
+ *   Task 014 (2026-11-12): the device trace measured the real keys
  *   ("bsxpc", "bsxpc_context", "bsxpc_CID", "bsxpc_CIDr",
- *   "bsxpc_SEL").
+ *   "bsxpc_SEL"); the old "message" / "arguments" / "reply" keys
+ *   were WRONG and are removed.
  * - Size/rect/point/insets encode as nested dictionaries
  *   {width, height} / {x, y, width, height} / {x, y} /
  *   {top, left, bottom, right}, all doubles [guess]. There is no
@@ -79,11 +94,15 @@
  *   audit_token_t order (val[0] auid, val[1] euid, val[2] egid,
  *   val[3] ruid, val[4] rgid, val[5] pid, val[6] asid, val[7]
  *   pidversion) [guess] for the encoding. The field order itself
- *   is measured. The forge shape (all zero except pid and pidversion 1)
- *   is the launchd-reply forgery shape; using it for a RunningBoard
- *   handle is [guess].
+ *   was measured in the bootstrap register trace. The
+ *   forge shape (all zero except pid and pidversion 1) is the
+ *   launchd-reply forgery from the same source; using it for a
+ *   RunningBoard handle is [guess].
  * - There is no reply bit or key in the XPC payload; reply-ness is
- *   msgh_id 0x20000000 plus the send-once reply port.
+ *   msgh_id 0x20000000 plus the send-once reply port. The old envelope's
+ *   key_reply field (removed in task 014 with the rest of the wrong
+ *   "message" / "arguments" / "reply" keys) was a dictionary key
+ *   for a reply payload inside a message, not the reply marker.
  *
  * No em dashes are used in this file.
  */
@@ -265,8 +284,9 @@ int bsxpc_handle_parse(xw_reader *r, const bsxpc_handle_keys *keys,
 /* ------------------------------------------------------------------ */
 
 /* Fill tok with the launchd-reply forgery shape: all zero except
- * pid (the argument) and pidversion 1; using it for a RunningBoard
- * handle is [guess].
+ * pid (the argument) and pidversion 1. Documented as the
+ * launchd-reply forgery in the bootstrap register trace;
+ * using it for a RunningBoard handle is [guess].
  */
 int bsxpc_audit_token_forge(bsxpc_audit_token *tok, uint32_t pid);
 
@@ -287,7 +307,7 @@ int bsxpc_get_audit_token(xw_reader *r, const char *key,
                           bsxpc_audit_token *out);
 
 /* ------------------------------------------------------------------ */
-/* BSXPCServiceConnection message envelope (real keys).     */
+/* BSXPCServiceConnection message envelope (task 014, real keys).     */
 /* ------------------------------------------------------------------ */
 
 /* Wire keys for the envelope dictionary. The key spellings are
@@ -349,7 +369,7 @@ int bsxpc_reply_build(xw_builder *b, const bsxpc_envelope_keys *keys,
                       uint64_t cid);
 
 /* ------------------------------------------------------------------ */
-/* Verbatim trace logger.                           */
+/* Verbatim trace logger (task 004, item 4).                           */
 /* ------------------------------------------------------------------ */
 
 /* True (non-zero) when tracing is enabled. Reads the environment

@@ -1,3 +1,5 @@
+/* This generic 8x16 ASCII bitmap, in the common PC console style, was added
+ * to ioswine in November 2026. Its origin could not be traced to a specific font. */
 #ifndef IOSWINE_FONT8X16_H
 #define IOSWINE_FONT8X16_H
 

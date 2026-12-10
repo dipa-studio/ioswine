@@ -3,7 +3,7 @@
 #include <stddef.h>
 #include "linux.h"
 
-#define MAX_WQ_THREADS 16
+#define MAX_WQ_THREADS 64
 
 extern int g_ipc_trace;
 
@@ -87,6 +87,8 @@ struct kevent_qos_s {
 #define EVFILT_MACHPORT        (-8)
 #define EVFILT_FS              (-9)
 #define EVFILT_USER            (-10)
+#define EVFILT_SOCK            (-13)
+#define NOTE_CONNECTED         0x00000800
 #define EVFILT_WORKLOOP        (-17)
 
 /* EV_* flags */
@@ -99,7 +101,9 @@ struct kevent_qos_s {
 #define EV_RECEIPT             0x0040
 #define EV_DISPATCH            0x0080
 #define EV_UDATA_SPECIFIC      0x0100
+#define EV_DISPATCH2           (EV_DISPATCH | EV_UDATA_SPECIFIC)
 #define EV_VANISHED            0x0200
+#define EV_SYSFLAGS            0xf000  /* reserved; not copied in from a change */
 #define EV_ERROR               0x4000
 #define EV_EOF                 0x8000
 
@@ -163,7 +167,6 @@ struct kevent_qos_s {
 #define DISPATCH_WLH_ANON                  ((uint64_t)-4)
 
 void *workq_get_wqthread(void);
-void workq_init(void);
 void workq_lock(void);
 void workq_unlock(void);
 void workq_reqthreads(int numthreads, uint32_t prio, int cooperative);
@@ -172,6 +175,7 @@ int workq_is_wlh_busy(uint64_t wlh);
 /* Returns 1 if the wlh is now recorded busy (or already was), 0 if the busy table is full and the entry was dropped. Callers must not dispatch when it returns 0. */
 int workq_set_wlh_busy(uint64_t wlh, int busy);
 void workq_dump_state(void);
+void workq_dump_summary(void);
 
 void kevent_init(void);
 int kevent_apply_changes(uint64_t wlh, const struct kevent_qos_s *changes, int nchanges,

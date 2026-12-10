@@ -1,0 +1,8 @@
+--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-ios ]
+install-name: '/System/Library/Frameworks/DeviceCheck.framework/DeviceCheck'
+exports:
+  - targets: [ arm64-ios ]
+    objc-classes: [ DCDevice, DCAppAttestService ]
+...

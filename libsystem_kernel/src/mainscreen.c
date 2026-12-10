@@ -1,59 +1,13 @@
 /*
- * mainscreen.c - hook for +[UIScreen mainScreen].
+ * mainscreen.c - hook for +[UIScreen mainScreen] (ioswine 067 lane 06).
  *
- * The race:
- *
- * +[UIScreen mainScreen] (UIKitCore, UIScreen.m) returns the first
- * object of +[UIScreen screens] and throws
- * NSInternalInconsistencyException "returning nil screen from
- * mainScreen is not allowed!" when that array is empty. The array
- * gets its first entry either from the CoreAnimation display path
- * (-[UIScreen _mainDisplayInit] -> +[CADisplay mainDisplay] ->
- * CA::Display::ensure_displays -> query_displays -> MIG 40231
- * _CASGetDisplays to the render server) or from the FrontBoard
- * scene (the scene's displayConfiguration creates the UIScreen).
- * On this system the render server never answers 40231, so
- * query_displays retries for 5 s and then gives up, ensure_displays
- * latches its done flag, +[CADisplay mainDisplay] returns NULL from
- * the primary-display slot [0x1ecd99000 + 1488] forever, and the
- * only thing that can ever populate screens is the scene, which
- * arrives asynchronously (fakeboard queues the scene-create
- * callout at initializeClient completion, delivered later via
- * ipc_svc_pump). A mainScreen call that lands after the 5 s latch
- * and before the scene registers throws. Frame stalls are a
- * different mechanism: the main thread blocking in the 5 s
- * query_displays retry is the stall's shape, but the stalls are
- * the carender vsync engine never ticking (already
- * fixed host-side), not the mainScreen throw.
- *
- * The fix: swizzle +[UIScreen mainScreen] (the same
- * method_setImplementation pattern cadisplay.c uses for
- * CADisplayLink and keyboard.c uses for UIResponder) so that, when
- * no scene has been created yet, the call waits (bounded, 5 s,
- * matching the CA deadline) for the first scene instead of
- * throwing immediately, then waits briefly (500 ms) for screens
- * to become non-empty, and only then calls through to the original
- * implementation. When a scene is already present the hook is a
- * straight pass-through. When fakeboard is not inited no scene
- * will ever come, so the hook calls through immediately and never
- * delays the call. When the wait expires with no scene, the hook
- * calls the original, preserving base behavior (it may throw, but
- * only in the genuinely displayless case).
- *
- * The hook never fabricates a UIScreen and never touches the
- * CA::Display* backing: it only serializes the query behind the
- * scene registration that already populates screens. The complete
- * fix for the underlying CA path (answering MIG 40231 so
- * query_displays succeeds) is the in-process render server work.
- *
- * Install timing matters: the first mainScreen call can precede
- * __libkernel_init_late (device logs show the 40231 send
- * before the snapshot pump is armed), so the hook is installed
- * from __libkernel_init (before app main) and retried from
- * __libkernel_init_late and at the 200th svc send, mirroring
- * cadisplay_link_install_hooks. The install is all-or-nothing and
- * safe to call early: it no-ops when the runtime symbols or the
- * UIScreen class are missing.
+ * +[UIScreen mainScreen] throws when +[UIScreen screens] is empty.
+ * UIKit can register its initial screen independently of FrontBoard,
+ * even when the render server enumerates zero CA displays. If a screen is already present,
+ * there is nothing to wait for. Otherwise allow bounded time for the
+ * workspace handshake and for UIKit to process its scene-create callout.
+ * A queued scene is not proof that UIKit has registered the screen.
+ * Always leave screen selection and the final timeout behavior to UIKit.
  *
  * Freestanding C11, no libc, no malloc, no __thread. No
  * function-pointer tables in static data: the runtime functions
@@ -62,6 +16,11 @@
  * use. No em dashes are used in this file.
  */
 #include "mainscreen.h"
+
+#ifdef MAINSCREEN_HOST_TEST
+#include <time.h>
+#include <unistd.h>
+#endif
 
 #if !defined(MAINSCREEN_HOST_TEST) && defined(__aarch64__)
 #include "linux.h"
@@ -104,6 +63,7 @@ static void *ms_sel_screens;
 static void *ms_sel_count;
 static int ms_hooks_installed;
 static int ms_syms_resolved;
+static int ms_boot_wait_logged;
 
 #ifdef MAINSCREEN_HOST_TEST
 static const ms_ops_t *ms_ops;
@@ -229,6 +189,87 @@ static void ms_sleep_ms(uint32_t ms) {
 #endif
 }
 
+static uint64_t ms_now_ns(void) {
+#ifdef MAINSCREEN_HOST_TEST
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+#elif defined(__aarch64__)
+    int64_t ts[2] = { 0, 0 };
+    if (sys2(SYS_clock_gettime, 1 /* CLOCK_MONOTONIC */, (long)ts) < 0) return 0;
+    return (uint64_t)ts[0] * 1000000000ULL + (uint64_t)ts[1];
+#else
+    return 0;
+#endif
+}
+
+static uint64_t ms_tid(void) {
+#ifdef MAINSCREEN_HOST_TEST
+    long pid = (long)getpid();
+    return pid > 0 ? (uint64_t)pid : 0;
+#elif defined(__aarch64__)
+    long tid = sys0(SYS_gettid);
+    return tid > 0 ? (uint64_t)tid : 0;
+#else
+    return 0;
+#endif
+}
+
+static void ms_buf_add(char *buf, size_t *n, size_t cap, const char *s) {
+    while (s && *s && *n + 1 < cap) buf[(*n)++] = *s++;
+}
+
+static void ms_buf_u64(char *buf, size_t *n, size_t cap, uint64_t v) {
+    char tmp[24];
+    size_t k = 0;
+    if (v == 0) {
+        if (*n + 1 < cap) buf[(*n)++] = '0';
+        return;
+    }
+    while (v > 0 && k < sizeof(tmp)) {
+        tmp[k++] = (char)('0' + (v % 10));
+        v /= 10;
+    }
+    while (k > 0 && *n + 1 < cap) buf[(*n)++] = tmp[--k];
+}
+
+/* One-shot [boot-timing] milestone when mainScreen actually slept > 0 ms.
+ * Strictly gated on IOSWINE_BOOT_TIMING=1 so default logs stay clean. */
+static void ms_boot_mark_wait(uint32_t waited_ms) {
+    const char *en;
+    char line[192];
+    size_t n = 0;
+    uint64_t now;
+    if (waited_ms == 0) return;
+    en = ms_getenv("IOSWINE_BOOT_TIMING");
+    if (!en || en[0] != '1' || en[1] != '\0') return;
+    if (__atomic_exchange_n(&ms_boot_wait_logged, 1, __ATOMIC_ACQ_REL)) return;
+    now = ms_now_ns();
+    ms_buf_add(line, &n, sizeof(line), "[boot-timing] clock=CLOCK_MONOTONIC tid=");
+    ms_buf_u64(line, &n, sizeof(line), ms_tid());
+    ms_buf_add(line, &n, sizeof(line), " event=mainscreen_wait mono_ms=");
+    ms_buf_u64(line, &n, sizeof(line), now / 1000000ULL);
+    ms_buf_add(line, &n, sizeof(line), " now_ns=");
+    ms_buf_u64(line, &n, sizeof(line), now);
+    ms_buf_add(line, &n, sizeof(line), " wait_ms=");
+    ms_buf_u64(line, &n, sizeof(line), (uint64_t)waited_ms);
+    if (n + 1 < sizeof(line)) line[n++] = '\n';
+    line[n] = '\0';
+    ms_log(line);
+}
+
+/* Responsive poll backoff: 2 ms -> 3 ms -> 5 ms -> 10 ms (sums to 20 ms
+ * on the 4th poll, then 10 ms steady-state), clamped to remaining budget. */
+static uint32_t ms_poll_step_ms(uint32_t waited, uint32_t budget) {
+    uint32_t rem = budget - waited;
+    uint32_t step;
+    if (waited < 2u) step = 2u;
+    else if (waited < 5u) step = 3u;
+    else if (waited < 10u) step = 5u;
+    else step = MS_POLL_MS;
+    return step < rem ? step : rem;
+}
+
 /* Parse IOSWINE_MAINSCREEN_WAIT_MS (decimal ms, clamped to
  * 0..30000); default MS_WAIT_SCENE_MS when unset or invalid. */
 static uint32_t ms_wait_budget_ms(void) {
@@ -304,36 +345,42 @@ static uint64_t ms_screens_count(void) {
  * way round), and the original mainScreen reads screens directly
  * without calling mainScreen again. */
 static void *ms_hook_mainScreen(void *cls, void *sel) {
-    uint32_t waited = 0;
+    uint32_t waited_scene = 0;
+    uint32_t waited_screens = 0;
     uint32_t budget;
-    /* No scene can ever arrive (fakeboard off): straight
-     * pass-through, never delay the call. */
-    if (!ms_scene_expected()) return ms_call_orig(cls, sel);
-    /* Phase 1: wait for the first scene to be queued (state
-     * leaves NONE). This is the serialization: the query waits
-     * behind the registration instead of throwing while the
-     * registration is still in flight. */
+    if (!ms_scene_expected() || ms_screens_count() != 0) return ms_call_orig(cls, sel);
+    /* A main-queue caller cannot service a pending handshake while it
+     * sleeps. Recheck the actual UIKit screen list on every poll. */
     budget = ms_wait_budget_ms();
-    while (ms_scene_state() == MS_SCENE_NONE && waited < budget) {
-        ms_sleep_ms(MS_POLL_MS);
-        waited += MS_POLL_MS;
+    while (ms_scene_state() == MS_SCENE_NONE && waited_scene < budget) {
+        uint32_t step = ms_poll_step_ms(waited_scene, budget);
+        ms_sleep_ms(step);
+        waited_scene += step;
+        if (ms_screens_count() != 0) {
+            ms_log("[mainscreen] screen ready during scene wait\n");
+            ms_boot_mark_wait(waited_scene);
+            return ms_call_orig(cls, sel);
+        }
     }
     if (ms_scene_state() == MS_SCENE_NONE) {
-        /* Timed out with no scene: original behavior (it may
-         * throw, but only in the genuinely displayless case). */
+        /* Timed out: preserve UIKit's behavior if the list is still empty. */
         ms_log("[mainscreen] mainScreen waited for scene, none arrived\n");
+        if (waited_scene > 0) ms_boot_mark_wait(waited_scene);
         return ms_call_orig(cls, sel);
     }
-    if (waited > 0) ms_log("[mainscreen] mainScreen waited for scene\n");
+    if (waited_scene > 0) ms_log("[mainscreen] mainScreen waited for scene\n");
     /* Phase 2: wait briefly for screens to become non-empty. The
      * scene-create callout may still be queued when the state
      * flips; this covers the gap between "scene queued" and
      * "UIScreen registered in screens". */
-    waited = 0;
-    while (ms_screens_count() == 0 && waited < MS_WAIT_SCREENS_MS) {
-        ms_sleep_ms(MS_POLL_MS);
-        waited += MS_POLL_MS;
+    while (ms_screens_count() == 0 && waited_screens < MS_WAIT_SCREENS_MS) {
+        uint32_t step = ms_poll_step_ms(waited_screens, MS_WAIT_SCREENS_MS);
+        ms_sleep_ms(step);
+        waited_screens += step;
     }
+    if (waited_screens == MS_WAIT_SCREENS_MS) ms_log("[mainscreen] screens wait reached 500 ms\n");
+    else if (waited_screens) ms_log("[mainscreen] mainScreen waited for screens\n");
+    if (waited_scene + waited_screens > 0) ms_boot_mark_wait(waited_scene + waited_screens);
     return ms_call_orig(cls, sel);
 }
 
@@ -417,6 +464,7 @@ void mainscreen_test_configure(const ms_ops_t *ops) {
     ms_sel_count = NULL;
     ms_hooks_installed = 0;
     ms_syms_resolved = 0;
+    ms_boot_wait_logged = 0;
 }
 
 void mainscreen_test_reset(void) {

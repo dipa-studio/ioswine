@@ -1,8 +1,8 @@
 /*
- * device_log_replay_test.c - Replay device-round logs.
+ * device_log_replay_test.c - Replay the 019 device-round logs (task 053).
  *
  * Part 1 pins the exact failure signatures from the two device logs
- * (verbatim excerpts).
+ * (verbatim excerpts; see tests/host/fixtures/).
  * Part 2 replays the logged touch inputs through the REAL touch.c
  * pipeline with the device-faithful async mock (mock_uikit_async.h).
  * It asserts the shared invariants (wrapper count, normalized
@@ -10,23 +10,24 @@
  * branches on whether the drain already fired: on the unpatched
  * tree it asserts the device outcome (queued via _receiveHIDEvent:,
  * filtered stays 0, sendevent=0, tab after=0) and proves the pump
- * delivers; on a fixed tree it asserts the synchronous
+ * delivers; on a lane 01 fixed tree it asserts the synchronous
  * drain already delivered everything. Branching is what lets this
  * test go fully green after the fix instead of pinning the broken
  * behavior forever.
  * Part 3 is the gate: the IOSWINE_TOUCH_SELFTEST=1 tap must reach
  * sendEvent: and flip the tab (after=1, sendevent>=1). It FAILS on
- * the unpatched tree (route A never drains) and PASSES once
- * touch_inject triggers the drain synchronously after queueing
- * (Internal + signal + drain_events, the combined route).
+ * the unpatched tree (route A never drains) and PASSES once lane 01
+ * makes touch_inject trigger the drain synchronously after queueing
+ * (Internal + signal + drain_events, the 052 combined route).
  * Part 4 is diagnostic only: pumping the fetch thread + runloop
  * source by hand proves the queued events were well-formed and
  * would deliver if the drain fired.
  *
- * Dependency: touch route. If fixed
+ * Dependency: lane 01 (touch route). If lane 01 instead fixes this
  * purely by making the fetcher-thread workloop run (no synchronous
  * drain in touch_inject), part 3 stays red: this mock has no
- * workloop to pump, by design.
+ * workloop to pump, by design. That outcome would mean the fix
+ * lives in lane 03's territory, not a failure of this test.
  *
  * Plain cc + ASan/UBSan on Linux host. No Apple code, no device.
  */
@@ -80,8 +81,9 @@ static const char kSelftestLog[] =
 /* touch-019-interactive.txt: wq-create lines 2 and 9, the UIKit
  * misconfiguration line 23, the selftest lines 24-25, and the crash
  * line 423 (devq aidoku-interactive, IPC trace on). The
- * wq_trampoline line is quoted from a trace: it does not appear
- * in the saved log file (interleaved output). */
+ * wq_trampoline line comes from a separate workqueue observation: it
+ * does not appear in the saved log file (interleaved output), only
+ * in the task doc. */
 static const char kInteractiveLog[] =
     "[thread] wq-create tid=0x693d prio=0x644006 workloop id=0x5014b8680 pthread=0x7d9431e000 kport=0x3903\n"
     "[thread] wq-create tid=0x694d prio=0x644005 workloop id=0x50694c800 pthread=0x7d87a94000 kport=0x5d4b\n"
@@ -118,7 +120,7 @@ static void test_log_signatures(void) {
     /* Task-doc trampoline line for the same workloop: reuse entry
      * (WORKLOOP | NEWSPI | REUSE | PRIO_QOS | qos 5), one event. */
     CHECK(strstr(kTrampolineLine, "slot=0 wlh=0x50694c800 flags=0x464005 nevents=1") != NULL);
-    /* UIKit misconfiguration line. */
+    /* UIKit misconfiguration line (lane 04 owns the plist). */
     CHECK(strstr(kInteractiveLog, "Misconfigured Device:  Default Event Timing Profile is missing (/System/Library/EventTimingProfiles/D47.Default.plist)") != NULL);
 }
 
@@ -172,10 +174,10 @@ static void test_replay_logged_inputs(void) {
     }
 
     /* Shared invariants, drain or no drain: every event was
-     * accepted through _receiveHIDEventInternal: (route D, the
-     * default) with NORMALIZED coords (finding: last
+     * accepted through _receiveHIDEventInternal: (route D, the 020
+     * lane 01 default) with NORMALIZED coords (019 finding 1: last
      * DOWN was (100, 776) -> (0.2778, 0.97)), the context id is
-     * stamped via BKSHIDEventSetDigitizerInfo (the
+     * stamped via BKSHIDEventSetDigitizerInfo (020 lane 02; the
      * guessed 0xb0005 field is NOT written by default), the sender
      * id follows it, and no drop counters fired. */
     CHECK(g_direct_internal_count == 6);
@@ -218,7 +220,7 @@ static void test_replay_logged_inputs(void) {
             CHECK(strstr(g_log_buf, "[touch] sendEvent: reached with touch count 1\n") != NULL);
         }
     } else {
-        /* Fixed tree: the synchronous drain in touch_inject
+        /* Lane 01 fixed tree: the synchronous drain in touch_inject
          * already delivered all six events (raw 0, tab flipped). */
         CHECK(g_raw_queue_count == 0);
         CHECK(g_filtered_queue_count == 0);
@@ -256,7 +258,7 @@ static void test_selftest_gate(void) {
     CHECK(strstr(g_log_buf, "[touch] down x=107 y=791 id=0\n") != NULL);
     CHECK(strstr(g_log_buf, "[touch] up x=107 y=791 id=0\n") != NULL);
     /* GATE: fails on the unpatched tree (after=0, sendevent=0),
-     * passes once the drain is triggered in touch_inject. */
+     * passes once lane 01 triggers the drain in touch_inject. */
     CHECK(strstr(g_log_buf, "[touch] selftest tab before=0 after=1\n") != NULL);
     CHECK(touch_test_sendevent_count() >= 1);
     CHECK(g_window_send_event_count >= 1);

@@ -1,0 +1,20 @@
+// SPDX-License-Identifier: MIT
+#version 450
+layout(local_size_x=8, local_size_y=8) in;
+layout(set=0, binding=0) uniform sampler2D scene;
+layout(set=0, binding=1, rgba8) uniform writeonly image2D reduced;
+layout(push_constant) uniform Down { ivec2 size; ivec2 origin; int step; } p;
+void main() {
+    ivec2 id = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(id, p.size))) return;
+    ivec2 first = p.origin + id * p.step;
+    vec2 inv = 1.0 / vec2(textureSize(scene, 0));
+    // Each linear fetch at an integer boundary averages a 2x2 footprint.
+    // At the real canvas edge the sampler repeats the last scene texel.
+    int stride = min(p.step, 2);
+    vec4 total = vec4(0);
+    for (int y = 0; y < p.step; y += stride)
+        for (int x = 0; x < p.step; x += stride)
+            total += textureLod(scene, (first + vec2(x, y) + 0.5 * stride) * inv, 0.0);
+    imageStore(reduced, id, total * float(stride * stride) / float(p.step * p.step));
+}

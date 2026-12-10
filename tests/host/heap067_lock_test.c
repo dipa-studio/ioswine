@@ -1,11 +1,11 @@
 /*
- * heap067_lock_test.c - Host test for locks.
+ * heap067_lock_test.c - Host test for ioswine task 067 lane 01 (locks).
  *
  * Covers the ulock / psynch primitives in libsystem_kernel/src/thread.c:
  *
  *   H2 (PRIMARY, fails on base, passes with the fix): ulock_wait ignores
  *   the operation and always does a 32-bit FUTEX_WAIT_PRIVATE, even for
- *   UL_COMPARE_AND_WAIT64 (op 2). libdispatch's dispatch_once waits
+ *   UL_COMPARE_AND_WAIT64 (op 5). libdispatch's dispatch_once waits
  *   exactly that way, on a 64-bit thread-pointer predicate. If the waker
  *   stores a new 64-bit value whose LOW 32 bits equal the waited value's
  *   low 32 bits, the 32-bit entry check still passes, so a waiter that
@@ -23,6 +23,10 @@
  *   - normal wake: the waiter is already asleep when the value changes
  *     and the wake fires, so it wakes normally on both.
  *   - 8 waiters on one predicate, same low32: all must return.
+ *
+ *   Slot collision (fails before the wake-all fix): two 64-bit words
+ *   that share a generation slot; a single wake for the second word
+ *   must reach its waiter even when the first word's waiter slept first.
  *
  *   Hammer (mutual exclusion, passes on base and with the fix;
  *   regression guard for the 32-bit path):
@@ -48,13 +52,13 @@
  *
  * Build (mirrors tests/host/psynch_mutex_test.c):
  *   cc -DTHREAD_HOST_TEST=1 -O1 -g -fsanitize=address,undefined \
- *      tests/heap067_lock_test.c libsystem_kernel/src/thread.c -lpthread
+ *      tests/host/heap067_lock_test.c <src copy with host-shim linux.h>/thread.c -lpthread
  * The test uses real host pthreads and real futex syscalls via the
  * host-shim linux.h. Waiter threads are detached; the main thread polls
  * their return flags with a deadline, so a stuck waiter fails the test
  * instead of hanging the suite.
  */
-#define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE 1 /* usleep under -std=gnu11 */
 #include <assert.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -67,6 +71,8 @@
 /* Declarations from libsystem_kernel/src/thread.c (compiled with -DTHREAD_HOST_TEST). */
 int lsk_ulock_wait(uint32_t op, void *addr, uint64_t val, uint32_t timeout_us)
     __asm__("___ulock_wait");
+int lsk_ulock_wait2(uint32_t op, void *addr, uint64_t val, uint64_t timeout_ns, uint64_t val2)
+    __asm__("___ulock_wait2");
 int lsk_ulock_wake(uint32_t op, void *addr, uint64_t wake_val)
     __asm__("___ulock_wake");
 int lsk_psynch_mutexwait(void *mutex, uint32_t mgen, uint32_t ugen, uint64_t tid, uint32_t flags)
@@ -113,7 +119,9 @@ static int g_failures = 0;
 } while (0)
 
 #define UL_COMPARE_AND_WAIT 1u
-#define UL_COMPARE_AND_WAIT64 2u
+#define UL_UNFAIR_LOCK 2u
+#define ULF_NO_ERRNO 0x01000000u
+#define UL_COMPARE_AND_WAIT64 5u /* xnu bsd/sys/ulock.h; 2 is UL_UNFAIR_LOCK (32-bit) */
 #define ULF_WAKE_ALL 0x100u
 
 /* Poll until *flag is set, or the deadline (ms) passes. Returns 1 if set. */
@@ -253,11 +261,11 @@ struct h2_multi {
 
 static void *h2_multi_waiter(void *arg) {
     struct h2_multi *m = (struct h2_multi *)arg;
-    int idx = (int)__atomic_fetch_add(&m->ready_count, 1, __ATOMIC_RELAXED);
+    int idx = atomic_fetch_add_explicit(&m->ready_count, 1, memory_order_relaxed);
     while (!atomic_load(&m->go)) usleep(200);
     m->retval[idx] = lsk_ulock_wait(UL_COMPARE_AND_WAIT64, (void *)m->pred,
                                     m->wait_val, 500000);
-    __atomic_fetch_add(&m->done_count, 1, __ATOMIC_RELAXED);
+    atomic_fetch_add_explicit(&m->done_count, 1, memory_order_relaxed);
     return NULL;
 }
 
@@ -298,7 +306,95 @@ static void test_h2_eight_waiters(void) {
     }
 }
 
+/* Slot collision. Waiter A sleeps on words[0], then waiter B on
+ * words[8]: 64 bytes apart inside a 128-byte aligned block, so the
+ * addresses differ only in bit 6 and hash to the same generation slot.
+ * A single (non-WAKE_ALL) wake for words[8] must reach B. Waking one
+ * futex sleeper on the shared slot picks A (spurious, A sleeps again)
+ * and leaves B asleep until its 2 s timeout (-60). */
+static void test_h2_slot_collision(void) {
+    static _Alignas(128) volatile uint64_t words[16];
+    struct h2_arg a, b;
+    pthread_t ta, tb;
+    memset(&a, 0, sizeof(a));
+    memset(&b, 0, sizeof(b));
+    words[0] = words[8] = 7;
+    a.pred = &words[0];
+    b.pred = &words[8];
+    a.wait_val = b.wait_val = 7;
+    a.timeout_us = b.timeout_us = 2000000;
+    a.retval = b.retval = -999;
+    atomic_init(&a.go, 1);
+    atomic_init(&b.go, 1);
+    assert(pthread_create(&ta, NULL, h2_waiter, &a) == 0);
+    CHECK(wait_for_flag(&a.ready, 5000));
+    usleep(50000); /* let A reach the futex before B */
+    assert(pthread_create(&tb, NULL, h2_waiter, &b) == 0);
+    CHECK(wait_for_flag(&b.ready, 5000));
+    usleep(50000);
+    __atomic_store_n(&words[8], 8, __ATOMIC_RELEASE);
+    lsk_ulock_wake(UL_COMPARE_AND_WAIT64, (void *)&words[8], 0);
+    CHECK(wait_for_flag(&b.done, 1000)); /* well before B's timeout */
+    __atomic_store_n(&words[0], 8, __ATOMIC_RELEASE);
+    lsk_ulock_wake(UL_COMPARE_AND_WAIT64, (void *)&words[0], 0);
+    assert(pthread_join(tb, NULL) == 0);
+    assert(pthread_join(ta, NULL) == 0);
+    CHECK(b.retval == 1);
+}
+
 /* ================= Hammer: os_unfair_lock-style 32-bit lock ================= */
+
+struct unfair_call {
+    uint32_t *word;
+    int result;
+};
+
+static void *unfair_wait_thread(void *arg) {
+    struct unfair_call *call = arg;
+    call->result = lsk_ulock_wait2(UL_UNFAIR_LOCK | ULF_NO_ERRNO, call->word, 0x103, 5000000000ULL, 0);
+    return NULL;
+}
+
+/* A mismatching expected value never sleeps. XNU counts the *other*
+ * calls on that address even on this return path; use it as a rendezvous
+ * before issuing the wake, rather than guessing when a thread is asleep. */
+static int await_unfair_count(uint32_t *word, int count) {
+    for (int i = 0; i < 1000; i++) {
+        if (lsk_ulock_wait(UL_UNFAIR_LOCK | ULF_NO_ERRNO, word, 7, 0) == count) return 1;
+        usleep(1000);
+    }
+    return 0;
+}
+
+static void test_unfair_wait_count(void) {
+    _Alignas(256) uint32_t words[65] = { [0] = 0x103, [64] = 0x103 };
+    const uint32_t op = UL_UNFAIR_LOCK | ULF_NO_ERRNO;
+    struct unfair_call calls[3] = {{words, -1}, {words, -1}, {words + 64, -1}};
+    pthread_t threads[3];
+    CHECK(lsk_ulock_wait(op, words, 7, 0) == 0);
+    CHECK(lsk_ulock_wait2(op, words, 0x100000103ULL, 1000000, 0) == 0);
+    CHECK(lsk_ulock_wait(op, words, 0x103, 1000) == -60);
+    CHECK(lsk_ulock_wait(op, NULL, 0, 0) == -22);
+    CHECK(lsk_ulock_wait(op, (char *)words + 1, 0, 0) == -22);
+    CHECK(lsk_ulock_wait(op, (void *)(uintptr_t)4, 0, 1000) == -14);
+    CHECK(lsk_ulock_wait2(UL_UNFAIR_LOCK, words, 0x103, 1000000, 0) == -1 && g_last_errno == 60);
+
+    for (int i = 0; i < 3; i++) assert(pthread_create(&threads[i], NULL, unfair_wait_thread, &calls[i]) == 0);
+    CHECK(await_unfair_count(words, 2));
+    CHECK(await_unfair_count(words + 64, 1)); /* hash collision, distinct count */
+    __atomic_store_n(words + 64, 0, __ATOMIC_RELEASE);
+    lsk_ulock_wake(op, words + 64, 0);
+    assert(pthread_join(threads[2], NULL) == 0);
+    CHECK(calls[2].result == 0); /* pthread_dependency_wait_np's single waiter */
+
+    __atomic_store_n(words, 0, __ATOMIC_RELEASE);
+    lsk_ulock_wake(op | ULF_WAKE_ALL, words, 0);
+    assert(pthread_join(threads[0], NULL) == 0);
+    assert(pthread_join(threads[1], NULL) == 0);
+    CHECK((calls[0].result == 1 && calls[1].result == 0) ||
+          (calls[1].result == 1 && calls[0].result == 0));
+    CHECK(lsk_ulock_wait(op, words, 0x103, 0) == 0);
+}
 
 typedef struct { volatile uint32_t v; } my_ulock_t;
 
@@ -398,6 +494,8 @@ int main(void) {
     test_h2_low32_differs();
     test_h2_normal_wake();
     test_h2_eight_waiters();
+    test_h2_slot_collision();
+    test_unfair_wait_count();
     test_ulock_hammer();
     test_mutex_sanity();
     printf("heap067_lock_test: %d checks, %d failures\n", g_checks, g_failures);

@@ -1,5 +1,6 @@
 /*
- * common.h - shared helpers for the ipc-xnu scenario tests.
+ * common.h - shared helpers for the ipc-xnu scenario tests
+ * (task 011, Wave 2, Harness-Tests lane).
  *
  * Each test binary is a single translation unit that includes this
  * file and defines its own main. The counters below are static so

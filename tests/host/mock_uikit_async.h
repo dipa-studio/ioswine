@@ -1,11 +1,11 @@
 /* mock_uikit_async.h - Device-faithful async UIKit mock for touch.c host tests.
  *
- * Derived from the touch_test.c mock, with one deliberate
- * difference from device findings: real UIKit _receiveHIDEvent: only
+ * Derived from the touch_test.c mock (019 lane 01/07), with one deliberate
+ * difference, the 019 device finding: real UIKit _receiveHIDEvent: only
  * retains the event and performs the block on the fetcher thread. It does
- * NOT drain synchronously. The original mock ran the whole fetch-thread +
+ * NOT drain synchronously. The 019 mock ran the whole fetch-thread +
  * dispatcher + drain chain synchronously inside the wrapper, which is why
- * route A passed host checks while the device logged
+ * route A passed all 40219 host checks while the device logged
  * "queued via _receiveHIDEvent:" + "queue filtered=0" and sendevent=0.
  *
  * This mock models the device faithfully:
@@ -16,13 +16,13 @@
  *     source: drainEventsIntoEnvironment: delivers the queued events to
  *     -[UIApplication sendEvent:] and, when the event context id matches
  *     the key window _contextId, on to -[UIWindow sendEvent:] (hit-test
- *     by context id). A context-id mismatch reproduces the issue:
+ *     by context id). A context-id mismatch reproduces the 052 symptom:
  *     sendEvent: reached, window sendEvent: never ran, tab did not switch.
  *
  * A test that only injects and never pumps must therefore see sendevent=0
- * on the unpatched tree; making touch_inject trigger the
+ * on the unpatched tree; a lane 01 fix that makes touch_inject trigger the
  * drain synchronously after queueing (route A + signal + drain_events,
- * the combined route) turns it green. The test-side pump functions
+ * the 052 combined route) turns it green. The test-side pump functions
  * exist only as a diagnostic: they prove the queued events are
  * well-formed and would deliver if the drain fired.
  *
@@ -30,7 +30,7 @@
  * GP/FP params, sound only because touch.c lives in another TU (no LTO).
  * No Apple code, no device needed.
  *
- * Adds the KIF branch of route C (touch.c
+ * 021 lane 10 adds the KIF branch of route C (touch.c
  * touch_deliver_direct): -[UIApplication _touchesEvent] +
  * _clearTouches + _setHIDEvent: + _addTouch:forDelayedDelivery:NO +
  * sendEvent:, plus the interim TouchUpInside hack (sendActions-
@@ -93,7 +93,7 @@ typedef struct mock_hid_event {
     uint32_t options;
     int64_t disp_integrated;
     int64_t context_id;
-    uint32_t bks_context_id; /* BKSHIDEventSetDigitizerInfo stamp */
+    uint32_t bks_context_id; /* 020 lane 02: BKSHIDEventSetDigitizerInfo stamp */
     int bks_calls;
     uint64_t sender_id;
     int n_children;
@@ -141,7 +141,7 @@ typedef struct {
     int loc_set;
     int loc_reset;
     void *hidEvent;
-    /* Retain count. The mock used to ignore release
+    /* 067 integrator: retain count. The mock used to ignore release
      * entirely (no "release" selector mapping, no handler) and
      * retain was a bare return with no count, so every allocated
      * touch leaked its pool slot and the 16-slot pool exhausted
@@ -174,7 +174,7 @@ static int g_fake_touch_cls;
 static int g_fake_touches_event_cls;
 static int g_fake_nsset_cls;
 static int g_fake_view_cls;
-static int g_fake_control_cls; /* UIControl, for the KIF TouchUpInside hack. */
+static int g_fake_control_cls; /* UIControl, for the KIF TouchUpInside hack (021). */
 
 static fake_app_layout_t g_fake_app_obj;
 static fake_disp_layout_t g_fake_disp_obj;
@@ -231,7 +231,7 @@ static int g_sel_init;
 static int g_sel_drain_events;
 static int g_sel_dispatcher_received;
 static int g_sel_set_event_timestamp;
-/* KIF route C selectors. */
+/* KIF route C selectors (021 lane 10). */
 static int g_sel_touches_event;
 static int g_sel_clear_touches;
 static int g_sel_add_touch;
@@ -328,7 +328,7 @@ static int g_direct_send_event_count = 0;
 static fake_touch_t *g_last_direct_touch = NULL;
 static long g_last_direct_phase = -1;
 
-/* KIF route C shared event: the app's shared
+/* KIF route C shared event (021 lane 10): the app's shared
  * UITouchesEvent, reused across phases, plus its one-object set.
  * g_kif_hit_is_control is test-controlled per tap: 1 = the hit view
  * has a UIControl ancestor (tab/button taps fire the interim
@@ -528,7 +528,7 @@ static void mock_IOHIDEventSetSenderID(void *ev_v, uint64_t senderID) {
     ev->sender_id = senderID;
 }
 
-/* BKSHIDEventSetDigitizerInfo stamp, the real context-id
+/* 020 lane 02: BKSHIDEventSetDigitizerInfo stamp, the real context-id
  * setter now that the guessed 0xb0005 field write is opt-in. */
 static void mock_BKSHIDEventSetDigitizerInfo(void *ev_v, uint32_t contextID,
                                              uint8_t a, uint8_t b, void *c,
@@ -603,7 +603,8 @@ static int mock_async_snapshot(void *event) {
  * rect) plus the context-id gate. A tap is a DOWN inside the tab
  * rect followed by an UP for the same finger. An event whose
  * context id does not match the key window _contextId never reaches
- * the window: sendEvent: fired, window sendEvent: never ran, tab did not switch. A zero context id
+ * the window: that is the 052 symptom (sendEvent: fired, window
+ * sendEvent: never ran, tab did not switch). A zero context id
  * means touch.c found no window context to set, so it passes. */
 static void mock_deliver_queued(mock_queued_event_t *q) {
     if (!q || q->delivered) return;
@@ -661,7 +662,7 @@ static void mock_receive_internal(void *fetcher, void *event) {
  * fetch thread. The mock enqueues the snapshot (raw queue grows,
  * filtered stays 0) and returns WITHOUT draining. If nothing ever
  * runs the fetch thread or fires the main runloop source, the event
- * never reaches sendEvent: matching the device log. */
+ * never reaches sendEvent: exactly the 019 device log. */
 static void mock_wrapper_receive(void *fetcher, void *event) {
     (void)fetcher;
     g_wrapper_receive_count++;
@@ -775,8 +776,8 @@ static void mock_orig_send_event(void *self, void *cmd, void *event) {
     /* UIApplication sendEvent: forwards to the key window, unless this
      * is an HID delivery whose context id does not match the key
      * window _contextId: _UIEventDispatcher hit-tests by context id,
-     * and a mismatch means the touch has no window (sendEvent:
-     * reached with touch count 1, window sendEvent: never
+     * and a mismatch means the touch has no window (the 052 symptom:
+     * sendEvent: reached with touch count 1, window sendEvent: never
      * ran). The direct path (UITouchesEvent, window set on the touch)
      * is never gated. */
     if (!g_drain_current_is_hid || g_drain_current_ctx == 0 ||
@@ -817,7 +818,7 @@ static int is_fake_touch(void *obj) {
 }
 
 static int is_fake_touches_event(void *obj) {
-    if (obj == &g_kif_shared_event) return 1; /* KIF shared event. */
+    if (obj == &g_kif_shared_event) return 1; /* KIF shared event (021). */
     for (int i = 0; i < MAX_MOCK_TOUCHES; i++) {
         if (obj == &g_fake_event_pool[i]) return 1;
     }
@@ -825,7 +826,7 @@ static int is_fake_touches_event(void *obj) {
 }
 
 static int is_fake_nsset(void *obj) {
-    if (obj == &g_kif_shared_set) return 1; /* KIF shared set. */
+    if (obj == &g_kif_shared_set) return 1; /* KIF shared set (021). */
     for (int i = 0; i < MAX_MOCK_TOUCHES; i++) {
         if (obj == &g_fake_set_pool[i]) return 1;
     }
@@ -1004,7 +1005,7 @@ static void *mock_sel_registerName(const char *name) {
     if (strcmp(name, "drainEventsIntoEnvironment:") == 0) return &g_sel_drain_events;
     if (strcmp(name, "eventFetcherDidReceiveEvents:") == 0) return &g_sel_dispatcher_received;
     if (strcmp(name, "_setTimestamp:") == 0) return &g_sel_set_event_timestamp;
-    /* KIF route C selectors. */
+    /* KIF route C selectors (021 lane 10). */
     if (strcmp(name, "_touchesEvent") == 0) return &g_sel_touches_event;
     if (strcmp(name, "_clearTouches") == 0) return &g_sel_clear_touches;
     if (strcmp(name, "_addTouch:forDelayedDelivery:") == 0) return &g_sel_add_touch;
@@ -1013,7 +1014,7 @@ static void *mock_sel_registerName(const char *name) {
     if (strcmp(name, "superview") == 0) return &g_sel_superview;
     if (strcmp(name, "sendActionsForControlEvents:") == 0) return &g_sel_send_actions;
     if (strcmp(name, "retain") == 0) return &g_sel_retain;
-    /* "release" was unmapped (NULL), so every
+    /* 067 integrator: "release" was unmapped (NULL), so every
      * [touch release] in the tree was a no-op in this mock. */
     if (strcmp(name, "release") == 0) return &g_sel_release;
     return NULL;
@@ -1057,7 +1058,7 @@ static void *mock_objc_msgSend(void *obj, void *sel, void *a1, void *a2,
             if (target == &g_sel_set_touches_priv && !g_hide_set_touches) return (void *)(uintptr_t)1;
             if (target == &g_sel_set_touches && !g_hide_set_touches) return (void *)(uintptr_t)1;
             if (target == &g_sel_set_event_timestamp) return (void *)(uintptr_t)1;
-            /* KIF shared event: clear/add/setHID always respond. */
+            /* KIF shared event (021): clear/add/setHID always respond. */
             if (target == &g_sel_clear_touches) return (void *)(uintptr_t)1;
             if (target == &g_sel_add_touch) return (void *)(uintptr_t)1;
             if (target == &g_sel_set_hid_event_kif) return (void *)(uintptr_t)1;
@@ -1092,7 +1093,7 @@ static void *mock_objc_msgSend(void *obj, void *sel, void *a1, void *a2,
         mock_wrapper_receive(obj, a1);
         return NULL;
     }
-    /* KIF route C: the app's shared UITouchesEvent,
+    /* KIF route C (021 lane 10): the app's shared UITouchesEvent,
      * cleared/attached per phase, plus the interim TouchUpInside
      * hack walk (isKindOfClass: UIControl, superview, sendActions-
      * ForControlEvents:). The hit view is always the mock hit view;
@@ -1126,13 +1127,17 @@ static void *mock_objc_msgSend(void *obj, void *sel, void *a1, void *a2,
         return NULL;
     }
     if (is_fake_touch(obj) && sel == &g_sel_retain) {
-        /* Bump the count; alloc sets it to 1. */
+        /* 067 integrator: was a bare return obj with no count. Bump
+         * the count; alloc sets it to 1. */
         ((fake_touch_t *)obj)->refcount++;
         return obj;
     }
     if (is_fake_touch(obj) && sel == &g_sel_release) {
-        /* Release frees at refcount 0; guarded against underflow
-         * (a release of an already-freed slot is a no-op, never a double free). */
+        /* 067 integrator: release was unmapped and a no-op, so the
+         * 16-slot touch pool never freed and the 240-tap storm
+         * failed every DOWN after the 16th. Real ObjC frees at
+         * refcount 0. Guarded against underflow (a release of an
+         * already-freed slot is a no-op, never a double free). */
         fake_touch_t *t = (fake_touch_t *)obj;
         if (t->refcount > 0) t->refcount--;
         if (t->refcount == 0) {
@@ -1181,7 +1186,7 @@ static void *mock_objc_msgSend(void *obj, void *sel, void *a1, void *a2,
                     g_fake_touch_pool_used[i] = 1;
                     memset(&g_fake_touch_pool[i], 0, sizeof(fake_touch_t));
                     g_fake_touch_pool[i].isa = &g_fake_touch_cls;
-                    /* Alloc owns the +1, as in real ObjC. */
+                    /* 067 integrator: alloc owns the +1, as in real ObjC. */
                     g_fake_touch_pool[i].refcount = 1;
                     g_touch_alloc_count++;
                     return &g_fake_touch_pool[i];
@@ -1353,7 +1358,7 @@ static void mock_log(const char *msg, size_t len) {
 }
 
 /* Shared ops + fixture for tests built on this mock. Route D is the
- * default (no DIRECT/QUEUE env): touch_inject
+ * default since 020 lane 01 (no DIRECT/QUEUE env): touch_inject
  * delivers synchronously through _receiveHIDEventInternal:. Route A
  * (IOSWINE_TOUCH_QUEUE=1) still enqueues only through the wrapper, so
  * a test that injects on route A without pumping sees the device

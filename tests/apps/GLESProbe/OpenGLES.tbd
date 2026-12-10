@@ -1,0 +1,26 @@
+--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-ios ]
+install-name: '/System/Library/Frameworks/OpenGLES.framework/OpenGLES'
+exports:
+  - targets: [ arm64-ios ]
+    objc-classes: [ EAGLContext, EAGLSharegroup ]
+    symbols: [ _glGetString, _glClearColor, _glClear, _glGetError,
+               _glViewport, _glGetIntegerv,
+               _glGenFramebuffers, _glBindFramebuffer, _glDeleteFramebuffers,
+               _glFramebufferRenderbuffer, _glCheckFramebufferStatus,
+               _glGenRenderbuffers, _glBindRenderbuffer, _glDeleteRenderbuffers,
+               _glRenderbufferStorage, _glRenderbufferStorageMultisampleAPPLE,
+               _glResolveMultisampleFramebufferAPPLE,
+               _glGetRenderbufferParameteriv, _glFlush, _glFinish,
+               _glLabelObjectEXT, _glInsertEventMarkerEXT,
+               _glPushGroupMarkerEXT, _glPopGroupMarkerEXT,
+               _glCreateShader, _glShaderSource, _glCompileShader,
+               _glGetShaderiv, _glGetShaderInfoLog, _glDeleteShader,
+               _glCreateProgram, _glAttachShader, _glBindAttribLocation,
+               _glLinkProgram, _glGetProgramiv, _glGetProgramInfoLog,
+               _glUseProgram, _glDeleteProgram,
+               _glGenBuffers, _glBindBuffer, _glBufferData, _glDeleteBuffers,
+               _glEnableVertexAttribArray, _glDisableVertexAttribArray,
+               _glVertexAttribPointer, _glDrawArrays, _glReadPixels ]
+...

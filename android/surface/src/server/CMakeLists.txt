@@ -14,14 +14,26 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 # Experimental EGL texture-upload path (server_egl.c). OFF by default:
 # it is written but not compiled/tested on device; see server_egl.c.
 option(IOSWINE_USE_EGL "Enable experimental EGL presentation path" OFF)
+option(IOSWINE_AHB_SCANOUT "Accept a trusted Metal helper's AHardwareBuffers (API 29+)" OFF)
+option(IOSWINE_SCANOUT_TWO_CREDITS "Accept negotiated two-credit IWC1 submissions (API 31+)" OFF)
+option(IOSWINE_SCANOUT_TIMING "Tag full-scene buffers with the owning presenter's preferred FrameTimeline" OFF)
+set(IOSWINE_TIMING_INCLUDE "${CMAKE_CURRENT_SOURCE_DIR}/../../../../tests/apps/MetalDrawableProbe/timing" CACHE PATH "Directory containing frame_marker.h")
+
+# Guest wire codecs shared with libsystem_kernel; -iquote keeps its errno.h
+# away from <errno.h>.
+set(IOSWINE_LSK_SRC "${CMAKE_CURRENT_SOURCE_DIR}/../../../../libsystem_kernel/src")
 
 add_library(ioswine-surface SHARED
     server.c
+    presenter_jni.c
+    document_picker.c
+    safari_bridge.c
+    media_export_bridge.c
     sysinfo.c
-    ui.c
     ../common/protocol.c
     ../common/touch_input.c
-    $ENV{ANDROID_NDK_HOME}/sources/android/native_app_glue/android_native_app_glue.c
+    ${IOSWINE_LSK_SRC}/export_share_bridge.c
+    ${IOSWINE_LSK_SRC}/photos_bridge.c
 )
 
 if(IOSWINE_USE_EGL)
@@ -29,9 +41,31 @@ if(IOSWINE_USE_EGL)
     target_compile_definitions(ioswine-surface PRIVATE IOSWINE_USE_EGL=1)
 endif()
 
+if(IOSWINE_AHB_SCANOUT)
+    target_sources(ioswine-surface PRIVATE scanout.c)
+    target_compile_definitions(ioswine-surface PRIVATE IOSWINE_AHB_SCANOUT=1)
+endif()
+
+if(IOSWINE_SCANOUT_TWO_CREDITS)
+    if(NOT IOSWINE_AHB_SCANOUT)
+        message(FATAL_ERROR "IOSWINE_SCANOUT_TWO_CREDITS requires IOSWINE_AHB_SCANOUT")
+    endif()
+    target_compile_definitions(ioswine-surface PRIVATE IOSWINE_SCANOUT_TWO_CREDITS=1)
+    target_link_libraries(ioswine-surface dl)
+endif()
+
+if(IOSWINE_SCANOUT_TIMING)
+    if(NOT IOSWINE_AHB_SCANOUT)
+        message(FATAL_ERROR "IOSWINE_SCANOUT_TIMING requires IOSWINE_AHB_SCANOUT")
+    endif()
+    target_sources(ioswine-surface PRIVATE scanout_timing.c)
+    target_compile_definitions(ioswine-surface PRIVATE IOSWINE_SCANOUT_TIMING=1)
+    target_include_directories(ioswine-surface PRIVATE "${IOSWINE_TIMING_INCLUDE}")
+    target_link_libraries(ioswine-surface dl)
+endif()
+
 target_include_directories(ioswine-surface PRIVATE
     ../common
-    $ENV{ANDROID_NDK_HOME}/sources/android/native_app_glue
 )
 
 target_link_libraries(ioswine-surface
@@ -41,5 +75,5 @@ target_link_libraries(ioswine-surface
     GLESv2
 )
 
-# Keep the .so small and free of unused glue symbols.
-target_compile_options(ioswine-surface PRIVATE -Wall -Wextra -O2 -fvisibility=hidden)
+target_compile_definitions(ioswine-surface PRIVATE ESB_CODEC_ONLY=1 PHOTOS_WIRE_ONLY=1)
+target_compile_options(ioswine-surface PRIVATE -Wall -Wextra -O2 -fvisibility=hidden -iquote "${IOSWINE_LSK_SRC}")

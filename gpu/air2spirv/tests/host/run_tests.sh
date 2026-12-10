@@ -29,8 +29,8 @@ set -e
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 SRC="$ROOT/src"
 TESTS="$ROOT/tests/host"
-TOOLS="$ROOT/tools"
-NDK_CLANG="$HOME/workspace/tools/android-ndk-r28c/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android34-clang"
+TOOLS="$ROOT/tools"; [ -f "$TOOLS/metallib_scan.py" ] || TOOLS="$ROOT/../../tools"
+NDK_CLANG="${NDK_CLANG:-$HOME/workspace/tools/android-ndk-r28c/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android34-clang}"
 FUZZ_ITERS="${1:-20000}"
 BUILD="$(mktemp -d /tmp/a2s-tests.XXXXXX)"
 SPV_DIR="$BUILD/spv"
@@ -39,7 +39,7 @@ METALLIB="$BUILD/synth.metallib"
 echo "build dir: $BUILD"
 
 echo "== NDK freestanding check =="
-for f in metallib bitcode air2spirv; do
+for f in metallib bitcode air2spirv air_translate; do
     "$NDK_CLANG" -std=c99 -ffreestanding -Wall -Wextra -Werror -O2 \
         -I"$SRC" -c "$SRC/$f.c" -o "$BUILD/$f.o"
     echo "  OK $f.c"
@@ -53,6 +53,11 @@ for t in metallib bitcode air2spirv; do
         -o "$BUILD/${t}_test" "$TESTS/${t}_test.c" "$SRC/$t.c"
     echo "  OK ${t}_test"
 done
+"$CC" -std=c99 -Wall -Wextra -O1 -g -fsanitize=address,undefined \
+    -fno-sanitize-recover=all -I"$SRC" \
+    -o "$BUILD/air_translate_test" "$TESTS/air_translate_test.c" \
+    "$SRC/bitcode.c" "$SRC/air2spirv.c" "$SRC/air_translate.c"
+echo "  OK air_translate_test"
 
 echo "== metallib_test (fuzz $FUZZ_ITERS) =="
 "$BUILD/metallib_test" "$FUZZ_ITERS" "$METALLIB"
@@ -63,6 +68,9 @@ echo "== bitcode_test (fuzz $FUZZ_ITERS) =="
 echo "== air2spirv_test =="
 mkdir -p "$SPV_DIR"
 "$BUILD/air2spirv_test" "$SPV_DIR"
+
+echo "== air_translate_test =="
+"$BUILD/air_translate_test"
 
 echo "== metallib_scan.py on the synthetic file =="
 python3 "$TOOLS/metallib_scan.py" "$METALLIB" | tee "$BUILD/scan.txt"
@@ -89,13 +97,43 @@ echo "  2015 reconstruction OK (container parses; HASH mismatches expected)"
 
 if command -v spirv-val >/dev/null 2>&1; then
     echo "== spirv-val =="
-    for f in vertex fragment fragment_color; do
+    for f in vertex fragment fragment_color fragment_fetch; do
         spirv-val "$SPV_DIR/$f.spv"
         echo "  OK $f.spv"
     done
 else
     echo "spirv-val not found, skipping external validation"
     exit 1
+fi
+
+# 087: per-entry walk of locally extracted Flutter Impeller metallibs
+# (never committed). Fetch-consuming fragments must be typed rejects,
+# never template output; every translated module must pass spirv-val.
+FLUTTER_LIBS="$(ls /tmp/opencode/flutter-metallib-*.metallib 2>/dev/null || true)"
+if [ -n "$FLUTTER_LIBS" ]; then
+    echo "== Flutter Impeller corpus =="
+    for mode in plain asan; do
+        flags=""
+        [ "$mode" = asan ] && flags="-fsanitize=address,undefined -fno-sanitize-recover=all"
+        "$CC" -std=c99 -Wall -Wextra -Werror -O1 -g $flags -I"$SRC" -o "$BUILD/flutter_corpus_$mode" \
+            "$TESTS/flutter_corpus.c" "$SRC/bitcode.c" "$SRC/air2spirv.c" "$SRC/air_translate.c" "$SRC/metallib.c"
+        mkdir -p "$BUILD/flutter_$mode"
+        "$BUILD/flutter_corpus_$mode" "$BUILD/flutter_$mode" $FLUTTER_LIBS > "$BUILD/flutter_$mode.txt"
+    done
+    cmp "$BUILD/flutter_plain.txt" "$BUILD/flutter_asan.txt"
+    grep -E "SUMMARY|TOTAL" "$BUILD/flutter_plain.txt"
+    if grep -E "fetch.*OK|OK.*framebuffer" "$BUILD/flutter_plain.txt" | grep -v "permission only" | grep -q .; then
+        echo "FAIL: fetch-consuming entry was template-translated"; exit 1
+    fi
+    nval=0
+    for f in "$BUILD"/flutter_plain/*.spv; do
+        [ -f "$f" ] || continue
+        spirv-val "$f" || { echo "FAIL: spirv-val $f"; exit 1; }
+        nval=$((nval + 1))
+    done
+    echo "  spirv-val: $nval Flutter modules"
+else
+    echo "Flutter metallibs not extracted; skipping corpus walk"
 fi
 
 if command -v spirv-dis >/dev/null 2>&1; then

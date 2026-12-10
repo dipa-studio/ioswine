@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: MIT
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D scene;
+layout(set = 0, binding = 1, rgba8) uniform writeonly image2D reduced;
+layout(push_constant) uniform DownMaterial {
+    ivec2 size;
+    ivec2 origin;
+    int step;
+    uint flags;
+    float luma_amount;
+    float saturation;
+    vec4 luma_coeff;
+    float brightness;
+} p;
+
+vec4 apply_material(vec4 c) {
+    // Strict 23G90 forward order: luminanceCurveMap -> colorSaturate -> colorBrightness.
+    if ((p.flags & 1u) != 0u && p.luma_amount > 0.0) {
+        // The curve maps straight luminance: unpremultiply, map, premultiply.
+        // A transparent texel stays transparent (no glow over clear regions).
+        vec3 rgb = c.a > 0.0 ? clamp(c.rgb / c.a, 0.0, 1.0) : vec3(0.0);
+        float x = dot(rgb, vec3(0.2125, 0.7154, 0.0721));
+        x = clamp((((p.luma_coeff.x * x) + p.luma_coeff.y) * x + p.luma_coeff.z) * x + p.luma_coeff.w, 0.0, 1.0);
+        c.rgb = mix(rgb, vec3(x), p.luma_amount) * c.a;
+    }
+    bool color_op = false;
+    if ((p.flags & 2u) != 0u && p.saturation != 1.0) {
+        const vec3 luma = vec3(0.2126, 0.7152, 0.0722);
+        vec3 off = (1.0 - p.saturation) * luma;
+        // 23G90 CAColorMatrixMakeSaturation has 0.7873 (not 0.7874) in red's diagonal.
+        vec3 diag = luma + p.saturation * vec3(0.7873, 0.2848, 0.9278);
+        c.rgb = vec3(
+            dot(c.rgb, vec3(diag.r, off.g, off.b)),
+            dot(c.rgb, vec3(off.r, diag.g, off.b)),
+            dot(c.rgb, vec3(off.r, off.g, diag.b))
+        );
+        color_op = true;
+    }
+    if ((p.flags & 4u) != 0u && p.brightness != 0.0) {
+        c.rgb += vec3(p.brightness) * c.a;
+        color_op = true;
+    }
+    if (color_op) {
+        c.rgb = clamp(c.rgb, vec3(0.0), vec3(c.a));
+    }
+    return c;
+}
+
+void main() {
+    ivec2 id = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(id, p.size))) return;
+    ivec2 first = p.origin + id * p.step;
+    ivec2 last = textureSize(scene, 0) - ivec2(1);
+    vec4 total = vec4(0.0);
+    // Point ops run on every unaveraged scene texel before box downsampling.
+    for (int y = 0; y < p.step; ++y) {
+        for (int x = 0; x < p.step; ++x) {
+            ivec2 coord = clamp(first + ivec2(x, y), ivec2(0), last);
+            total += apply_material(texelFetch(scene, coord, 0));
+        }
+    }
+    imageStore(reduced, id, total / float(p.step * p.step));
+}

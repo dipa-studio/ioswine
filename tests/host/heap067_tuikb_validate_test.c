@@ -1,6 +1,7 @@
 /*
  * heap067_tuikb_validate_test.c -- host test for the TUIKB
- * deserializationCache validation swizzle (* second round). Drives tuikb_validate.c with a mock dictionary
+ * deserializationCache validation swizzle (task 067 lane 09,
+ * second round). Drives tuikb_validate.c with a mock dictionary
  * (a fake bucket array) and a mock ObjC runtime, proving the
  * validator catches a corrupted bucket and logs the first corrupt
  * step, without needing the real TextInputUI.

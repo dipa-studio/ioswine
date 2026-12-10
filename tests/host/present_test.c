@@ -14,7 +14,7 @@
  * bytes into the parser through the PRESENT_TEST hook, without a
  * socket, plus a smaller socket-level fuzz with reconnects.
  *
- * Build:
+ * Build (from the lane-present directory):
  *   cc -std=c11 -Wall -Wextra -O1 -g -DPRESENT_TEST -I.. -Isrc/common \
  *      -Itests/host/host-shim -o present_test tests/host/present_test.c \
  *      src/present.c src/common/protocol.c -lpthread
@@ -151,6 +151,8 @@ enum {
     FAKE_ERROR_IN_PUMP,       /* READY, then an ERROR message */
     FAKE_DELAYED_ACK,         /* READY+INFO, ack PRESENTs after 100 ms */
     FAKE_DUPLICATE_READY,     /* READY twice, then behave like NORMAL */
+    FAKE_VISIBILITY,          /* replay STARTED only after a valid subscription */
+    FAKE_UNSUBSCRIBED_VISIBILITY,
     FAKE_RAW,                 /* READY, then random bytes (socket fuzz) */
     FAKE_API_COPY,            /* verify ioswine_present_frame row copies/clip */
     FAKE_API_NO_ACK           /* READY, then accept PRESENTs without FRAME_DONE */
@@ -259,7 +261,8 @@ static int fake_read_header(int fd, uint16_t *type, uint32_t *len,
         }
         got += (size_t)n;
     }
-    if (isws_decode_header(hdr, sizeof(hdr), type, NULL, len) != 0)
+    uint16_t flags;
+    if (isws_decode_header(hdr, sizeof(hdr), type, &flags, len) != 0 || flags != 0)
         return -1;
     return 0;
 }
@@ -406,6 +409,31 @@ static void *fake_server_thread(void *arg) {
     }
 
     switch (ctx->mode) {
+        case FAKE_VISIBILITY:
+        case FAKE_UNSUBSCRIBED_VISIBILITY: {
+            uint32_t capability = ctx->mode == FAKE_VISIBILITY ? ISWS_READY_FLAG_VISIBILITY : 0;
+            isws_ready_t ready = {.version = ISWS_VERSION, .flags = capability,
+                                  .max_in_flight = ISWS_MAX_IN_FLIGHT};
+            uint8_t rb[ISWS_READY_PAYLOAD_SIZE];
+            size_t n = isws_encode_ready(rb, sizeof(rb), &ready);
+            if (fake_send_msg(fd, ISWS_MSG_READY, rb, (uint32_t)n) != 0) goto out;
+            if (capability) {
+                uint16_t type;
+                uint32_t len;
+                int pfd;
+                if (fake_read_header(fd, &type, &len, &pfd) != 0) goto out;
+                if (pfd >= 0) { close(pfd); goto out; }
+                if (type != ISWS_MSG_SUBSCRIBE_VISIBILITY || len != 0) goto out;
+            }
+            if (fake_wait_present(fd, ctx) != 0) goto out;
+            isws_visibility_t state = {.epoch = 17, .revision = 5, .state = ISWS_VISIBILITY_STARTED};
+            uint8_t vb[ISWS_VISIBILITY_PAYLOAD_SIZE];
+            n = isws_encode_visibility(vb, sizeof(vb), &state);
+            if (fake_send_msg(fd, ISWS_MSG_VISIBILITY, vb, (uint32_t)n) != 0) goto out;
+            if (capability) fake_send_frame_done(fd, 0, VSYNC_FIRST, 0);
+            fake_drain_until_close(fd, ctx);
+            break;
+        }
         case FAKE_NORMAL:
         case FAKE_DUPLICATE_READY:
         case FAKE_DELAYED_ACK: {
@@ -741,6 +769,9 @@ static void test_before_init(void) {
     int64_t v = 0;
     present_event_t ev;
     CHECK_EQ_INT(present_connected(), 0);
+    isws_visibility_t visibility;
+    CHECK(!present_get_visibility(NULL));
+    CHECK(!present_get_visibility(&visibility) && visibility.revision == 0);
     CHECK(present_framebuffer(0) == NULL);
     CHECK(present_framebuffer(1) == NULL);
     CHECK_EQ_INT((int)present_stride(), 0);
@@ -955,6 +986,63 @@ static void test_many_touches(void) {
     present_shutdown();
     fake_stop(&ctx);
     CHECK_EQ_INT(ctx.goodbye_seen, 1);
+}
+
+static int feed_visibility(uint64_t epoch, uint64_t revision, uint32_t state) {
+    isws_visibility_t snapshot = {.epoch = epoch, .revision = revision, .state = state};
+    uint8_t msg[ISWS_HEADER_SIZE + ISWS_VISIBILITY_PAYLOAD_SIZE];
+    isws_encode_header(msg, ISWS_MSG_VISIBILITY, 0, ISWS_VISIBILITY_PAYLOAD_SIZE);
+    isws_encode_visibility(msg + ISWS_HEADER_SIZE, ISWS_VISIBILITY_PAYLOAD_SIZE, &snapshot);
+    return present_test_feed(msg, sizeof(msg));
+}
+
+static void test_retained_visibility(void) {
+    fake_ctx_t ctx;
+    isws_visibility_t last;
+    int64_t vsync;
+    CHECK_EQ_INT(fake_start(&ctx, FAKE_VISIBILITY), 0);
+    CHECK_EQ_INT(present_init(TEST_W, TEST_H), 0);
+    CHECK_EQ_INT(present_present(0, NULL, 0), 0);
+    CHECK_EQ_INT(present_wait_vsync(&vsync, 2000), 0);
+    CHECK(present_get_visibility(&last) && last.epoch == 17 && last.revision == 5 &&
+          last.state == ISWS_VISIBILITY_STARTED);
+
+    isws_focus_t focus = {.focused = 1};
+    uint8_t msg[ISWS_HEADER_SIZE + ISWS_FOCUS_PAYLOAD_SIZE];
+    isws_encode_header(msg, ISWS_MSG_FOCUS, 0, ISWS_FOCUS_PAYLOAD_SIZE);
+    isws_encode_focus(msg + ISWS_HEADER_SIZE, ISWS_FOCUS_PAYLOAD_SIZE, &focus);
+    for (int i = 0; i < 2 * PRESENT_EVENT_QUEUE_LEN; i++) {
+        if (i == PRESENT_EVENT_QUEUE_LEN) CHECK_EQ_INT(feed_visibility(17, 6, ISWS_VISIBILITY_STOPPED), 0);
+        CHECK_EQ_INT(present_test_feed(msg, sizeof(msg)), 0);
+    }
+    CHECK_EQ_U64(present_dropped_events(), PRESENT_EVENT_QUEUE_LEN);
+    CHECK(present_get_visibility(&last) && last.epoch == 17 && last.revision == 6 &&
+          last.state == ISWS_VISIBILITY_STOPPED);
+    CHECK_EQ_INT(feed_visibility(17, 6, ISWS_VISIBILITY_STOPPED), 0);
+    present_event_t ev;
+    int count = 0;
+    while (present_poll_event(&ev)) {
+        CHECK(ev.kind == PRESENT_EV_FOCUS && ev.u.focus.focused == 1);
+        count++;
+    }
+    CHECK_EQ_INT(count, PRESENT_EVENT_QUEUE_LEN);
+    present_shutdown();
+    fake_stop(&ctx);
+    CHECK(present_get_visibility(&last) && last.epoch == 17 && last.revision == 6 &&
+          last.state == ISWS_VISIBILITY_STOPPED);
+
+    /* Same epoch, stale replay on a fresh socket: must keep the newer STOP. */
+    CHECK_EQ_INT(fake_start(&ctx, FAKE_VISIBILITY), 0);
+    CHECK_EQ_INT(present_init(TEST_W, TEST_H), 0);
+    CHECK_EQ_INT(present_present(0, NULL, 0), 0);
+    CHECK_EQ_INT(present_wait_vsync(&vsync, 2000), 0);
+    CHECK(present_get_visibility(&last) && last.epoch == 17 && last.revision == 6 &&
+          last.state == ISWS_VISIBILITY_STOPPED);
+    CHECK_EQ_INT(feed_visibility(17, 6, ISWS_VISIBILITY_STARTED), -1); /* contradictory */
+    CHECK(present_get_visibility(&last) && last.epoch == 17 && last.revision == 6 &&
+          last.state == ISWS_VISIBILITY_STOPPED);
+    present_shutdown();
+    fake_stop(&ctx);
 }
 
 static void test_duplicate_ready(void) {
@@ -1323,6 +1411,77 @@ static void test_ioswine_present_frame_no_ack_and_reconnect(void) {
     free(buf);
 }
 
+static void test_owned_text_queue_fifo(void) {
+    /* Feed multiple ISWS_MSG_TEXT messages interleaved with TOUCH into
+     * rx_feed() in one burst without polling in between. Each queued
+     * PRESENT_EV_TEXT must own its UTF-8 bytes rather than pointing
+     * into the reused g_rx assembly buffer. */
+    uint8_t wire[512];
+    size_t wlen = 0;
+    const char *s1 = "hello";
+    const char *s2 = "world-utf8-\xc3\xa9";
+    const char *s3 = "final!";
+    isws_text_t t1 = { .kind = ISWS_TEXT_MARKED, .count = (uint32_t)strlen(s1),
+                       .utf8 = (const uint8_t *)s1, .utf8_len = strlen(s1) };
+    isws_text_t t2 = { .kind = ISWS_TEXT_COMMIT, .count = (uint32_t)strlen(s2),
+                       .utf8 = (const uint8_t *)s2, .utf8_len = strlen(s2) };
+    isws_text_t t3 = { .kind = ISWS_TEXT_COMMIT, .count = (uint32_t)strlen(s3),
+                       .utf8 = (const uint8_t *)s3, .utf8_len = strlen(s3) };
+    isws_touch_t mv = { .action = ISWS_TOUCH_MOVE, .pointer_id = 0,
+                        .pointer_count = 1, .x = 42.0f, .y = 84.0f,
+                        .timestamp_ns = 999 };
+    uint8_t pbuf[128];
+    size_t pn;
+
+    present_test_reset_rx();
+
+    pn = isws_encode_text(pbuf, sizeof(pbuf), &t1);
+    isws_encode_header(wire + wlen, ISWS_MSG_TEXT, 0, (uint32_t)pn);
+    wlen += ISWS_HEADER_SIZE;
+    memcpy(wire + wlen, pbuf, pn);
+    wlen += pn;
+
+    pn = isws_encode_touch(pbuf, sizeof(pbuf), &mv);
+    isws_encode_header(wire + wlen, ISWS_MSG_TOUCH, 0, (uint32_t)pn);
+    wlen += ISWS_HEADER_SIZE;
+    memcpy(wire + wlen, pbuf, pn);
+    wlen += pn;
+
+    pn = isws_encode_text(pbuf, sizeof(pbuf), &t2);
+    isws_encode_header(wire + wlen, ISWS_MSG_TEXT, 0, (uint32_t)pn);
+    wlen += ISWS_HEADER_SIZE;
+    memcpy(wire + wlen, pbuf, pn);
+    wlen += pn;
+
+    pn = isws_encode_text(pbuf, sizeof(pbuf), &t3);
+    isws_encode_header(wire + wlen, ISWS_MSG_TEXT, 0, (uint32_t)pn);
+    wlen += ISWS_HEADER_SIZE;
+    memcpy(wire + wlen, pbuf, pn);
+    wlen += pn;
+
+    CHECK_EQ_INT(present_test_feed(wire, wlen), 0);
+
+    present_event_t ev[4];
+    for (int i = 0; i < 4; i++) CHECK_EQ_INT(present_poll_event(&ev[i]), 1);
+    CHECK_EQ_INT(present_poll_event(&ev[0]), 0);
+
+    CHECK_EQ_INT((int)ev[0].kind, (int)PRESENT_EV_TEXT);
+    CHECK_EQ_INT((int)ev[0].u.text.utf8_len, (int)strlen(s1));
+    CHECK(ev[0].u.text.utf8 != NULL && memcmp(ev[0].u.text.utf8, s1, strlen(s1)) == 0);
+
+    CHECK_EQ_INT((int)ev[1].kind, (int)PRESENT_EV_TOUCH);
+
+    CHECK_EQ_INT((int)ev[2].kind, (int)PRESENT_EV_TEXT);
+    CHECK_EQ_INT((int)ev[2].u.text.utf8_len, (int)strlen(s2));
+    CHECK(ev[2].u.text.utf8 != NULL && memcmp(ev[2].u.text.utf8, s2, strlen(s2)) == 0);
+
+    CHECK_EQ_INT((int)ev[3].kind, (int)PRESENT_EV_TEXT);
+    CHECK_EQ_INT((int)ev[3].u.text.utf8_len, (int)strlen(s3));
+    CHECK(ev[3].u.text.utf8 != NULL && memcmp(ev[3].u.text.utf8, s3, strlen(s3)) == 0);
+
+    present_test_reset_rx();
+}
+
 /* ------------------------------------------------------------------ */
 /* Main                                                                 */
 /* ------------------------------------------------------------------ */
@@ -1348,6 +1507,8 @@ int main(int argc, char **argv) {
     test_reconnect();
     test_vsync_delayed_ack();
     test_many_touches();
+    test_owned_text_queue_fifo();
+    test_retained_visibility();
     test_duplicate_ready();
     test_error_no_ready();
     test_no_ready_timeout();
@@ -1356,6 +1517,7 @@ int main(int argc, char **argv) {
     test_pump_fails(FAKE_OVERSIZE);
     test_pump_fails(FAKE_MALFORMED_FRAME_DONE);
     test_pump_fails(FAKE_UNKNOWN_TYPE);
+    test_pump_fails(FAKE_UNSUBSCRIBED_VISIBILITY);
     test_pump_fails(FAKE_ERROR_IN_PUMP);
     test_fd_leak_ok_path();
     test_ioswine_present_frame_errors_and_no_server();

@@ -1,6 +1,6 @@
 /*
  * iokit.c: IOKit user-space to kernel wire emulation for ioswine
- *. See iokit.h for the design, sources and
+ * (task 005, Part 2). See iokit.h for the design, sources and
  * [guess] list.
  *
  * Style: freestanding C, same as xpcwire.c / svchost.c /
@@ -8,8 +8,8 @@
  * is if/else-if chains; there are no function-pointer tables in
  * static data anywhere in this file.
  *
- * Locking: every entry point here runs under ipc_lock held by the
- * ipc.c dispatch thread (the kobject handler rules from svchost:
+ * Locking: MIG handlers run under ipc_lock held by the ipc.c
+ * dispatch thread (the kobject handler rules from svchost:
  * never take ipc_lock, never block, never allocate, never drop a
  * send-once reply). The tables below are therefore accessed
  * single-threaded and use plain static storage. The OOL scratch
@@ -20,10 +20,9 @@
  */
 #include "iokit.h"
 #include "iosurface.h"
-
-#if defined(__aarch64__)
+#include "bsd_io.h"
+#include "gap_log.h"
 #include "linux.h"
-#endif
 
 /* ------------------------------------------------------------------ */
 /* Small helpers.                                                      */
@@ -195,7 +194,8 @@ static iokit_service g_services[IOKIT_MAX_SERVICES];
 static iokit_connection g_conns[IOKIT_MAX_CONNECTIONS];
 static iokit_iterator g_iters[IOKIT_MAX_ITERATORS];
 static mach_port_name_t g_master_port = MACH_PORT_NULL;
-static int g_inited = 0;
+enum { IK_UNINITIALIZED, IK_INITIALIZING, IK_READY };
+static int g_init_state;
 
 /* Static scratch: OOL reply data, method struct output, and the
  * OSSerialize validation/matching pools. All single-threaded under
@@ -241,9 +241,10 @@ static void ik_scratch2_pool(osser_pool *pool) {
 
 static int ik_find_service_by_port(mach_port_name_t port) {
     int i;
-    if (port == MACH_PORT_NULL) return -1;
+    struct ipc_port *object = ipc_port_from_name(port);
+    if (!object) return -1;
     for (i = 0; i < IOKIT_MAX_SERVICES; i++) {
-        if (g_services[i].in_use && g_services[i].port == port) return i;
+        if (g_services[i].in_use && ipc_port_from_name(g_services[i].port) == object) return i;
     }
     return -1;
 }
@@ -259,18 +260,20 @@ static int ik_find_service_by_name(const char *name) {
 
 static int ik_find_conn_by_port(mach_port_name_t port) {
     int i;
-    if (port == MACH_PORT_NULL) return -1;
+    struct ipc_port *object = ipc_port_from_name(port);
+    if (!object) return -1;
     for (i = 0; i < IOKIT_MAX_CONNECTIONS; i++) {
-        if (g_conns[i].in_use && g_conns[i].port == port) return i;
+        if (g_conns[i].object == object && !g_conns[i].closed) return i;
     }
     return -1;
 }
 
 static int ik_find_iter_by_port(mach_port_name_t port) {
     int i;
-    if (port == MACH_PORT_NULL) return -1;
+    struct ipc_port *object = ipc_port_from_name(port);
+    if (!object) return -1;
     for (i = 0; i < IOKIT_MAX_ITERATORS; i++) {
-        if (g_iters[i].in_use && g_iters[i].port == port) return i;
+        if (g_iters[i].object == object) return i;
     }
     return -1;
 }
@@ -301,12 +304,219 @@ static int ik_resolve_object(mach_port_name_t port, int *kind_out) {
 /* Registry API.                                                       */
 /* ------------------------------------------------------------------ */
 
-int iokit_init(void) {
+static const char *ik_valid_plugin_stem(const char *env_name, const char *default_stem) {
+    const char *stem = lsk_getenv(env_name);
+    if (!stem || !*stem || ik_strcmp(stem, "0") == 0) return NULL;
+    if (ik_strcmp(stem, "1") == 0) stem = default_stem;
+    /* One bundle filename component, with room for the appended .bundle. */
+    for (unsigned i = 0; stem[i]; i++) {
+        char c = stem[i];
+        if (i >= 248 || !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '_' || c == '-' || (i && c == '.')))
+            return NULL;
+    }
+    return stem;
+}
+
+/* A WebKit WebContent helper never gets a Metal plugin. 23G90 QuartzCore
+ * CAMetalContextCreate's once block (0x184215a0c) polls IOAcceleratorES
+ * 300 times with usleep(100000) while the iterator is empty, so the first
+ * CGIOSurfaceContext tile paint stalled WebContent for 30 s. A bare service
+ * (no MetalPluginName) ends that wait; Metal's
+ * getMetalPluginClassForService (0x186115e54) returns nil for it, so CA
+ * still falls back to its software IOSurface renderer. */
+static int ik_webkit_content_child(void) {
+    const char *role = lsk_getenv("IOSWINE_WEBKIT_ROLE");
+    const char *fd = lsk_getenv("IOSWINE_WEBKIT_CHILD_FD");
+    return role && ik_strcmp(role, "content") == 0 && fd && ik_strcmp(fd, "3") == 0;
+}
+
+static int ik_register_accelerator(void) {
+    const char *metal_stem = ik_valid_plugin_stem("IOSWINE_METAL_PLUGIN", "IOSwineMetal");
+    const char *gles_stem = ik_valid_plugin_stem("IOSWINE_GLES_PLUGIN", "IOSwineGLEngine");
+    if (!metal_stem && !gles_stem && !ik_webkit_content_child()) return KERN_SUCCESS;
+    uint32_t count = 1u + (metal_stem ? 1u : 0u) + (gles_stem ? 1u : 0u);
+    uint8_t blob[768];
+    osser_writer w;
+    if (osser_w_init(&w, blob, sizeof(blob))) return KERN_FAILURE;
+    w.nul_terminated_symbols = 1;
+    if (osser_w_begin_dict(&w, count) ||
+        osser_w_key(&w, "IOClass") || osser_w_string(&w, "IOAcceleratorES"))
+        return KERN_FAILURE;
+    if (metal_stem && (osser_w_key(&w, "MetalPluginName") || osser_w_string(&w, metal_stem)))
+        return KERN_FAILURE;
+    if (gles_stem && (osser_w_key(&w, "IOGLESBundleName") || osser_w_string(&w, gles_stem)))
+        return KERN_FAILURE;
+    if (osser_w_end_dict(&w)) return KERN_FAILURE;
+    return iokit_register_service("IOAcceleratorES", IOKIT_SERVICE_KIND_GENERIC,
+                                  blob, osser_w_len(&w), NULL);
+}
+
+static const char *ik_power_supply_dir(void) {
+    const char *env = lsk_getenv("IOSWINE_POWER_SUPPLY_DIR");
+    if (env && env[0]) return env;
+    return "/sys/class/power_supply/battery";
+}
+
+static int ik_sysfs_read_str(const char *dir, const char *leaf,
+                             char *out, size_t cap) {
+    char path[256];
+    size_t dl = ik_strlen(dir);
+    size_t ll = ik_strlen(leaf);
+    int fd;
+    long n;
+    size_t end;
+    if (!dir || !leaf || cap < 2 || dl + 1 + ll + 1 > sizeof(path)) return -1;
+    ik_memcpy(path, dir, dl);
+    path[dl] = '/';
+    ik_memcpy(path + dl + 1, leaf, ll + 1);
+    fd = (int)sys4(SYS_openat, AT_FDCWD, path, O_RDONLY, 0);
+    if (fd < 0) return -1;
+    n = sys3(SYS_read, fd, out, cap - 1);
+    (void)sys1(SYS_close, fd);
+    if (n <= 0) return -1;
+    end = (size_t)n;
+    while (end > 0 && (out[end - 1] == '\n' || out[end - 1] == '\r' ||
+                       out[end - 1] == ' ' || out[end - 1] == '\t')) {
+        end--;
+    }
+    out[end] = '\0';
+    return (end > 0) ? 0 : -1;
+}
+
+static int ik_parse_i64(const char *s, int64_t *out) {
+    int neg = 0;
+    uint64_t v = 0;
+    size_t i = 0;
+    if (!s || !s[0]) return -1;
+    if (s[0] == '-') { neg = 1; i = 1; }
+    else if (s[0] == '+') { i = 1; }
+    if (!s[i]) return -1;
+    for (; s[i]; i++) {
+        if (s[i] < '0' || s[i] > '9') return -1;
+        if (v > (UINT64_MAX - 9u) / 10u) return -1;
+        v = v * 10u + (uint64_t)(s[i] - '0');
+    }
+    if (neg) {
+        if (v > 0x8000000000000000ULL) return -1;
+        *out = -(int64_t)v;
+    } else {
+        if (v > 0x7fffffffffffffffULL) return -1;
+        *out = (int64_t)v;
+    }
+    return 0;
+}
+
+/* Read real Linux power_supply sysfs into an OSSerializeBinary property
+ * dict for IOPMPowerSource. Returns 0 on success, -1 when no real battery
+ * node is readable (never fabricates battery readings). */
+static int ik_build_power_source_props(uint8_t *blob, uint32_t cap,
+                                       uint32_t *len_out) {
+    const char *dir = ik_power_supply_dir();
+    char buf[64];
+    int64_t capacity = 0;
+    int64_t voltage_uv = 0;
+    int64_t temp_tenths = 0;
+    int has_voltage = 0;
+    int has_temp = 0;
+    int is_charging = 0;
+    int ext_connected = 0;
+    int fully_charged = 0;
+    uint32_t count = 9u;
+    osser_writer w;
+
+    if (ik_sysfs_read_str(dir, "capacity", buf, sizeof(buf)) != 0 ||
+        ik_parse_i64(buf, &capacity) != 0 ||
+        capacity < 0 || capacity > 100) {
+        return -1;
+    }
+    if (ik_sysfs_read_str(dir, "status", buf, sizeof(buf)) == 0) {
+        if (ik_strcmp(buf, "Charging") == 0) {
+            is_charging = 1;
+            ext_connected = 1;
+        } else if (ik_strcmp(buf, "Full") == 0) {
+            ext_connected = 1;
+            fully_charged = 1;
+        } else if (ik_strcmp(buf, "Not charging") == 0) {
+            ext_connected = 1;
+        }
+    }
+    if (ik_sysfs_read_str(dir, "voltage_now", buf, sizeof(buf)) == 0 &&
+        ik_parse_i64(buf, &voltage_uv) == 0 && voltage_uv > 0) {
+        has_voltage = 1;
+        count++;
+    }
+    if (ik_sysfs_read_str(dir, "temp", buf, sizeof(buf)) == 0 &&
+        ik_parse_i64(buf, &temp_tenths) == 0) {
+        has_temp = 1;
+        count++;
+    }
+    if (osser_w_init(&w, blob, cap) != OSSER_ERR_OK) return -1;
+    w.nul_terminated_symbols = 1;
+    if (osser_w_begin_dict(&w, count) != OSSER_ERR_OK ||
+        osser_w_key(&w, "IOClass") != OSSER_ERR_OK ||
+        osser_w_string(&w, "IOPMPowerSource") != OSSER_ERR_OK ||
+        osser_w_key(&w, "BatteryInstalled") != OSSER_ERR_OK ||
+        osser_w_bool(&w, 1) != OSSER_ERR_OK ||
+        osser_w_key(&w, "CurrentCapacity") != OSSER_ERR_OK ||
+        osser_w_u64(&w, (uint64_t)capacity) != OSSER_ERR_OK ||
+        osser_w_key(&w, "MaxCapacity") != OSSER_ERR_OK ||
+        osser_w_u64(&w, 100u) != OSSER_ERR_OK ||
+        osser_w_key(&w, "IsCharging") != OSSER_ERR_OK ||
+        osser_w_bool(&w, is_charging) != OSSER_ERR_OK ||
+        osser_w_key(&w, "ExternalConnected") != OSSER_ERR_OK ||
+        osser_w_bool(&w, ext_connected) != OSSER_ERR_OK ||
+        osser_w_key(&w, "FullyCharged") != OSSER_ERR_OK ||
+        osser_w_bool(&w, fully_charged) != OSSER_ERR_OK ||
+        /* UIKit reads both (23G90 0x189518d2c key list). */
+        osser_w_key(&w, "ExternalChargeCapable") != OSSER_ERR_OK ||
+        osser_w_bool(&w, ext_connected) != OSSER_ERR_OK ||
+        osser_w_key(&w, "AtCriticalLevel") != OSSER_ERR_OK ||
+        osser_w_bool(&w, capacity <= 5 && !ext_connected) != OSSER_ERR_OK) {
+        return -1;
+    }
+    if (has_voltage &&
+        (osser_w_key(&w, "Voltage") != OSSER_ERR_OK ||
+         osser_w_u64(&w, (uint64_t)(voltage_uv / 1000)) != OSSER_ERR_OK)) {
+        return -1;
+    }
+    if (has_temp &&
+        (osser_w_key(&w, "Temperature") != OSSER_ERR_OK ||
+         osser_w_s64(&w, temp_tenths * 10) != OSSER_ERR_OK)) {
+        return -1;
+    }
+    if (osser_w_end_dict(&w) != OSSER_ERR_OK) return -1;
+    *len_out = osser_w_len(&w);
+    return 0;
+}
+
+static int ik_register_power_source(void) {
+    uint8_t blob[512];
+    uint32_t blob_len = 0;
+    if (ik_build_power_source_props(blob, sizeof(blob), &blob_len) != 0)
+        return KERN_SUCCESS;
+    return iokit_register_service("IOPMPowerSource",
+                                  IOKIT_SERVICE_KIND_POWER_SOURCE,
+                                  blob, blob_len, NULL);
+}
+
+static void ik_refresh_power_source(int svc_idx) {
+    uint8_t blob[512];
+    uint32_t blob_len = 0;
+    if (svc_idx < 0 || svc_idx >= IOKIT_MAX_SERVICES) return;
+    if (g_services[svc_idx].kind != IOKIT_SERVICE_KIND_POWER_SOURCE) return;
+    if (ik_build_power_source_props(blob, sizeof(blob), &blob_len) == 0 &&
+        blob_len <= IOKIT_MAX_PROPS) {
+        ik_memcpy(g_services[svc_idx].props, blob, blob_len);
+        g_services[svc_idx].props_len = blob_len;
+    }
+}
+
+static int ik_init_registry(void) {
     mach_port_name_t port;
     uint8_t blob[128];
     osser_writer w;
     int rc;
-    if (g_inited) return KERN_SUCCESS;
     /* The registry root entry is the IOResources service. Its port
      * is the master port: host_get_io_master returns it, and
      * io_registry_get_root_entry returns it too. Build its binary
@@ -324,12 +534,50 @@ int iokit_init(void) {
                                 IOKIT_SERVICE_KIND_GENERIC,
                                 blob, osser_w_len(&w), &port);
     if (rc != KERN_SUCCESS) return rc;
+    rc = ik_register_accelerator();
+    if (rc != KERN_SUCCESS) return rc;
+    /* Register AppleKeyStore under IOService:/IOResources/AppleKeyStore so
+     * MobileKeyBag (_MKBDeviceUnlockedSinceBoot / _aks_get_lock_state) sees
+     * an unlocked-since-boot device and CFNetwork background sessions succeed. */
+    {
+        mach_port_name_t aks_port = MACH_PORT_NULL;
+        uint8_t aks_blob[128];
+        osser_writer aw;
+        if (osser_w_init(&aw, aks_blob, sizeof(aks_blob)) == OSSER_ERR_OK &&
+            osser_w_begin_dict(&aw, 1) == OSSER_ERR_OK &&
+            osser_w_key(&aw, "IOClass") == OSSER_ERR_OK &&
+            osser_w_string(&aw, "AppleKeyStore") == OSSER_ERR_OK &&
+            osser_w_end_dict(&aw) == OSSER_ERR_OK) {
+            rc = iokit_register_service("AppleKeyStore",
+                                        IOKIT_SERVICE_KIND_APPLE_KEYSTORE,
+                                        aks_blob, osser_w_len(&aw), &aks_port);
+            if (rc != KERN_SUCCESS) return rc;
+        }
+    }
+    rc = ik_register_power_source();
+    if (rc != KERN_SUCCESS) return rc;
     g_master_port = port;
-    g_inited = 1;
     return KERN_SUCCESS;
 }
 
+int iokit_init(void) {
+    for (;;) {
+        int state = __atomic_load_n(&g_init_state, __ATOMIC_ACQUIRE);
+        if (state == IK_READY) return KERN_SUCCESS;
+        if (state == IK_UNINITIALIZED && __atomic_compare_exchange_n(&g_init_state, &state,
+                IK_INITIALIZING, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) break;
+    }
+    int rc = ik_init_registry();
+    __atomic_store_n(&g_init_state, rc == KERN_SUCCESS ? IK_READY : IK_UNINITIALIZED,
+                     __ATOMIC_RELEASE);
+    return rc;
+}
+
 mach_port_name_t iokit_master_port(void) {
+    /* host_get_io_main transfers a reference. Default-port IOKitUser calls
+     * drop it after matching; preserve the registry's own reference. */
+    if (g_master_port && ipc_port_mod_refs(ipc_task_self(), g_master_port,
+                                           MACH_PORT_RIGHT_SEND, 1)) return MACH_PORT_NULL;
     return g_master_port;
 }
 
@@ -533,6 +781,47 @@ int iokit_connection_service(mach_port_name_t conn_port,
     return KERN_SUCCESS;
 }
 
+static const char *ik_obj_class(int kind, int idx);
+
+uint32_t iokit_user_client_trap_locked(mach_port_name_t conn, uint32_t index,
+                                       uintptr_t a, uintptr_t b, uintptr_t c,
+                                       uintptr_t d, uintptr_t e, uintptr_t f) {
+    uint32_t kind;
+    (void)d; (void)e; (void)f;
+    if (iokit_connection_service(conn, &kind, NULL) != KERN_SUCCESS) return KERN_INVALID_NAME;
+    if (kind != IOKIT_SERVICE_KIND_IOSURFACE_ROOT) {
+        char detail[32];
+        int ci = ik_find_conn_by_port(conn);
+        iosw_gap("iokit", ci >= 0 ? ik_obj_class(1, ci) : "IOUserClient",
+                 iosw_gap_num(detail, sizeof(detail), "trap:", index, 0), 0);
+        return kIOReturnUnsupported;
+    }
+    if (index == IOSURFACE_TRAP_EVENT_WAIT || index == IOSURFACE_TRAP_EVENT_SIGNAL) {
+        int idx = ik_find_conn_by_port(conn);
+        if (g_conns[idx].owning_task != ipc_task_self()) return kIOReturnNotPrivileged;
+        if (a > UINT32_MAX || c > UINT32_MAX || (index == IOSURFACE_TRAP_EVENT_SIGNAL && c))
+            return kIOReturnBadArgument;
+        return iosurface_event_trap_locked(index, (uint32_t)a, b, (uint32_t)c);
+    }
+    /* IOConnectTrap2(root, 8, surface_id, &values_seed): the pointer is
+     * the second trap argument, unlike Lock/Unlock's third argument. */
+    if (index == IOSURFACE_TRAP_REMOVE_CV_VALUES) {
+        if (a > UINT32_MAX || c || d || e || f) return kIOReturnBadArgument;
+        return iosurface_trap_locked(index, (uint32_t)a, 0, (uint32_t *)b);
+    }
+    if (a > UINT32_MAX || b > UINT32_MAX) return kIOReturnBadArgument;
+    return iosurface_trap_locked(index, (uint32_t)a, (uint32_t)b, (uint32_t *)c);
+}
+
+uint32_t lsk_iokit_user_client_trap(mach_port_name_t conn, uint32_t index,
+                                    uintptr_t a, uintptr_t b, uintptr_t c,
+                                    uintptr_t d, uintptr_t e, uintptr_t f) {
+    ipc_lock();
+    uint32_t kr = iokit_user_client_trap_locked(conn, index, a, b, c, d, e, f);
+    ipc_unlock();
+    return kr;
+}
+
 /* ------------------------------------------------------------------ */
 /* Matching.                                                           */
 /* ------------------------------------------------------------------ */
@@ -554,33 +843,35 @@ static int ik_value_equal(const osser_value *a, const osser_value *b) {
     return 0;
 }
 
+static int ik_string_is(const osser_value *v, const char *name) {
+    return v->type == OSSER_STRING && v->len == ik_strlen(name) &&
+           ik_memeq(v->bytes, name, v->len);
+}
+
 /* Does service svc_idx match the decoded request dict req?
  * Class keys first, then the IOPropertyMatch sub-dict. Unknown
  * keys are ignored (v1 may over-match a dict that carries
- * criteria it does not evaluate, e.g. IOParentMatch; the
- * framework's IOSurfaceRoot lookup uses IOProviderClass only). */
+ * criteria it does not evaluate, e.g. IOParentMatch). */
 static int ik_service_matches(int svc_idx, const osser_value *req) {
     const osser_value *v = NULL;
-    const uint8_t *s = NULL;
-    uint32_t len = 0;
-    const char *want = NULL;
+    const iokit_service *svc = &g_services[svc_idx];
     uint32_t i;
     if (!req || req->type != OSSER_DICT) return 1; /* no dict: match all */
     if (req->count == 0) return 1;                 /* empty dict: match all */
-    if (osser_dict_find(req, "IOProviderClass", &v) == OSSER_ERR_OK) {
-        want = "IOProviderClass";
-    } else if (osser_dict_find(req, "IOClass", &v) == OSSER_ERR_OK) {
-        want = "IOClass";
-    } else if (osser_dict_find(req, "IONameMatch", &v) == OSSER_ERR_OK) {
-        want = "IONameMatch";
-    }
-    (void)want;
-    if (v) {
-        if (osser_as_string(v, &s, &len) != OSSER_ERR_OK) return 0;
-        if (len != (uint32_t)ik_strlen(g_services[svc_idx].class_name) ||
-            !ik_memeq(s, g_services[svc_idx].class_name, len)) {
+    if (osser_dict_find(req, "IOProviderClass", &v) == OSSER_ERR_OK ||
+        osser_dict_find(req, "IOClass", &v) == OSSER_ERR_OK) {
+        if (!ik_string_is(v, svc->class_name) &&
+            !(svc->kind == IOKIT_SERVICE_KIND_POWER_SOURCE &&
+              ik_string_is(v, "AppleSmartBattery")))
             return 0;
-        }
+    } else if (osser_dict_find(req, "IONameMatch", &v) == OSSER_ERR_OK) {
+        /* 23G90 IOSurface at 0x1b2290008 calls IOServiceNameMatching.
+         * The extra matching name denotes the existing root service. */
+        if (!ik_string_is(v, svc->class_name) &&
+            !(svc->port == iosurface_root_port() && ik_string_is(v, "IOCoreSurfaceRoot")) &&
+            !(svc->kind == IOKIT_SERVICE_KIND_POWER_SOURCE &&
+              ik_string_is(v, "AppleSmartBattery")))
+            return 0;
     }
     /* IOPropertyMatch: every listed property must exist on the
      * service with an equal value. */
@@ -627,6 +918,29 @@ static uint32_t ik_build_matches(const osser_value *req,
     return n;
 }
 
+/* [gap] kind=iokit name=<requested class> detail=no-match: the class (or
+ * name / resource) a matching dict asked for and no registered service has. */
+static void ik_gap_nomatch(const osser_value *req) {
+    static const char *const keys[] = { "IOProviderClass", "IOClass", "IONameMatch", "IOResourceMatch",
+                                        "IOParentMatch", "IOPropertyMatch" };
+    const osser_value *v = NULL;
+    if (!req || req->type != OSSER_DICT) return;
+    for (unsigned i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+        if (osser_dict_find(req, keys[i], &v) != OSSER_ERR_OK || !v) continue;
+        if (v->type == OSSER_STRING) {
+            if (IOSW_GAP_LINKED(iosw_gap_emit)) iosw_gap_emit("iokit", (const char *)v->bytes, v->len, "no-match", IOSW_GAP_NOLEN, 0);
+            return;
+        }
+        if (v->type == OSSER_DICT && v->count && v->keys) {
+            /* IOPropertyMatch / IOParentMatch: name the first criterion. */
+            if (IOSW_GAP_LINKED(iosw_gap_emit)) iosw_gap_emit("iokit", (const char *)v->keys[0].ptr, v->keys[0].len, keys[i], IOSW_GAP_NOLEN, 0);
+            return;
+        }
+    }
+    if (req->count && req->keys && IOSW_GAP_LINKED(iosw_gap_emit))
+        iosw_gap_emit("iokit", (const char *)req->keys[0].ptr, req->keys[0].len, "no-match", IOSW_GAP_NOLEN, 0);
+}
+
 /* Allocate an iterator over matches[]. Returns the port or
  * MACH_PORT_NULL when the table is full. */
 static mach_port_name_t ik_new_iterator(const uint32_t *matches,
@@ -635,17 +949,15 @@ static mach_port_name_t ik_new_iterator(const uint32_t *matches,
     int slot = -1;
     mach_port_name_t port;
     for (i = 0; i < IOKIT_MAX_ITERATORS; i++) {
-        if (!g_iters[i].in_use) {
+        if (!g_iters[i].object) {
             slot = i;
             break;
         }
     }
     if (slot < 0) return MACH_PORT_NULL;
-    port = ipc_iokit_port_create();
-    if (port == MACH_PORT_NULL) return MACH_PORT_NULL;
     ik_memset(&g_iters[slot], 0, sizeof(g_iters[slot]));
-    g_iters[slot].in_use = 1;
-    g_iters[slot].port = port;
+    port = ipc_iokit_port_create_locked(&g_iters[slot].object);
+    if (!port) return MACH_PORT_NULL;
     g_iters[slot].count = count;
     g_iters[slot].cursor = 0;
     g_iters[slot].refcount = 1;
@@ -658,25 +970,24 @@ static mach_port_name_t ik_new_iterator(const uint32_t *matches,
 /* Allocate a connection on service svc_idx. Returns the port or
  * MACH_PORT_NULL when the table is full. */
 static mach_port_name_t ik_new_connection(int svc_idx, uint32_t type,
-                                          mach_port_name_t owning_task) {
+                                          mach_port_name_t owning_task, int native_open) {
     int i;
     int slot = -1;
     mach_port_name_t port;
     for (i = 0; i < IOKIT_MAX_CONNECTIONS; i++) {
-        if (!g_conns[i].in_use) {
+        if (!g_conns[i].object) {
             slot = i;
             break;
         }
     }
     if (slot < 0) return MACH_PORT_NULL;
-    port = ipc_iokit_port_create();
-    if (port == MACH_PORT_NULL) return MACH_PORT_NULL;
     ik_memset(&g_conns[slot], 0, sizeof(g_conns[slot]));
-    g_conns[slot].in_use = 1;
-    g_conns[slot].port = port;
+    port = ipc_iokit_port_create_locked(&g_conns[slot].object);
+    if (!port) return MACH_PORT_NULL;
     g_conns[slot].service_idx = (uint32_t)svc_idx;
     g_conns[slot].type = type;
     g_conns[slot].owning_task = owning_task;
+    g_conns[slot].native_open = native_open;
     g_conns[slot].refcount = 1;
     return port;
 }
@@ -704,6 +1015,7 @@ typedef struct {
     uint32_t pos;
     osser_pool *pool;
     int err;
+    int iocf_numbers;
 } osser_reader;
 
 static osser_value *osser_pool_val(osser_pool *pool) {
@@ -770,7 +1082,9 @@ static osser_value *osser_read_string_like(osser_reader *r, uint32_t tag,
     p = osser_rd_bytes(r, len);
     if (!p) return NULL;
     v->bytes = p;
-    v->len = len;
+    /* 23G90 counts the trailing NUL in symbols, not strings. Also read
+     * older ioswine property blobs whose symbols omitted that byte. */
+    v->len = (tag == OSSER_TAG_SYM && len && !p[len - 1]) ? len - 1 : len;
     osser_rd_pad(r, len);
     if (r->err) return NULL;
     if (osser_pool_obj(r->pool, v) != 0) {
@@ -841,30 +1155,31 @@ static osser_value *osser_read_value(osser_reader *r, uint32_t depth) {
         return v;
     }
     if (kind == OSSER_TAG_NUM) {
-        uint32_t nbytes;
         v = osser_pool_val(r->pool);
         if (!v) {
             r->err = OSSER_ERR_NOSPACE;
             return NULL;
         }
         v->type = OSSER_NUMBER;
-        if (count == 32) {
+        v->num_bits = count;
+        if (!r->iocf_numbers && count == 32) {
             uint32_t x;
             if (osser_rd_u32(r, &x) != 0) return NULL;
             v->num = x;
-            v->num_bits = 32;
-            nbytes = 4;
-        } else if (count == 64) {
+        } else if (count == 64 || (r->iocf_numbers &&
+                   (count == 8 || count == 16 || count == 32 || count == 31 || count == 63))) {
             const uint8_t *p = osser_rd_bytes(r, 8);
             if (!p) return NULL;
-            v->num = ik_rd64(p);
-            v->num_bits = 64;
-            nbytes = 8;
+            if (count == 31 || count == 63) {
+                v->type = OSSER_REAL;
+                ik_memcpy(&v->dbl, p, 8);
+            } else {
+                v->num = ik_rd64(p);
+            }
         } else {
             r->err = OSSER_ERR_BAD_TAG;
             return NULL;
         }
-        (void)nbytes;
         if (osser_pool_obj(r->pool, v) != 0) {
             r->err = OSSER_ERR_NOSPACE;
             return NULL;
@@ -915,8 +1230,8 @@ static osser_value *osser_read_value(osser_reader *r, uint32_t depth) {
     return NULL;
 }
 
-int osser_decode(const uint8_t *buf, uint32_t len, osser_pool *pool,
-                 osser_value **root_out) {
+static int osser_decode_binary(const uint8_t *buf, uint32_t len, osser_pool *pool,
+                               osser_value **root_out, int iocf_numbers) {
     osser_reader r;
     osser_value *root;
     if (!buf || !pool || !root_out || len < 4) return OSSER_ERR_TRUNCATED;
@@ -926,11 +1241,24 @@ int osser_decode(const uint8_t *buf, uint32_t len, osser_pool *pool,
     r.pos = 4;
     r.pool = pool;
     r.err = OSSER_ERR_OK;
+    r.iocf_numbers = iocf_numbers;
     root = osser_read_value(&r, 0);
     if (!root) return r.err ? r.err : OSSER_ERR_BAD_TAG;
     /* Trailing bytes are tolerated (a blob may carry padding). */
     *root_out = root;
     return OSSER_ERR_OK;
+}
+
+int osser_decode(const uint8_t *buf, uint32_t len, osser_pool *pool,
+                 osser_value **root_out) {
+    return osser_decode_binary(buf, len, pool, root_out, 0);
+}
+
+int osser_decode_iocf(const uint8_t *buf, uint32_t len, osser_pool *pool,
+                      osser_value **root_out) {
+    if (buf && len >= 4 && ik_rd32(buf) == OSSER_SIGNATURE)
+        return osser_decode_binary(buf, len, pool, root_out, 1);
+    return osser_xml_decode(buf, len, pool, root_out);
 }
 
 /* ---------------- XML plist ---------------- */
@@ -1965,11 +2293,15 @@ int osser_w_key_bytes(osser_writer *w, const uint8_t *p, uint32_t len) {
         return w->err;
     }
     /* Keys never carry the EndCollection bit. */
-    if (osser_w_put_tag(w, OSSER_TAG_SYM, len, 0) != OSSER_ERR_OK) {
+    if (len >= 0xffffffu) return w->err = OSSER_ERR_OVERFLOW;
+    uint32_t wire_len = len + w->nul_terminated_symbols;
+    if (osser_w_put_tag(w, OSSER_TAG_SYM, wire_len, 0) != OSSER_ERR_OK) {
         return w->err;
     }
     if (osser_w_put(w, p, len) != OSSER_ERR_OK) return w->err;
-    if (osser_w_put_pad(w, len) != OSSER_ERR_OK) return w->err;
+    static const uint8_t nul = 0;
+    if (w->nul_terminated_symbols && osser_w_put(w, &nul, 1)) return w->err;
+    if (osser_w_put_pad(w, wire_len) != OSSER_ERR_OK) return w->err;
     w->stack[w->depth - 1].need_value = 1;
     return OSSER_ERR_OK;
 }
@@ -2285,6 +2617,11 @@ static void mig_req_parse(const mach_msg_header_t *hdr, uint32_t send_size,
             }
         }
     }
+    /* These 23G90 requests consist of the Mach header alone. */
+    if (pos == 24 && send_size == pos &&
+        (req->id == IOKIT_MIG_SERVER_VERSION || req->id == IOKIT_MIG_ENTRY_ID ||
+         req->id == IOKIT_MIG_ITERATOR_NEXT || req->id == IOKIT_MIG_SERVICE_CLOSE))
+        return;
     if (send_size < pos + 8) {
         req->err = 1;
         return;
@@ -2303,6 +2640,9 @@ typedef struct {
     uint32_t retcode;
     uint32_t n_descs;
     uint32_t desc_size; /* bytes per descriptor slot: 12 (port) or 16 (OOL) */
+    uint32_t id;
+    int discovery_wire;
+    mach_port_name_t created_client;
     int err;
 } mig_rep;
 
@@ -2312,6 +2652,16 @@ static void mig_rep_init(mig_rep *rep, uint8_t *buf, uint32_t cap,
     rep->buf = buf;
     rep->cap = cap;
     rep->retcode = KERN_SUCCESS;
+    rep->id = req->id;
+    rep->discovery_wire =
+        (req->id == IOKIT_MIG_MATCH_SERVICE_INBAND || req->id == IOKIT_MIG_MATCH_SERVICES_INBAND ||
+         req->id == IOKIT_MIG_ADD_NOTIFICATION_BIN_64 || /* 40-byte port reply, 36-byte error */
+         req->id == IOKIT_MIG_SERVICE_ADD_INTEREST_NOTIF_64 ||
+         req->id == IOKIT_MIG_PROPERTIES_BIN_BUF || req->id == IOKIT_MIG_PROPERTY_BIN_BUF ||
+         (req->id == IOKIT_MIG_SERVICE_GET_MATCHING_SERVICES && req->body_len >= 8 &&
+          ik_rd32(req->body) == 0) || /* MIG varying string: offset, count, padded XML */
+         (req->id == IOKIT_MIG_SERVICE_OPEN_EXTENDED && req->n_ools == 1) ||
+         (req->id == IOKIT_MIG_ITERATOR_NEXT && !req->body));
     if (cap < 36) {
         rep->err = 1;
         return;
@@ -2355,15 +2705,21 @@ static int mig_rep_begin_complex(mig_rep *rep, uint32_t n,
         return rep->err;
     }
     shift = 4u + desc_size * n;
-    if (shift > rep->cap - rep->len) {
+    /* Successful 23G90 complex replies contain no RetCode. A single
+     * port has no NDR either; open_extended and *_bin_buf have scalar
+     * outputs after the NDR. Error replies still use NDR + RetCode. */
+    uint32_t tail = 12;
+    if (rep->discovery_wire)
+        tail = (desc_size == 16 || rep->id == IOKIT_MIG_SERVICE_OPEN_EXTENDED) ? 8 : 0;
+    if (24 + shift + tail > rep->cap) {
         rep->err = 1;
         return rep->err;
     }
-    ik_memmove(rep->buf + 24 + shift, rep->buf + 24, 12);
+    ik_memmove(rep->buf + 24 + shift, rep->buf + 24, tail);
     ik_wr32(rep->buf + 24, n);
     rep->n_descs = n;
     rep->desc_size = desc_size;
-    rep->len += shift;
+    rep->len = 24 + shift + tail;
     return 0;
 }
 
@@ -2377,7 +2733,7 @@ static int mig_rep_port_desc(mig_rep *rep, uint32_t idx,
     }
     d = rep->buf + 28 + rep->desc_size * idx;
     ik_wr32(d + 0, name);
-    ik_wr32(d + 4, 0);   /* pad1 */
+    ik_wr32(d + 4, 0);
     ik_wr16(d + 8, 0);   /* pad2 */
     d[10] = (uint8_t)disp;
     d[11] = MACH_MSG_PORT_DESCRIPTOR;
@@ -2457,7 +2813,7 @@ static void mig_rep_finish(mig_rep *rep) {
     uint32_t ret_off;
     if (rep->err) return;
     ret_off = 24 + (rep->n_descs ? (4u + rep->desc_size * rep->n_descs) : 0) + 8;
-    ik_wr32(rep->buf + ret_off, rep->retcode);
+    if (!rep->n_descs || !rep->discovery_wire) ik_wr32(rep->buf + ret_off, rep->retcode);
     ik_wr32(rep->buf + 4, rep->len);
     ik_wr32(rep->buf + 0,
             MACH_MSGH_BITS(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0) |
@@ -2500,6 +2856,11 @@ static void ik_reply_port(mig_rep *rep, mach_port_name_t name) {
     (void)mig_rep_port_desc(rep, 0, name, MACH_MSG_TYPE_MOVE_SEND);
 }
 
+static void ik_reply_new_client(mig_rep *rep, mach_port_name_t port) {
+    rep->created_client = port;
+    ik_reply_port(rep, port);
+}
+
 /* Reply with one OOL descriptor pointing at data already copied
  * into g_ool_scratch. copy=1 (physical copy), deallocate=0. */
 static void ik_reply_ool(mig_rep *rep, uint32_t size) {
@@ -2512,6 +2873,7 @@ static void ik_reply_ool(mig_rep *rep, uint32_t size) {
  * the root dict or NULL. */
 static osser_value *ik_props_decode(int svc_idx, osser_pool *pool) {
     osser_value *root = NULL;
+    ik_refresh_power_source(svc_idx);
     if (g_services[svc_idx].props_len == 0) return NULL;
     if (osser_decode(g_services[svc_idx].props,
                      g_services[svc_idx].props_len, pool, &root) !=
@@ -2524,12 +2886,13 @@ static osser_value *ik_props_decode(int svc_idx, osser_pool *pool) {
 
 /* Encode one decoded value into g_ool_scratch. Returns the byte
  * length, or 0 on failure (the caller then answers an error). */
-static uint32_t ik_ool_encode_value(const osser_value *v) {
+static uint32_t ik_ool_encode_value(const osser_value *v, int nul_symbols) {
     osser_writer w;
     if (osser_w_init(&w, g_ool_scratch, sizeof(g_ool_scratch)) !=
         OSSER_ERR_OK) {
         return 0;
     }
+    w.nul_terminated_symbols = nul_symbols;
     if (osser_w_value(&w, v) != OSSER_ERR_OK) return 0;
     return osser_w_len(&w);
 }
@@ -2537,7 +2900,7 @@ static uint32_t ik_ool_encode_value(const osser_value *v) {
 /* Look a property value up on a service and encode it into
  * g_ool_scratch. Returns the encoded length, or 0 when the key is
  * missing or cannot be encoded. */
-static uint32_t ik_ool_encode_property(int svc_idx, const char *key) {
+static uint32_t ik_ool_encode_property(int svc_idx, const char *key, int nul_symbols) {
     osser_pool pool;
     osser_value *root;
     const osser_value *v = NULL;
@@ -2545,7 +2908,7 @@ static uint32_t ik_ool_encode_property(int svc_idx, const char *key) {
     root = ik_props_decode(svc_idx, &pool);
     if (!root) return 0;
     if (osser_dict_find(root, key, &v) != OSSER_ERR_OK) return 0;
-    return ik_ool_encode_value(v);
+    return ik_ool_encode_value(v, nul_symbols);
 }
 
 /* Property-table match: every entry of dict must hold on the
@@ -2683,7 +3046,8 @@ static int ik_merge_props(int svc_idx, const osser_value *dict) {
 /* ------------------------------------------------------------------ */
 
 static void ik_h_unsupported(mig_req *req, mig_rep *rep) {
-    (void)req;
+    char name[32];
+    iosw_gap("iokit", iosw_gap_num(name, sizeof(name), "mig.", req->id, 0), "unsupported", 0);
     rep->retcode = kIOReturnUnsupported;
 }
 
@@ -2767,10 +3131,21 @@ static void ik_h_iterator_is_valid(mig_req *req, mig_rep *rep) {
 static int ik_reply_matching_iterator(mig_rep *rep, const osser_value *dict) {
     uint32_t matches[IOKIT_MAX_SERVICES];
     uint32_t count = ik_build_matches(dict, matches, IOKIT_MAX_SERVICES);
+    if (!count) ik_gap_nomatch(dict);
     mach_port_name_t port = ik_new_iterator(matches, count);
     if (port == MACH_PORT_NULL) return KERN_NO_SPACE;
-    ik_reply_port(rep, port);
+    ik_reply_new_client(rep, port);
     return 0;
+}
+
+/* MIG varying C strings have an offset, a NUL-inclusive count and padding. */
+static const char *ik_mig_cstring(mig_cur *cur, uint32_t max_count) {
+    uint32_t offset = mig_cur_u32(cur);
+    uint32_t count = mig_cur_u32(cur);
+    const uint8_t *s = mig_cur_bytes(cur, count);
+    if (offset || !s || !count || count > max_count || s[count - 1] ||
+        ik_strlen((const char *)s) != count - 1) return NULL;
+    return (const char *)s;
 }
 
 static void ik_h_service_get_matching_services(mig_req *req, mig_rep *rep) {
@@ -2778,6 +3153,7 @@ static void ik_h_service_get_matching_services(mig_req *req, mig_rep *rep) {
     int idx = ik_resolve_object(req->dest, &kind);
     mig_cur cur;
     char xml[IOKIT_MAX_STRING];
+    const char *input = xml;
     osser_pool pool;
     osser_value *root = NULL;
     if (idx < 0 || kind != 0) {
@@ -2785,14 +3161,19 @@ static void ik_h_service_get_matching_services(mig_req *req, mig_rep *rep) {
         return;
     }
     mig_cur_init(&cur, req->body, req->body_len);
-    if (mig_cur_string(&cur, xml, sizeof(xml)) != 0) {
+    if (rep->discovery_wire) {
+        input = ik_mig_cstring(&cur, sizeof(xml));
+        if (!input || cur.p != cur.end) {
+            rep->retcode = kIOReturnBadArgument;
+            return;
+        }
+    } else if (mig_cur_string(&cur, xml, sizeof(xml)) != 0) {
         rep->retcode = KERN_INVALID_ARGUMENT;
         return;
     }
     ik_scratch_pool(&pool);
-    if (osser_decode_auto((const uint8_t *)xml,
-                          (uint32_t)ik_strlen(xml), &pool, &root) !=
-        OSSER_ERR_OK) {
+    if (osser_decode_auto((const uint8_t *)input, (uint32_t)ik_strlen(input), &pool, &root) ||
+        (rep->discovery_wire && root->type != OSSER_DICT)) {
         rep->retcode = kIOReturnBadArgument;
         return;
     }
@@ -2859,12 +3240,155 @@ static void ik_h_service_get_matching_service_bin(mig_req *req,
     }
     count = ik_build_matches(root, matches, IOKIT_MAX_SERVICES);
     if (count == 0) {
+        ik_gap_nomatch(root);
         /* [guess] the singular call errors when nothing matches;
          * the plural calls answer with an empty iterator. */
         rep->retcode = kIOReturnNotFound;
         return;
     }
     ik_reply_port(rep, g_services[matches[0]].port);
+}
+
+/* 23G90's small matching dictionary is inline; the v1 OOL test ABI
+ * above does not occur on Metal's IOServiceMatching path. */
+static void ik_h_match_inband(mig_req *req, mig_rep *rep) {
+    osser_pool pool;
+    osser_value *dict = NULL;
+    if (!g_master_port || ipc_port_from_name(req->dest) != ipc_port_from_name(g_master_port) ||
+        req->body_len < 4) {
+        rep->retcode = kIOReturnBadArgument;
+        return;
+    }
+    uint32_t len = ik_rd32(req->body);
+    ik_scratch_pool(&pool);
+    if (len > 4096 || len != req->body_len - 4 ||
+        osser_decode(req->body + 4, len, &pool, &dict) || dict->type != OSSER_DICT) {
+        rep->retcode = kIOReturnBadArgument;
+    } else if (req->id == IOKIT_MIG_MATCH_SERVICES_INBAND) {
+        rep->retcode = ik_reply_matching_iterator(rep, dict);
+    } else {
+        uint32_t first;
+        if (ik_build_matches(dict, &first, 1)) ik_reply_port(rep, g_services[first].port);
+        else {
+            ik_gap_nomatch(dict);
+            rep->retcode = kIOReturnNotFound;
+        }
+    }
+}
+
+/* IOServiceAddMatchingNotification: the returned iterator must be drained
+ * to arm the notification. The registry is static, so the matched/publish
+ * kinds yield the services that already match (as XNU does on the first
+ * drain) and terminate kinds yield nothing; no later notification is sent,
+ * and the wake port is kept by the caller's port set only. */
+static void ik_h_add_notification_bin(mig_req *req, mig_rep *rep) {
+    mig_cur cur;
+    osser_pool pool;
+    osser_value *dict = NULL;
+    if (!g_master_port || ipc_port_from_name(req->dest) != ipc_port_from_name(g_master_port) ||
+        req->n_ports < 1) {
+        rep->retcode = kIOReturnBadArgument;
+        return;
+    }
+    mig_cur_init(&cur, req->body, req->body_len);
+    const char *type = ik_mig_cstring(&cur, IOKIT_MAX_NAME);
+    uint32_t len = mig_cur_u32(&cur);
+    const uint8_t *matching = len <= 4096 ? mig_cur_bytes(&cur, len) : NULL;
+    uint32_t nref = mig_cur_u32(&cur);
+    const uint8_t *refs = nref <= 8 ? mig_cur_bytes(&cur, nref * 8u) : NULL;
+    ik_scratch_pool(&pool);
+    if (!type || !matching || (nref && !refs) || cur.err || cur.p != cur.end ||
+        osser_decode(matching, len, &pool, &dict) || dict->type != OSSER_DICT) {
+        rep->retcode = kIOReturnBadArgument;
+        return;
+    }
+    if (!ik_strcmp(type, "IOServiceTerminate") || !ik_strcmp(type, "IOServiceTerminated")) {
+        mach_port_name_t port = ik_new_iterator(NULL, 0);
+        if (port == MACH_PORT_NULL) rep->retcode = KERN_NO_SPACE;
+        else ik_reply_new_client(rep, port);
+        return;
+    }
+    if (ik_strcmp(type, "IOServicePublish") && ik_strcmp(type, "IOServiceFirstPublish") &&
+        ik_strcmp(type, "IOServiceMatched") && ik_strcmp(type, "IOServiceFirstMatch")) {
+        rep->retcode = kIOReturnUnsupported;
+        return;
+    }
+    rep->retcode = ik_reply_matching_iterator(rep, dict);
+}
+
+/* IOServiceAddInterestNotification (io_service_add_interest_notification_64,
+ * 23G90 IOKit stub 0x197ed7de0, reply 0xb99): UIKit's battery monitor
+ * (-[UIDevice setBatteryMonitoringEnabled:] 0x189464384) arms one on every
+ * IOPMPowerSource and reads the battery only when that succeeds. The
+ * registry is static and no interest message is ever sent; the caller gets
+ * a releasable notification object (an empty iterator). */
+static void ik_h_add_interest_notification(mig_req *req, mig_rep *rep) {
+    mig_cur cur;
+    int kind;
+    if (ik_resolve_object(req->dest, &kind) < 0 || kind != 0 || req->n_ports < 1) {
+        rep->retcode = kIOReturnBadArgument;
+        return;
+    }
+    mig_cur_init(&cur, req->body, req->body_len);
+    const char *type = ik_mig_cstring(&cur, IOKIT_MAX_NAME);
+    uint32_t nref = mig_cur_u32(&cur);
+    if (!type || nref > 8 || (nref && !mig_cur_bytes(&cur, nref * 8u)) || cur.err || cur.p != cur.end) {
+        rep->retcode = kIOReturnBadArgument;
+        return;
+    }
+    if (ik_strcmp(type, "IOGeneralInterest") && ik_strcmp(type, "IOBusyInterest") &&
+        ik_strcmp(type, "IOAppPowerStateInterest") && ik_strcmp(type, "IOPriorityPowerStateInterest")) {
+        rep->retcode = kIOReturnUnsupported;
+        return;
+    }
+    mach_port_name_t port = ik_new_iterator(NULL, 0);
+    if (port == MACH_PORT_NULL) rep->retcode = KERN_NO_SPACE;
+    else ik_reply_new_client(rep, port);
+}
+
+static void ik_h_property_buf(mig_req *req, mig_rep *rep) {
+    int idx = ik_find_service_by_port(req->dest);
+    if (idx < 0) {
+        rep->retcode = KERN_INVALID_ARGUMENT;
+        return;
+    }
+    mig_cur cur;
+    mig_cur_init(&cur, req->body, req->body_len);
+    uint32_t len;
+    if (req->id == IOKIT_MIG_PROPERTY_BIN_BUF) {
+        const char *plane = ik_mig_cstring(&cur, IOKIT_MAX_NAME);
+        const char *key = ik_mig_cstring(&cur, IOKIT_MAX_NAME);
+        uint32_t options = mig_cur_u32(&cur);
+        if (!plane || !key ||
+            (*plane && ik_strcmp(plane, "IOService") != 0 &&
+             ik_strcmp(plane, "IODeviceTree") != 0 &&
+             ik_strcmp(plane, "IOPower") != 0) ||
+            (options & ~3u)) {
+            rep->retcode = kIOReturnBadArgument;
+            return;
+        }
+        len = ik_ool_encode_property(idx, key, 1);
+    } else {
+        osser_pool pool;
+        ik_scratch_pool(&pool);
+        osser_value *props = ik_props_decode(idx, &pool);
+        len = props ? ik_ool_encode_value(props, 1) : 0;
+    }
+    uint64_t dest = mig_cur_u64(&cur);
+    uint64_t cap = mig_cur_u64(&cur);
+    if (cur.err || cur.p != cur.end) rep->retcode = kIOReturnBadArgument;
+    else if (!len) rep->retcode = kIOReturnNotFound;
+    else if (cap < len) rep->retcode = KERN_NO_SPACE;
+    else if (!dest || lsk_copy_bytes((void *)(uintptr_t)dest, g_ool_scratch, len))
+        rep->retcode = KERN_INVALID_ADDRESS;
+    else {
+        /* Caller supplied 2 KiB. The alternative OOL descriptor is empty;
+         * never send the address of static registry/scratch storage. */
+        if (mig_rep_begin_complex(rep, 1, 16)) return;
+        mig_rep_ool_desc(rep, 0, 0, 0, 0, 1);
+        mig_rep_u64(rep, len);
+        mig_rep_u32(rep, 0);
+    }
 }
 
 /* Shared property lookup for 2805 / 2873 / 2855: encode the named
@@ -2876,8 +3400,9 @@ static void ik_h_registry_get_property_named(int svc_idx, const char *name,
     /* ik_ool_encode_property returns 0 both when the key is missing
      * and when the value cannot be encoded (> 8 KB); registry
      * properties are small, so 0 here means "not found" in v1. */
-    len = ik_ool_encode_property(svc_idx, name);
+    len = ik_ool_encode_property(svc_idx, name, 0);
     if (len == 0) {
+        iosw_gap("iokit", g_services[svc_idx].class_name, name, 0);
         rep->retcode = kIOReturnNotFound;
         return;
     }
@@ -2943,6 +3468,7 @@ static void ik_h_registry_get_properties(mig_req *req, mig_rep *rep) {
         rep->retcode = KERN_INVALID_ARGUMENT;
         return;
     }
+    ik_refresh_power_source(idx);
     if (g_services[idx].props_len > 0) {
         ik_memcpy(g_ool_scratch, g_services[idx].props,
                   g_services[idx].props_len);
@@ -3007,7 +3533,7 @@ static void ik_h_registry_get_property_bytes(mig_req *req, mig_rep *rep) {
         g_ool_scratch[0] = v->boolean ? 1 : 0;
         len = 1;
     } else {
-        len = ik_ool_encode_value(v);
+        len = ik_ool_encode_value(v, 0);
         if (len == 0) {
             rep->retcode = KERN_NO_SPACE;
             return;
@@ -3034,7 +3560,7 @@ static void ik_h_registry_create_iterator(mig_req *req, mig_rep *rep) {
         rep->retcode = KERN_NO_SPACE;
         return;
     }
-    ik_reply_port(rep, port);
+    ik_reply_new_client(rep, port);
 }
 
 static void ik_h_registry_iterator_enter_exit(mig_req *req, mig_rep *rep) {
@@ -3333,12 +3859,12 @@ static void ik_h_service_open(mig_req *req, mig_rep *rep) {
         rep->retcode = KERN_INVALID_ARGUMENT;
         return;
     }
-    port = ik_new_connection(idx, type, req->ports[0]);
+    port = ik_new_connection(idx, type, req->ports[0], 0);
     if (port == MACH_PORT_NULL) {
         rep->retcode = KERN_NO_SPACE;
         return;
     }
-    ik_reply_port(rep, port);
+    ik_reply_new_client(rep, port);
 }
 
 static void ik_h_service_open_extended(mig_req *req, mig_rep *rep) {
@@ -3377,12 +3903,12 @@ static void ik_h_service_open_extended(mig_req *req, mig_rep *rep) {
             return;
         }
     }
-    port = ik_new_connection(idx, type, req->ports[0]);
+    port = ik_new_connection(idx, type, req->ports[0], req->n_ools == 1);
     if (port == MACH_PORT_NULL) {
         rep->retcode = KERN_NO_SPACE;
         return;
     }
-    ik_reply_port(rep, port);
+    ik_reply_new_client(rep, port);
     (void)mig_rep_u32(rep, 0); /* result */
 }
 
@@ -3392,10 +3918,10 @@ static void ik_h_service_close(mig_req *req, mig_rep *rep) {
         rep->retcode = KERN_INVALID_ARGUMENT;
         return;
     }
-    /* Free the slot. The port name itself is destroyed by ipc.c
-     * when the client deallocates it; a later message to this port
-     * will resolve to nothing and answer KERN_INVALID_ARGUMENT. */
-    g_conns[idx].in_use = 0;
+    /* Close invalidates the connection for all aliases, but the slot
+     * cannot be reused until the last namespace or queued right goes. */
+    iosurface_event_cleanup_locked(g_conns[idx].object);
+    g_conns[idx].closed = 1;
 }
 
 static void ik_h_connect_get_service(mig_req *req, mig_rep *rep) {
@@ -3508,7 +4034,6 @@ static void ik_h_registry_set_properties(mig_req *req, mig_rep *rep) {
 
 static int ik_parse_method_fields(mig_cur *cur, iokit_method_call *call) {
     uint32_t i;
-    ik_memset(call, 0, sizeof(*call));
     call->selector = mig_cur_u32(cur);
     call->scalar_in_cnt = mig_cur_u32(cur);
     if (cur->err || call->scalar_in_cnt > IOKIT_MAX_SCALARS) return -1;
@@ -3520,11 +4045,11 @@ static int ik_parse_method_fields(mig_cur *cur, iokit_method_call *call) {
     call->struct_in = mig_cur_bytes(cur, call->struct_in_len);
     if (cur->err) return -1;
     call->ool_in = mig_cur_u64(cur);
-    call->ool_in_size = (uint32_t)mig_cur_u64(cur);
+    call->ool_in_size = mig_cur_u64(cur);
     call->struct_out_cap = mig_cur_u32(cur); /* inband_outputCnt */
     call->scalar_out_cap = mig_cur_u32(cur); /* scalar_outputCnt */
     call->ool_out = mig_cur_u64(cur);
-    call->ool_out_size_cap = (uint32_t)mig_cur_u64(cur);
+    call->ool_out_size_cap = mig_cur_u64(cur);
     if (cur->err) return -1;
     if (call->struct_out_cap > IOKIT_MAX_STRUCT_IN) {
         call->struct_out_cap = IOKIT_MAX_STRUCT_IN;
@@ -3549,16 +4074,53 @@ static void ik_run_method(mig_req *req, int conn_idx,
     mach_port_name_t svc = MACH_PORT_NULL;
     uint32_t inband_len;
     uint32_t scalar_cnt;
-    (void)conn_idx;
     if (iokit_connection_service(req->dest, &kind, &svc) !=
         KERN_SUCCESS) {
         rep->retcode = KERN_INVALID_ARGUMENT;
         return;
     }
     if (kind == IOKIT_SERVICE_KIND_IOSURFACE_ROOT) {
-        iosurface_connect_method(req->dest, call);
+        /* Neither create nor lookup may acquire a reference when the
+         * server cannot return the descriptor containing its ID. */
+        if (iosurface_returns_native_result(call) &&
+            (!req->reply || rep->cap - rep->len < IOSURFACE_RESULT_SIZE_23G90 + 16)) {
+            rep->retcode = KERN_NO_SPACE;
+            return;
+        }
+        if (iosurface_is_event_method(call, g_conns[conn_idx].native_open)) {
+            /* A scalar reply creates a user right in THIS namespace and
+             * contains a local mapping. Never publish it to a foreign task. */
+            if (g_conns[conn_idx].owning_task != ipc_task_self()) call->retcode = kIOReturnNotPrivileged;
+            else if (!req->reply || rep->cap - rep->len < 16 + call->scalar_out_cap * 8)
+                call->retcode = KERN_NO_SPACE;
+            else if (ipc_iokit_reserve_event_reply_locked(52 + call->scalar_out_cap * 8))
+                call->retcode = kIOReturnNoResources;
+            else iosurface_event_method_locked(g_conns[conn_idx].object, call);
+        } else {
+            iosurface_connect_method(req->dest, call);
+        }
+    } else if (kind == IOKIT_SERVICE_KIND_APPLE_KEYSTORE) {
+        if (call->selector == 0U || call->selector == 1U) {
+            /* kAppleKeyStoreUserClientOpen/Close: libaks's connection setup
+             * closes the user client unless open succeeds, so no lock state
+             * query ever reaches selector 7. */
+            call->retcode = KERN_SUCCESS;
+        } else if (call->selector == 7U /* kAppleKeyStoreGetLockState */) {
+            if (call->scalar_out_cap >= 1U) {
+                /* bit 2 = keybag_state_been_unlocked (0x4); bit 0 (locked) = 0 */
+                call->scalar_out[0] = 0x4ULL;
+                call->scalar_out_cnt = 1U;
+            }
+            call->retcode = KERN_SUCCESS;
+        } else {
+            call->retcode = kIOReturnUnsupported;
+        }
     } else {
         call->retcode = kIOReturnUnsupported;
+    }
+    if (call->retcode == kIOReturnUnsupported && kind != IOKIT_SERVICE_KIND_IOSURFACE_ROOT) {
+        char detail[32];
+        iosw_gap("iokit", ik_obj_class(1, conn_idx), iosw_gap_num(detail, sizeof(detail), "selector:", call->selector, 0), 0);
     }
     rep->retcode = call->retcode;
     inband_len = call->struct_out_len;
@@ -3587,7 +4149,7 @@ static void ik_run_method(mig_req *req, int conn_idx,
 
 static void ik_h_connect_method(mig_req *req, mig_rep *rep) {
     mig_cur cur;
-    iokit_method_call call;
+    iokit_method_call call = {0};
     int conn = ik_find_conn_by_port(req->dest);
     if (conn < 0) {
         rep->retcode = KERN_INVALID_ARGUMENT;
@@ -3603,28 +4165,33 @@ static void ik_h_connect_method(mig_req *req, mig_rep *rep) {
 
 static void ik_h_connect_async_method(mig_req *req, mig_rep *rep) {
     mig_cur cur;
-    iokit_method_call call;
+    iokit_method_call call = {0};
     int conn = ik_find_conn_by_port(req->dest);
-    int i;
-    if (conn < 0 || req->n_ports < 1) {
+    if (conn < 0 || req->n_ports != 1 || req->n_ools ||
+        req->port_disp[0] != MACH_MSG_TYPE_MAKE_SEND || !req->ports[0]) {
         rep->retcode = KERN_INVALID_ARGUMENT;
         return;
     }
-    /* wake_port is descriptor 0; reference is a fixed 8 x u64
-     * array at the front of the field stream, before the selector.
-     * v1 records both and runs the method synchronously; no async
-     * completion is ever delivered. */
-    g_conns[conn].async_port = req->ports[0];
+    /* 23G90 _io_connect_async_method: count at +48, count u64s at
+     * +52, then the selector. Eight is the limit, not the wire length. */
     mig_cur_init(&cur, req->body, req->body_len);
-    for (i = 0; i < IOKIT_MAX_ASYNC_REF; i++) {
-        g_conns[conn].async_ref[i] = mig_cur_u64(&cur);
-    }
-    if (cur.err) {
+    call.wake_receive = req->ports[0];
+    call.async_ref_count = mig_cur_u32(&cur);
+    if (call.async_ref_count > IOKIT_MAX_ASYNC_REF) {
         rep->retcode = KERN_INVALID_ARGUMENT;
         return;
     }
+    for (uint32_t i = 0; i < call.async_ref_count; ++i) call.async_ref[i] = mig_cur_u64(&cur);
     if (ik_parse_method_fields(&cur, &call) != 0) {
         rep->retcode = KERN_INVALID_ARGUMENT;
+        return;
+    }
+    ik_trace_msg(req->id, req->dest, 1, call.selector);
+    if (call.selector != IOSURFACE_EVENT_ADD_LISTENER &&
+        call.selector != IOSURFACE_SEL_SET_NOTIFY) {
+        char detail[40];
+        iosw_gap("iokit", ik_obj_class(1, conn), iosw_gap_num(detail, sizeof(detail), "async-selector:", call.selector, 0), 0);
+        rep->retcode = kIOReturnUnsupported;
         return;
     }
     ik_run_method(req, conn, &call, rep);
@@ -3702,7 +4269,23 @@ static void ik_h_connect_unmap_memory_from_task(mig_req *req, mig_rep *rep) {
 
 static void ik_dispatch(mig_req *req, mig_rep *rep) {
     uint32_t id = req->id;
-    if (id == IOKIT_MIG_OBJECT_GET_CLASS) {
+    if (id == IOKIT_MIG_SERVER_VERSION && !req->body && g_master_port &&
+        ipc_port_from_name(req->dest) == ipc_port_from_name(g_master_port)) {
+        /* First version above the 23G90 client's binary negotiation cutoff. */
+        mig_rep_u64(rep, 0x1335185);
+    } else if (id == IOKIT_MIG_ENTRY_ID && !req->body) {
+        int idx = ik_find_service_by_port(req->dest);
+        if (idx < 0) rep->retcode = KERN_INVALID_ARGUMENT;
+        else mig_rep_u64(rep, UINT64_C(0x100000000) + (unsigned)idx);
+    } else if (id == IOKIT_MIG_MATCH_SERVICE_INBAND || id == IOKIT_MIG_MATCH_SERVICES_INBAND) {
+        ik_h_match_inband(req, rep);
+    } else if (id == IOKIT_MIG_ADD_NOTIFICATION_BIN_64) {
+        ik_h_add_notification_bin(req, rep);
+    } else if (id == IOKIT_MIG_SERVICE_ADD_INTEREST_NOTIF_64) {
+        ik_h_add_interest_notification(req, rep);
+    } else if (id == IOKIT_MIG_PROPERTIES_BIN_BUF || id == IOKIT_MIG_PROPERTY_BIN_BUF) {
+        ik_h_property_buf(req, rep);
+    } else if (id == IOKIT_MIG_OBJECT_GET_CLASS) {
         ik_h_object_get_class(req, rep);
     } else if (id == IOKIT_MIG_OBJECT_CONFORMS_TO) {
         ik_h_object_conforms_to(req, rep);
@@ -3820,10 +4403,11 @@ static void ik_dispatch(mig_req *req, mig_rep *rep) {
                id == IOKIT_MIG_CONNECT_UNMAP_MEMORY ||
                id == IOKIT_MIG_SERVICE_ADD_NOTIFICATION_OOL ||
                id == IOKIT_MIG_SERVICE_ADD_NOTIFICATION_64 ||
-               id == IOKIT_MIG_SERVICE_ADD_INTEREST_NOTIF_64 ||
                id == IOKIT_MIG_SERVICE_ADD_NOTIFICATION_OOL_64) {
         ik_h_unsupported(req, rep);
     } else {
+        char name[32];
+        iosw_gap("iokit", iosw_gap_num(name, sizeof(name), "mig.", id, 0), "unknown-routine", 0);
         rep->retcode = KERN_INVALID_ARGUMENT;
     }
 }
@@ -3850,15 +4434,12 @@ int iokit_process_msg(const mach_msg_header_t *hdr, uint32_t send_size,
         uint32_t sel = 0;
         if (req.body_len >= 4) sel = ik_rd32(req.body);
         ik_trace_msg(req.id, req.dest, 1, sel);
-    } else if (req.id == IOKIT_MIG_CONNECT_ASYNC_METHOD) {
-        uint32_t sel = 0;
-        /* wake reference is 8 x u64, the selector follows it. */
-        if (req.body_len >= 68) sel = ik_rd32(req.body + 64);
-        ik_trace_msg(req.id, req.dest, 1, sel);
-    } else {
+    } else if (req.id != IOKIT_MIG_CONNECT_ASYNC_METHOD) {
         ik_trace_msg(req.id, req.dest, 0, 0);
     }
     ik_dispatch(&req, &rep);
+    if (rep.created_client && (rep.err || req.reply == MACH_PORT_NULL))
+        ipc_iokit_drop_client_send_locked(rep.created_client);
     if (rep.err) {
         /* The handler overflowed the reply buffer: rebuild as a
          * minimal error reply. */

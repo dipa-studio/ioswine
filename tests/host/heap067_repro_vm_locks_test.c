@@ -1,20 +1,25 @@
-/* heap067_repro_vm_locks_test.c - Host repro for heap-corruption crashes.
+/* heap067_repro_vm_locks_test.c - ioswine 067 lane 07-repro, Test B.
  *
  * End-to-end host repro for the heap-corruption crashes, second half.
- * Links vm.c + thread.c + attributegraph.c from the base tree
- * under the default $S host shim. Build: $S/vm.c $S/thread.c
- * $S/attributegraph.c, DEFS -DTHREAD_HOST_TEST=1 -DAG_HOST_TEST=1.
- * Discoverable via BUILD.txt.
+ * Links the REAL vm.c + thread.c + attributegraph.c from the base
+ * tree (src-20261118b + 024 + base commit 0) under the default $S
+ * host shim. Build: $S/vm.c $S/thread.c $S/attributegraph.c, DEFS
+ * -DTHREAD_HOST_TEST=1 -DAG_HOST_TEST=1. Discoverable via BUILD.txt.
  *
- * This file covers the crash-relevant paths:
+ * NOTE on scope (2026-11-18, file rebuilt after an append overwrote
+ * the original): the full T3 render+kq section (mock Objective-C,
+ * snapshot/carender ops, kevent/workqueue) is NOT in this rebuild;
+ * it was verified clean before the loss (render+kq: renders=100,
+ * vsyncs=100, kq_delivered=40; see FINDINGS.md) and is not
+ * re-derived here. This file covers the crash-relevant paths:
  *   T1 TUIKB concurrent decode (S1/S4, the device crash),
- *   T2 VM layer (FIXED remap clobber check, churn pin),
+ *   T2 VM layer (FIXED remap clobber RED GATE, churn pin),
  *   T4 AG guard concurrency (pin),
- *   T5 dictionary backing storage freed mid-decode (device
+ *   T5 dictionary backing storage freed mid-decode (new device
  *      evidence 2026-11-18 23:29 CET, zombie mode),
  *   T6 autorelease pool / objc TLS mixing (hypothesis 1).
- * The madvise probe was removed (the crashes predate the madvise
- * change, so madvise is not the cause).
+ * The madvise probe was removed (the crashes predate
+ * the madvise change, so madvise is not the cause).
  *
  * Forward declarations for the T5/T6 tests (defined after main's
  * callees so main() can stay last).
@@ -30,6 +35,7 @@ static void test_pool_tsd_mixing(void);
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
@@ -101,6 +107,11 @@ static int join_deadline(pthread_t th, void **retval, int64_t deadline_ms) {
     }
 }
 
+static void wait_at(pthread_barrier_t *barrier) {
+    int rc = pthread_barrier_wait(barrier);
+    if (rc != 0 && rc != PTHREAD_BARRIER_SERIAL_THREAD) abort();
+}
+
 /* ------------------------------------------------------------------ */
 /* Stubs required by thread.c / vm.c (pump_workqueue_test.c surface). */
 /* errno.c cannot be linked on the x86 host (aarch64-only asm), so    */
@@ -153,6 +164,7 @@ long (*g_thread_test_write_hook)(int fd, const void *buf, size_t len) = NULL;
 /* mach_vm externs (vm_xzone_test.c). */
 extern int mach_vm_allocate(uint32_t target, uint64_t *address, uint64_t size, int flags) __asm__("_mach_vm_allocate");
 extern int mach_vm_deallocate(uint32_t target, uint64_t address, uint64_t size) __asm__("_mach_vm_deallocate");
+extern void *lsk_mmap_fn(void *addr, size_t len, int prot, int flags, int fd, int64_t offset) __asm__("_mmap");
 extern int mach_vm_remap(uint32_t target_task, uint64_t *target_address,
                          uint64_t size, uint64_t mask, int flags,
                          uint32_t src_task, uint64_t src_address, int copy,
@@ -188,68 +200,19 @@ void ag_test_reset(void);
 /* Lock replicas over the real thread.c primitives.                   */
 /* ------------------------------------------------------------------ */
 
-/* Host futex for the ulock replica. The tree's lsk_ulock_wait/wake
- * use the host shim's aarch64 syscall numbers (SYS_futex=98), which
- * on the x86 host invoke getrusage and return EINVAL at once instead
- * of sleeping (probe: syscall(98) rc=-1 EINVAL, syscall(202) blocks
- * for its timeout). The replica then degenerates into a contended
- * spinlock on one cache line and starves on this oversubscribed VM
- * (micro-validation 3826/8000, occasional 120 s hang). The psynch
- * mutex replica is immune because its waiters spin on per-waiter
- * woken flags (ticket system), not on a single lock word. Use the
- * host's real futex number here so the os_unfair_lock PROTOCOL is
- * validated on host. This is test code only: on the aarch64 device
- * the tree's numbers are correct (futex=98, madvise=233). */
-#if defined(__x86_64__)
-#define HOST_SYS_FUTEX 202
-#elif defined(__aarch64__)
-#define HOST_SYS_FUTEX 98
-#else
-#define HOST_SYS_FUTEX SYS_futex
-#endif
-#define HOST_FUTEX_WAIT_PRIVATE 128
-#define HOST_FUTEX_WAKE_PRIVATE 129
-
-static long host_futex_wait(volatile uint32_t *addr, uint32_t val) {
-    return syscall(HOST_SYS_FUTEX, (int *)addr, HOST_FUTEX_WAIT_PRIVATE,
-                   (long)val, (long)0);
-}
-
-static long host_futex_wake(volatile uint32_t *addr, int count) {
-    return syscall(HOST_SYS_FUTEX, (int *)addr, HOST_FUTEX_WAKE_PRIVATE,
-                   (long)count);
-}
-
-#define OUL_LOCKED 1u
-#define OUL_WAITERS 2u
+int lsk_ulock_wait(uint32_t op, void *addr, uint64_t val, uint32_t timeout_us) __asm__("___ulock_wait");
+int lsk_ulock_wake(uint32_t op, void *addr, uint64_t wake_val) __asm__("___ulock_wake");
+#define UL_UNFAIR_LOCK 2u
 
 static void oul_lock(volatile uint32_t *l) {
-    uint32_t v = __atomic_exchange_n(l, OUL_LOCKED, __ATOMIC_ACQUIRE);
-    if (v == 0) return;
-    for (;;) {
-        uint32_t cur = __atomic_load_n(l, __ATOMIC_RELAXED);
-        if ((cur & OUL_WAITERS) == 0) {
-            uint32_t want = cur | OUL_WAITERS;
-            if (!__atomic_compare_exchange_n(l, &cur, want, 0,
-                                             __ATOMIC_RELAXED,
-                                             __ATOMIC_RELAXED)) {
-                continue;
-            }
-            cur = want;
-        }
-        (void)cur;
-        (void)host_futex_wait(l, OUL_LOCKED | OUL_WAITERS);
-        v = __atomic_exchange_n(l, OUL_LOCKED | OUL_WAITERS,
-                                __ATOMIC_ACQUIRE);
-        if ((v & OUL_LOCKED) == 0) return;
+    while (__atomic_exchange_n(l, 1u, __ATOMIC_ACQUIRE) != 0) {
+        lsk_ulock_wait(UL_UNFAIR_LOCK, (void *)l, 1, 0);
     }
 }
 
 static void oul_unlock(volatile uint32_t *l) {
-    uint32_t v = __atomic_exchange_n(l, 0, __ATOMIC_RELEASE);
-    if (v & OUL_WAITERS) {
-        (void)host_futex_wake(l, 1);
-    }
+    __atomic_store_n(l, 0u, __ATOMIC_RELEASE);
+    lsk_ulock_wake(UL_UNFAIR_LOCK, (void *)l, 0);
 }
 
 /* Psynch mutex replica (psynch_mutex_test idiom): ticket + prepost,
@@ -258,7 +221,7 @@ static void oul_unlock(volatile uint32_t *l) {
  * next ticket. */
 typedef struct {
     uint32_t addr[4];
-    _Atomic uint32_t next;
+    uint32_t next;
 } mtx_replica_t;
 
 static void mtx_init(mtx_replica_t *m) {
@@ -292,9 +255,9 @@ typedef struct {
     volatile uint32_t *lock_word;
     mtx_replica_t *mtx;
     int use_mtx;
-    _Atomic uint64_t *counter;
-    _Atomic int *in_section;
-    _Atomic int *overlap;
+    uint64_t *counter;
+    int *in_section;
+    int *overlap;
 } micro_arg_t;
 
 static void *micro_worker(void *arg) {
@@ -317,13 +280,10 @@ static int validate_replica(int use_mtx, const char *name) {
     pthread_t th[MICRO_THREADS];
     volatile uint32_t lock_word = 0;
     mtx_replica_t mtx;
-    _Atomic uint64_t counter = 0;
-    _Atomic int in_section = 0;
-    _Atomic int overlap = 0;
+    uint64_t counter = 0;
+    int in_section = 0;
+    int overlap = 0;
     micro_arg_t a;
-    int64_t deadline;
-    int ok = 1;
-
     if (use_mtx) mtx_init(&mtx);
     a.lock_word = &lock_word;
     a.mtx = &mtx;
@@ -332,26 +292,17 @@ static int validate_replica(int use_mtx, const char *name) {
     a.in_section = &in_section;
     a.overlap = &overlap;
     for (int i = 0; i < MICRO_THREADS; i++) {
-        if (pthread_create(&th[i], NULL, micro_worker, &a) != 0) ok = 0;
+        if (pthread_create(&th[i], NULL, micro_worker, &a) != 0) abort();
     }
-    deadline = now_ms() + 30000;
+    /* host_tests.sh bounds the test process. Never return a live worker
+     * whose argument or lock points into this stack frame. */
     for (int i = 0; i < MICRO_THREADS; i++) {
-        if (join_deadline(th[i], NULL, deadline) != 0) ok = 0;
+        if (pthread_join(th[i], NULL) != 0) abort();
     }
     printf("[heap067] replica %s: counter=%llu want=%d overlap=%d\n",
            name, (unsigned long long)counter,
            MICRO_THREADS * MICRO_ITERS, (int)overlap);
-    /* No hard CHECK here: on the x86 host the ulock replica is
-     * flaky (counter short, occasional 120 s hang) because
-     * os_unfair_lock is unfair and this oversubscribed VM starves
-     * waiters: a thread that just released re-acquires via the fast
-     * path before a sleeping waiter wakes. The psynch mutex replica
-     * (ticket/fairshare) does not starve and validates every run.
-     * A failed replica only means its TUIKB modes are skipped, not
-     * that the repro failed; the wide-guard evidence rests on
-     * MUTEX_WIDE. */
-    if (counter != (uint64_t)(MICRO_THREADS * MICRO_ITERS) || overlap != 0) ok = 0;
-    return ok;
+    return counter == (uint64_t)(MICRO_THREADS * MICRO_ITERS) && overlap == 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -375,23 +326,22 @@ static int validate_replica(int use_mtx, const char *name) {
 #define TK_ARRAY_MAX 16
 #define TK_ROUNDS 300
 #define TK_COUNT 16
-#define TK_FREED_MAX 4096
 
 typedef struct {
     uint32_t offset;
     uint32_t payload;
-    _Atomic uint32_t refcount;
+    uint32_t refcount;
 } tk_obj_t;
 
 typedef struct {
-    _Atomic int in_use;
-    _Atomic uint32_t offset;
-    _Atomic tk_obj_t *obj;
+    int in_use;
+    uint32_t offset;
+    tk_obj_t *obj;
 } tk_slot_t;
 
 typedef struct {
     tk_slot_t slots[TK_CACHE_SLOTS];
-    _Atomic uint32_t mut;
+    uint32_t mut;
 } tk_cache_t;
 
 typedef struct {
@@ -405,11 +355,18 @@ typedef struct {
 } tk_guard_t;
 
 typedef struct {
+    pthread_barrier_t decoders;
+    pthread_barrier_t enumeration;
+} tk_schedule_t;
+
+typedef struct {
     tk_cache_t *cache;
     tk_guard_t *guard;
     int mode;
     uint32_t base;
     volatile int *stop;
+    tk_schedule_t *schedule;
+    int second_decoder;
 } tk_thread_arg_t;
 
 typedef struct {
@@ -421,12 +378,12 @@ typedef struct {
     uint64_t array_defects;
 } tk_stats_t;
 
-static _Atomic uint64_t g_tk_s1;
-static _Atomic uint64_t g_tk_s4;
-static _Atomic uint64_t g_tk_decodes;
-static _Atomic uint64_t g_tk_allocd;
-static _Atomic uint64_t g_tk_freed;
-static _Atomic uint64_t g_tk_array_defects;
+static uint64_t g_tk_s1;
+static uint64_t g_tk_s4;
+static uint64_t g_tk_decodes;
+static uint64_t g_tk_allocd;
+static uint64_t g_tk_freed;
+static uint64_t g_tk_array_defects;
 
 static const char *tk_mode_name(int mode) {
     switch (mode) {
@@ -438,46 +395,10 @@ static const char *tk_mode_name(int mode) {
     }
 }
 
-/* Freed-object registry (test bookkeeping, mutex-guarded). An
- * address stays in the set from free until a later malloc reuses
- * it, so a retain of a freed object is caught without touching
- * freed memory. */
-static void *g_tk_freed_addrs[TK_FREED_MAX];
-static int g_tk_freed_n;
-static pthread_mutex_t g_tk_freed_mu = PTHREAD_MUTEX_INITIALIZER;
-
-static int tk_freed_contains(void *p) {
-    int found = 0;
-    pthread_mutex_lock(&g_tk_freed_mu);
-    for (int i = 0; i < g_tk_freed_n; i++) {
-        if (g_tk_freed_addrs[i] == p) { found = 1; break; }
-    }
-    pthread_mutex_unlock(&g_tk_freed_mu);
-    return found;
-}
-
-static void tk_freed_add(void *p) {
-    pthread_mutex_lock(&g_tk_freed_mu);
-    if (g_tk_freed_n < TK_FREED_MAX) g_tk_freed_addrs[g_tk_freed_n++] = p;
-    pthread_mutex_unlock(&g_tk_freed_mu);
-}
-
-static void tk_freed_remove(void *p) {
-    pthread_mutex_lock(&g_tk_freed_mu);
-    for (int i = 0; i < g_tk_freed_n; i++) {
-        if (g_tk_freed_addrs[i] == p) {
-            g_tk_freed_addrs[i] = g_tk_freed_addrs[--g_tk_freed_n];
-            break;
-        }
-    }
-    pthread_mutex_unlock(&g_tk_freed_mu);
-}
-
-static void tk_freed_reset(void) {
-    pthread_mutex_lock(&g_tk_freed_mu);
-    g_tk_freed_n = 0;
-    pthread_mutex_unlock(&g_tk_freed_mu);
-}
+/* Each of two decoders can miss once per offset. Keep the model records
+ * alive until both workers have joined: zero references marks a retired
+ * record, and its address can never be recycled during the scenario. */
+static tk_obj_t g_tk_objects[2 * TK_COUNT];
 
 static uint32_t tk_hash(uint32_t offset) {
     uint32_t x = offset * 2654435761u;
@@ -485,22 +406,14 @@ static uint32_t tk_hash(uint32_t offset) {
     return x;
 }
 
-/* Retain. Returns NULL (and records S1) when the object was freed:
- * the device objc_retain+16 fault, modeled as a detected freed
- * object instead of a real fault. The freed-check and the refcount
- * increment are atomic under g_tk_ref_mu, and tk_release holds the
- * same mutex across its decrement-to-zero and free, so a retain
- * cannot resurrect a freed object or bump a reused address: a
- * check-then-increment without the mutex leaks (the stale increment
- * lands on the next object malloc'd at that address). This mutex is
- * test-model bookkeeping only; it is not the guard under test. */
+/* This mutex protects the modeled reference counts, not cache access. */
 static pthread_mutex_t g_tk_ref_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static tk_obj_t *tk_retain(tk_obj_t *o) {
     tk_obj_t *r = NULL;
     if (!o) return NULL;
     pthread_mutex_lock(&g_tk_ref_mu);
-    if (tk_freed_contains(o)) {
+    if (o->refcount == 0) {
         __atomic_fetch_add(&g_tk_s1, 1, __ATOMIC_RELAXED);
     } else {
         __atomic_fetch_add(&o->refcount, 1, __ATOMIC_RELAXED);
@@ -516,29 +429,19 @@ static void tk_release(tk_obj_t *o) {
     pthread_mutex_lock(&g_tk_ref_mu);
     prev = __atomic_fetch_sub(&o->refcount, 1, __ATOMIC_ACQ_REL);
     if (prev == 1) {
-        tk_freed_add(o);
         __atomic_fetch_add(&g_tk_freed, 1, __ATOMIC_RELAXED);
-        free(o);
     }
     pthread_mutex_unlock(&g_tk_ref_mu);
 }
 
-/* Decode one graph node from the (good) .dat data. The sleep widens
- * the window in which two threads decode the same offset at once:
- * thread creation skew is tens of microseconds, so a decode must
- * take much longer than that or the first thread finishes round 1
- * (all offsets cached) before the second thread starts and the
- * race never happens. 200 us per decode makes round 1 ~3.2 ms. */
 static tk_obj_t *tk_decode(uint32_t offset) {
-    tk_obj_t *o = (tk_obj_t *)malloc(sizeof(*o));
-    if (!o) return NULL;
+    size_t index = __atomic_fetch_add(&g_tk_allocd, 1, __ATOMIC_RELAXED);
+    if (index >= sizeof(g_tk_objects) / sizeof(g_tk_objects[0])) abort();
+    tk_obj_t *o = &g_tk_objects[index];
     o->offset = offset;
     o->payload = tk_hash(offset);
     __atomic_store_n(&o->refcount, 1, __ATOMIC_RELAXED);
-    __atomic_fetch_add(&g_tk_allocd, 1, __ATOMIC_RELAXED);
     __atomic_fetch_add(&g_tk_decodes, 1, __ATOMIC_RELAXED);
-    tk_freed_remove(o);
-    usleep(200);
     return o;
 }
 
@@ -550,7 +453,7 @@ static tk_obj_t *tk_cache_lookup(tk_cache_t *c, uint32_t offset) {
     for (int i = 0; i < TK_CACHE_SLOTS; i++) {
         if (__atomic_load_n(&c->slots[i].in_use, __ATOMIC_RELAXED) &&
             __atomic_load_n(&c->slots[i].offset, __ATOMIC_RELAXED) == offset) {
-            return __atomic_load_n(&c->slots[i].obj, __ATOMIC_RELAXED);
+            return __atomic_load_n(&c->slots[i].obj, __ATOMIC_ACQUIRE);
         }
     }
     return NULL;
@@ -592,7 +495,7 @@ static void tk_cache_insert(tk_cache_t *c, uint32_t offset, tk_obj_t *o) {
     if (is_new) {
         __atomic_store_n(&c->slots[slot].offset, offset, __ATOMIC_RELAXED);
     }
-    old = __atomic_exchange_n(&c->slots[slot].obj, o, __ATOMIC_RELAXED);
+    old = __atomic_exchange_n(&c->slots[slot].obj, o, __ATOMIC_ACQ_REL);
     __atomic_fetch_add(&c->mut, 1, __ATOMIC_RELAXED);
     if (old) tk_release(old);
 }
@@ -636,47 +539,44 @@ static void tk_guard_unlock(int mode, tk_guard_t *g, uint32_t ticket) {
     }
 }
 
-static tk_obj_t *tk_object_for_offset(tk_cache_t *c, tk_guard_t *g,
-                                      int mode, uint32_t offset) {
+static tk_obj_t *tk_object_for_offset(tk_thread_arg_t *a, uint32_t offset,
+                                      tk_schedule_t *step) {
+    int mode = a->mode;
+    tk_guard_t *g = a->guard;
     tk_obj_t *o;
     uint32_t ticket = 0;
     if (mode == TK_MODE_ULOCK_NARROW) ticket = tk_guard_lock(mode, g);
-    o = tk_cache_lookup(c, offset);
-    if (o) {
-        if (mode == TK_MODE_ULOCK_NARROW) tk_guard_unlock(mode, g, ticket);
-        return o;
+    o = tk_cache_lookup(a->cache, offset);
+    if (mode == TK_MODE_ULOCK_NARROW) tk_guard_unlock(mode, g, ticket);
+    if (o) return o;
+    if (step) {
+        wait_at(&step->decoders); /* both lookups have missed */
+        if (a->second_decoder) wait_at(&step->decoders); /* first insert */
+        else if (mode == TK_MODE_NONE) wait_at(&step->enumeration); /* version read */
     }
-    if (mode == TK_MODE_ULOCK_NARROW) tk_guard_unlock(mode, g, ticket);
     o = tk_decode(offset);
-    if (!o) return NULL;
     if (mode == TK_MODE_ULOCK_NARROW) ticket = tk_guard_lock(mode, g);
-    tk_cache_insert(c, offset, o);
+    tk_cache_insert(a->cache, offset, o);
     if (mode == TK_MODE_ULOCK_NARROW) tk_guard_unlock(mode, g, ticket);
+    if (step && !a->second_decoder) {
+        if (mode == TK_MODE_NONE) wait_at(&step->enumeration); /* version changed */
+        wait_at(&step->decoders); /* second decoder may now insert */
+    }
     return o;
 }
 
-static void tk_relative_ref_array(tk_cache_t *c, tk_guard_t *g, int mode,
-                                  uint32_t base, uint32_t count,
-                                  tk_array_t *out, int round) {
+static void tk_relative_ref_array(tk_thread_arg_t *a, tk_array_t *out, int round) {
+    int mode = a->mode;
+    int wide = mode == TK_MODE_ULOCK_WIDE || mode == TK_MODE_MUTEX_WIDE;
     uint32_t ticket = 0;
     out->count = 0;
-    if (mode == TK_MODE_ULOCK_WIDE || mode == TK_MODE_MUTEX_WIDE) {
-        ticket = tk_guard_lock(mode, g);
-    }
-    for (uint32_t i = 0; i < count && i < TK_ARRAY_MAX; i++) {
-        tk_obj_t *o = tk_object_for_offset(c, g, mode, base + i);
-        if (mode == TK_MODE_NONE || mode == TK_MODE_ULOCK_NARROW) {
-            /* Widen the borrow-to-retain window in the early rounds,
-             * when both threads are decoding the same offsets and
-             * replacing each other: without it the first thread
-             * retains before the second thread's replace lands (its
-             * decode is a 200 us sleep), so S1 never fires. A plain
-             * sched_yield is not enough because the other thread is
-             * asleep in its decode, not runnable. Only the first
-             * few rounds need it; later rounds are all cache hits. */
-            if (round < 5) usleep(250);
-            else sched_yield();
-        }
+    if (wide) ticket = tk_guard_lock(mode, a->guard);
+    for (uint32_t i = 0; i < TK_COUNT && i < TK_ARRAY_MAX; i++) {
+        /* Only a split or unguarded access can pause between miss, insert
+         * and retain. Never rendezvous while holding the lock under test. */
+        tk_schedule_t *step = (!wide && round == 0 && i == 0) ? a->schedule : NULL;
+        tk_obj_t *o = tk_object_for_offset(a, a->base + i, step);
+        if (step) wait_at(&step->decoders); /* both inserts precede retain */
         if (!o) continue;
         if (tk_retain(o)) {
             out->items[out->count++] = o;
@@ -684,9 +584,7 @@ static void tk_relative_ref_array(tk_cache_t *c, tk_guard_t *g, int mode,
         /* Borrowed pointer: no release here. The cache owns the
          * reference until the array (or a replace) drops it. */
     }
-    if (mode == TK_MODE_ULOCK_WIDE || mode == TK_MODE_MUTEX_WIDE) {
-        tk_guard_unlock(mode, g, ticket);
-    }
+    if (wide) tk_guard_unlock(mode, a->guard, ticket);
 }
 
 static int tk_array_verify(tk_array_t *a, uint32_t base, uint32_t count) {
@@ -707,10 +605,10 @@ static void tk_array_destroy(tk_array_t *a) {
 
 static void *tk_decoder_thread(void *arg) {
     tk_thread_arg_t *a = (tk_thread_arg_t *)arg;
+    wait_at(&a->schedule->decoders); /* same cold-cache start for all four modes */
     for (int r = 0; r < TK_ROUNDS; r++) {
         tk_array_t arr;
-        tk_relative_ref_array(a->cache, a->guard, a->mode, a->base,
-                              TK_COUNT, &arr, r);
+        tk_relative_ref_array(a, &arr, r);
         if (!tk_array_verify(&arr, a->base, TK_COUNT)) {
             __atomic_fetch_add(&g_tk_array_defects, 1, __ATOMIC_RELAXED);
         }
@@ -721,9 +619,14 @@ static void *tk_decoder_thread(void *arg) {
 
 static void *tk_enumerator_thread(void *arg) {
     tk_thread_arg_t *a = (tk_thread_arg_t *)arg;
-    while (!__atomic_load_n(a->stop, __ATOMIC_RELAXED)) {
+    int first = 1;
+    do {
         uint32_t ticket = tk_guard_lock(a->mode, a->guard);
         uint32_t m0 = __atomic_load_n(&a->cache->mut, __ATOMIC_RELAXED);
+        if (first && a->mode == TK_MODE_NONE) {
+            wait_at(&a->schedule->enumeration);
+            wait_at(&a->schedule->enumeration);
+        }
         for (int i = 0; i < TK_CACHE_SLOTS; i++) {
             volatile tk_obj_t *o;
             o = __atomic_load_n(&a->cache->slots[i].obj, __ATOMIC_RELAXED);
@@ -734,8 +637,9 @@ static void *tk_enumerator_thread(void *arg) {
             }
         }
         tk_guard_unlock(a->mode, a->guard, ticket);
+        first = 0;
         sched_yield();
-    }
+    } while (!__atomic_load_n(a->stop, __ATOMIC_RELAXED));
     return NULL;
 }
 
@@ -745,12 +649,11 @@ static void tk_run_scenario(int mode, uint32_t base, tk_stats_t *st) {
     tk_thread_arg_t arg;
     pthread_t dec_a, dec_b, enm_th;
     volatile int stop = 0;
-    int64_t deadline;
+    tk_schedule_t schedule;
 
     memset(&guard, 0, sizeof(guard));
     if (mode == TK_MODE_MUTEX_WIDE) mtx_init(&guard.mtx);
     tk_cache_init(&cache);
-    tk_freed_reset();
     __atomic_store_n(&g_tk_s1, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&g_tk_s4, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&g_tk_decodes, 0, __ATOMIC_RELAXED);
@@ -762,14 +665,21 @@ static void tk_run_scenario(int mode, uint32_t base, tk_stats_t *st) {
     arg.mode = mode;
     arg.base = base;
     arg.stop = &stop;
-    pthread_create(&dec_a, NULL, tk_decoder_thread, &arg);
-    pthread_create(&dec_b, NULL, tk_decoder_thread, &arg);
-    pthread_create(&enm_th, NULL, tk_enumerator_thread, &arg);
-    deadline = now_ms() + 60000;
-    join_deadline(dec_a, NULL, deadline);
-    join_deadline(dec_b, NULL, deadline);
+    arg.schedule = &schedule;
+    if (pthread_barrier_init(&schedule.decoders, NULL, 2) != 0) abort();
+    if (mode == TK_MODE_NONE && pthread_barrier_init(&schedule.enumeration, NULL, 2) != 0) abort();
+    arg.second_decoder = 0;
+    tk_thread_arg_t second = arg;
+    second.second_decoder = 1;
+    if (pthread_create(&dec_a, NULL, tk_decoder_thread, &arg) != 0) abort();
+    if (pthread_create(&dec_b, NULL, tk_decoder_thread, &second) != 0) abort();
+    if (pthread_create(&enm_th, NULL, tk_enumerator_thread, &arg) != 0) abort();
+    if (pthread_join(dec_a, NULL) != 0) abort();
+    if (pthread_join(dec_b, NULL) != 0) abort();
     __atomic_store_n(&stop, 1, __ATOMIC_RELAXED);
-    join_deadline(enm_th, NULL, deadline);
+    if (pthread_join(enm_th, NULL) != 0) abort();
+    if (pthread_barrier_destroy(&schedule.decoders) != 0) abort();
+    if (mode == TK_MODE_NONE && pthread_barrier_destroy(&schedule.enumeration) != 0) abort();
     tk_cache_drain(&cache);
     st->s1 = __atomic_load_n(&g_tk_s1, __ATOMIC_RELAXED);
     st->s4 = __atomic_load_n(&g_tk_s4, __ATOMIC_RELAXED);
@@ -791,10 +701,7 @@ static void test_tuikb_decode(void) {
     g_thread_test_write_hook = test_write_hook;
     oul_ok = validate_replica(0, "os_unfair_lock(ulock)");
     mtx_ok = validate_replica(1, "psynch_mutex");
-    /* oul_ok is deliberately NOT a hard CHECK: the ulock replica is
-     * host-flaky (see validate_replica), so a failed replica just
-     * skips the ULOCK modes. The psynch mutex replica must validate,
-     * because MUTEX_WIDE carries the wide-guard evidence. */
+    CHECK(oul_ok);
     CHECK(mtx_ok);
 
     for (int mi = 0; mi < 4; mi++) {
@@ -814,11 +721,9 @@ static void test_tuikb_decode(void) {
                    tk_mode_name(mode));
             continue;
         }
-        uint64_t mode_s4_total = 0;
         for (int bi = 0; bi < 3; bi++) {
             tk_stats_t st;
             tk_run_scenario(mode, bases[bi], &st);
-            mode_s4_total += st.s4;
             printf("[heap067] TUIKB %s base=%u: S1=%llu S4=%llu decodes=%llu "
                    "allocd=%llu freed=%llu array_defects=%llu\n",
                    tk_mode_name(mode), bases[bi],
@@ -832,14 +737,9 @@ static void test_tuikb_decode(void) {
             CHECK_EQ_U64(st.allocd, st.freed);
             switch (mode) {
             case TK_MODE_NONE:
-                /* Negative control: the signatures MUST reproduce.
-                 * S1, decodes and array_defects are reliable per
-                 * seed. S4 is checked as a mode total below: the
-                 * enumerator only sees mutations during round 1
-                 * (~3.2 ms of inserts), and a late-starting
-                 * enumerator can miss that window for one seed,
-                 * so a per-seed S4 > 0 is flaky. */
+                /* The first insertion happens during enumeration at every base. */
                 CHECK(st.s1 > 0);
+                CHECK(st.s4 > 0);
                 CHECK(st.decodes > TK_COUNT);
                 CHECK(st.array_defects > 0);
                 break;
@@ -868,11 +768,6 @@ static void test_tuikb_decode(void) {
                 break;
             }
         }
-        if (mode == TK_MODE_NONE) {
-            printf("[heap067] TUIKB NONE S4 total=%llu\n",
-                   (unsigned long long)mode_s4_total);
-            CHECK(mode_s4_total > 0);
-        }
     }
 }
 
@@ -899,8 +794,8 @@ static void test_vm_remap_clobber(void) {
      * lsk_mach_vm_remap does an unchecked mprotect + memcpy onto
      * the target with no occupancy or OVERWRITE check. */
     target = a;
-    rc = mach_vm_remap(0, &target, 4096, 0, VM_FLAGS_FIXED,
-                       0, b, 1, &cur_prot, &max_prot, 1);
+    rc = mach_vm_remap(0x103, &target, 4096, 0, VM_FLAGS_FIXED,
+                       0x103, b, 1, &cur_prot, &max_prot, 1);
     printf("[heap067] remap FIXED onto live region: rc=%d target=0x%llx "
            "A[0]=0x%x A[4095]=0x%x B[0]=0x%x\n",
            rc, (unsigned long long)target, pa[0], pa[4095], pb[0]);
@@ -923,8 +818,8 @@ typedef struct {
 
 static churn_range_t g_churn_table[CHURN_TABLE];
 static pthread_mutex_t g_churn_mu = PTHREAD_MUTEX_INITIALIZER;
-static _Atomic uint64_t g_churn_overlaps;
-static _Atomic uint64_t g_churn_canary_bad;
+static uint64_t g_churn_overlaps;
+static uint64_t g_churn_canary_bad;
 
 static int churn_add(uint64_t addr, uint64_t size) {
     int overlap = 0;
@@ -1112,9 +1007,9 @@ typedef struct {
     int buckets_freed; /* zombie flag: storage freed while dict live */
 } dict_t;
 
-static _Atomic uint64_t g_dict_uaf;
-static _Atomic uint64_t g_dict_lookups;
-static _Atomic uint64_t g_dict_garbage_reads;
+static uint64_t g_dict_uaf;
+static uint64_t g_dict_lookups;
+static uint64_t g_dict_garbage_reads;
 
 static void dict_init(dict_t *d, uint32_t base) {
     d->buckets = (dict_bucket_t *)calloc(DICT_BUCKETS, sizeof(dict_bucket_t));
@@ -1162,28 +1057,31 @@ static void *dict_object_for_key(dict_t *d, uint64_t key) {
     return NULL;
 }
 
-/* Deep recursive decode: objectForOffset -> relativeRefArrayForOffset
- * -> objectForOffset, one lookup per level. At depth 3 the decoder
- * pauses, giving the reaper time to free the backing storage; the
- * lookup after the pause then reads the freed storage. */
-static void *dict_decode(dict_t *d, uint64_t offset, int depth) {
+/* At depth 3, four ordinary lookups have completed. Only the negative
+ * control changes the model's live flag between those and the next nine. */
+static void *dict_decode(dict_t *d, uint64_t offset, int depth,
+                         pthread_barrier_t *handoff) {
     void *v = dict_object_for_key(d, offset);
     if (depth <= 0) return v;
-    if (depth == 3) usleep(500);
-    void *child = dict_decode(d, offset + 1, depth - 1);
+    if (depth == 3 && handoff) {
+        wait_at(handoff); /* last live lookup */
+        wait_at(handoff); /* model mutation complete */
+    }
+    void *child = dict_decode(d, offset + 1, depth - 1, handoff);
     (void)child;
     return dict_object_for_key(d, offset);
 }
 
 typedef struct {
     dict_t *dict;
-    int delay_us;
+    pthread_barrier_t handoff;
 } dict_reaper_arg_t;
 
 static void *dict_reaper_thread(void *arg) {
     dict_reaper_arg_t *a = (dict_reaper_arg_t *)arg;
-    usleep((useconds_t)a->delay_us);
+    wait_at(&a->handoff);
     dict_free_buckets_zombie(a->dict);
+    wait_at(&a->handoff);
     return NULL;
 }
 
@@ -1206,18 +1104,20 @@ static void test_dict_backing_uaf(void) {
     __atomic_store_n(&g_dict_garbage_reads, 0, __ATOMIC_RELAXED);
     dict_init(&d, 0x100);
     ra.dict = &d;
-    ra.delay_us = 100;
-    CHECK(pthread_create(&reaper, NULL, dict_reaper_thread, &ra) == 0);
-    v = dict_decode(&d, 0x100, 6);
-    CHECK(pthread_join(reaper, NULL) == 0);
+    if (pthread_barrier_init(&ra.handoff, NULL, 2) != 0) abort();
+    if (pthread_create(&reaper, NULL, dict_reaper_thread, &ra) != 0) abort();
+    v = dict_decode(&d, 0x100, 6, &ra.handoff);
+    if (pthread_join(reaper, NULL) != 0) abort();
+    if (pthread_barrier_destroy(&ra.handoff) != 0) abort();
     printf("[heap067] dict UAF freed-mid-decode: lookups=%llu uaf=%llu "
            "garbage_reads=%llu receiver=0x%llx\n",
            (unsigned long long)__atomic_load_n(&g_dict_lookups, __ATOMIC_RELAXED),
            (unsigned long long)__atomic_load_n(&g_dict_uaf, __ATOMIC_RELAXED),
            (unsigned long long)__atomic_load_n(&g_dict_garbage_reads, __ATOMIC_RELAXED),
            (unsigned long long)(uintptr_t)v);
-    CHECK(__atomic_load_n(&g_dict_uaf, __ATOMIC_RELAXED) > 0);
-    CHECK(__atomic_load_n(&g_dict_garbage_reads, __ATOMIC_RELAXED) > 0);
+    CHECK_EQ_U64(g_dict_lookups, 13);
+    CHECK_EQ_U64(g_dict_uaf, 9);
+    CHECK_EQ_U64(g_dict_garbage_reads, 9);
     CHECK((uintptr_t)v == DICT_GARBAGE_RECEIVER);
     dict_destroy(&d);
 
@@ -1227,12 +1127,13 @@ static void test_dict_backing_uaf(void) {
     __atomic_store_n(&g_dict_lookups, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&g_dict_garbage_reads, 0, __ATOMIC_RELAXED);
     dict_init(&d, 0x200);
-    v = dict_decode(&d, 0x200, 6);
+    v = dict_decode(&d, 0x200, 6, NULL);
     printf("[heap067] dict UAF retained: lookups=%llu uaf=%llu "
            "value=0x%llx\n",
            (unsigned long long)__atomic_load_n(&g_dict_lookups, __ATOMIC_RELAXED),
            (unsigned long long)__atomic_load_n(&g_dict_uaf, __ATOMIC_RELAXED),
            (unsigned long long)(uintptr_t)v);
+    CHECK_EQ_U64(g_dict_lookups, 13);
     CHECK(__atomic_load_n(&g_dict_uaf, __ATOMIC_RELAXED) == 0);
     CHECK(__atomic_load_n(&g_dict_garbage_reads, __ATOMIC_RELAXED) == 0);
     CHECK((uintptr_t)v == (uintptr_t)(0x1000 + 0x200));
@@ -1241,7 +1142,7 @@ static void test_dict_backing_uaf(void) {
 
 /* ------------------------------------------------------------------ */
 /* T6: autorelease pool / objc TLS mixing between threads (hypothesis */
-/* 1, 2026-11-18 23:29 CET). Two threads share an autorelease        */
+/* 1, 2026-11-18). Two threads share an autorelease                   */
 /* pool page because a TSD slot / tpidr_el0 is wrong for some thread  */
 /* type (bsdthread_create threads in thread.c, workq threads in      */
 /* workq.c with WQ_FLAG_THREAD_REUSE, kevent/workloop threads); a    */
@@ -1253,13 +1154,14 @@ static void test_dict_backing_uaf(void) {
 /* simulating the TSD mix-up; B's pop then releases A's objects.     */
 /* This is a model of the hypothesis, not a test of thread.c's TSD:  */
 /* tpidr_el0 is ARM-only and cannot be exercised on the x86 host.    */
+/* The actual TSD slot implementation is lane 01's area.             */
 /* ------------------------------------------------------------------ */
 
 #define POOL_MAX_OBJS 32
 
 typedef struct {
     int owner_tid;
-    _Atomic int refcount;
+    int refcount;
     int freed;
 } pool_obj_t;
 
@@ -1271,11 +1173,11 @@ typedef struct {
 
 static __thread pool_page_t *g_tsd_pool;
 static pool_page_t *g_pool_a_page;
-static _Atomic uint64_t g_pool_cross_releases;
-static _Atomic uint64_t g_pool_releases;
-static _Atomic uint64_t g_pool_freed;
-static _Atomic int g_pool_a_ready;
-static _Atomic int g_pool_b_done;
+static uint64_t g_pool_cross_releases;
+static uint64_t g_pool_releases;
+static uint64_t g_pool_freed;
+static int g_pool_a_ready;
+static int g_pool_b_done;
 
 static pool_obj_t *pool_obj_new(int owner_tid) {
     pool_obj_t *o = (pool_obj_t *)calloc(1, sizeof(*o));
@@ -1463,22 +1365,8 @@ static void test_pool_tsd_mixing(void) {
 }
 
 
-/* T2b: remap protection + copy=FALSE (AG root cause).
- * AttributeGraph's grow_region remaps its read-write table with
- * copy=FALSE. On base, lsk_mach_vm_remap ends with
- * sys_mprotect(target, PROT_READ | PROT_EXEC) and reports
- * cur/max_protection = VM_PROT_READ | VM_PROT_EXECUTE, so every
- * remapped data region loses WRITE. After the first grow the AG
- * table is R-X, so the next table write faults with SIGSEGV on a
- * 0x5... address. That is the AG crash. This test remaps a
- * writable region with copy=FALSE and checks (a) the target is
- * still writable (via /proc/self/maps) and (b) the remap MOVED
- * the region: the source is unmapped afterwards and the target
- * holds the data.
- * copy=FALSE means page move, not sharing: vm_map_remap passes
- * !copy as src_destroy to vm_map_copyin, so copy=FALSE UNMAPS
- * the source (move semantics per XNU). A write to the source
- * after the remap faults. */
+/* T2b: remap a shareable data region and check protection and aliasing.
+ * The separate agtable test uses the exact private anonymous AG source. */
 static int maps_region_writable(uint64_t addr) {
     FILE *f = fopen("/proc/self/maps", "r");
     char line[512];
@@ -1497,37 +1385,28 @@ static int maps_region_writable(uint64_t addr) {
     return writable;
 }
 
-/* True when any mapping overlaps [addr, addr+size). Probes
- * /proc/self/maps without touching the range, so it is safe to call
- * on a range the remap may have unmapped. */
-static int maps_range_mapped(uint64_t addr, uint64_t size) {
-    FILE *f = fopen("/proc/self/maps", "r");
-    char line[512];
-    int mapped = 0;
-    if (!f) return -1;
-    while (fgets(line, sizeof(line), f)) {
-        unsigned long long lo, hi;
-        char perms[8];
-        if (sscanf(line, "%llx-%llx %7s", &lo, &hi, perms) != 3) continue;
-        if (addr < hi && (addr + size) > lo) { mapped = 1; break; }
-    }
-    fclose(f);
-    return mapped;
-}
-
 static void test_vm_remap_protection(void) {
     uint64_t src = 0, target = 0;
     int cur_prot = 0, max_prot = 0;
     int rc, writable;
     unsigned char *ps, *pt;
 
-    CHECK(mach_vm_allocate(0, &src, 4096, VM_FLAGS_ANYWHERE) == KERN_SUCCESS);
-    ps = (unsigned char *)(uintptr_t)src;
+    int fd = memfd_create("remap-protection-test", MFD_CLOEXEC);
+    CHECK(fd >= 0);
+    if (fd < 0) return;
+    rc = ftruncate(fd, 16384);
+    CHECK(rc == 0);
+    if (rc) { close(fd); return; }
+    ps = lsk_mmap_fn(NULL, 16384, PROT_READ | PROT_WRITE, 0x01 /* Darwin MAP_SHARED */, fd, 0);
+    close(fd);
+    CHECK(ps != MAP_FAILED);
+    if (ps == MAP_FAILED) return;
+    src = (uint64_t)ps;
     memset(ps, 0xA5, 4096);
     /* copy=0 (share), like AG grow_region. */
     target = 0;
-    rc = mach_vm_remap(0, &target, 4096, 0, VM_FLAGS_ANYWHERE,
-                       0, src, 0, &cur_prot, &max_prot, 1);
+    rc = mach_vm_remap(0x103, &target, 4096, 0, VM_FLAGS_ANYWHERE,
+                       0x103, src, 0, &cur_prot, &max_prot, 0 /* VM_INHERIT_SHARE */);
     printf("[heap067] remap ANYWHERE copy=FALSE: rc=%d target=0x%llx "
            "cur_prot=0x%x max_prot=0x%x\n",
            rc, (unsigned long long)target, cur_prot, max_prot);
@@ -1541,21 +1420,18 @@ static void test_vm_remap_protection(void) {
     writable = maps_region_writable(target);
     printf("[heap067] remap target writable=%d (want 1)\n", writable);
     CHECK(writable == 1);
-    /* (b) copy=FALSE means MOVE, not share: the source range is
-     * unmapped after the remap and the target holds the data. */
-    {
-        int mapped = maps_range_mapped(src, 4096);
-        printf("[heap067] remap move: source still mapped=%d (want 0)\n", mapped);
-        CHECK(mapped == 0);
-        printf("[heap067] remap move: target[0]=0x%x (want 0xa5)\n", pt[0]);
-        CHECK(pt[0] == 0xA5);
-    }
+    CHECK(cur_prot == (PROT_READ | PROT_WRITE) && max_prot == cur_prot);
+    CHECK(pt[0] == 0xa5);
+    pt[0] = 0x3c;
+    CHECK(ps[0] == 0x3c);
+    ps[4095] = 0xc3;
+    CHECK(pt[4095] == 0xc3);
     mach_vm_deallocate(0, src, 4096);
     mach_vm_deallocate(0, target, 4096);
 }
 
 /* ------------------------------------------------------------------ */
-/* T0: verbatim device crash signatures.                              */
+/* T0: verbatim device crash signatures (lane 08 doc).                */
 /* ------------------------------------------------------------------ */
 
 static void test_signatures(void) {

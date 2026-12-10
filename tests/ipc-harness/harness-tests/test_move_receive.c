@@ -1,5 +1,6 @@
 /*
- * test_move_receive.c - scenario 2: MOVE_RECEIVE in messages.
+ * test_move_receive.c - scenario 2: MOVE_RECEIVE in messages
+ * (task 011, Wave 2, Harness-Tests lane).
  *
  * Covers carrying a port descriptor with MOVE_RECEIVE disposition:
  * the receiver must get the receive right and the sender must lose
@@ -10,7 +11,7 @@
  * (ipc.c:2370) with no generation or liveness check, and
  * ipc_port_destroy does not scan queued messages (ipc.c:942-1000),
  * so the receive hands out a live-looking right for the destroyed
- * port. The fix addresses this (generation validation, storing
+ * port. Patch item 5 fixes this (generation validation, storing
  * the name instead of the pointer, or clearing queued pointers in
  * destroy); after the fix the delivered name must be NULL.
  *

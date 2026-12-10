@@ -1,4 +1,4 @@
-/* snapshot_pipeline_test.c - host test for snapshot and presenter plumbing.
+/* snapshot_pipeline_test.c - host test for the 019 lane-09 plumbing.
  *
  * Covers, in one binary:
  *   1. Stride contract: present_stride_for_width is tight width*4;
@@ -19,7 +19,7 @@
  *      stride invariants, plus a row-copy reference check.
  *
  * Plain cc, ASan/UBSan. Build with -DPRESENT_TEST
- * -DSNAPSHOT_HOST_TEST=1, -iquote a staging dir holding the
+ * -DSNAPSHOT_HOST_TEST=1, -iquote a staging dir holding the lane
  * patched present.c/present_api.c/snapshot.c/protocol.c and
  * tests/host/host-shim-present/linux.h as linux.h.
  */
@@ -986,7 +986,7 @@ static void test_snapshot_modes(void) {
     snapshot_shutdown();
 }
 
-/* Concurrent request hammering: 8 threads x 250
+/* Concurrent request hammering (020 lane 09): 8 threads x 250
  * snapshot_request_frame() calls with the mock main queue stalled
  * must dispatch exactly one tick; the queued tick renders once,
  * and the coalesced request drains with exactly one more tick.
@@ -1143,7 +1143,7 @@ static void test_present_api(srv_ctx_t *srv, const char *sock_name) {
              * BEFORE the present raced with the server thread: when
              * the server lagged one present behind, the damage
              * landed in slot before+1 while the test read slot
-             * before.
+             * before (5 CHECK failures in the 019 fix round).
              * Presents here are strictly sequential, so after the
              * ack the server has recorded this present and no other
              * is in flight. */

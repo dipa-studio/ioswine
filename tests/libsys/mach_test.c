@@ -126,6 +126,9 @@ kern_return_t mach_port_get_refs(mach_port_t task, mach_port_name_t name, int ri
 kern_return_t mach_port_insert_member(mach_port_t task, mach_port_name_t name, mach_port_name_t pset);
 kern_return_t mach_port_extract_member(mach_port_t task, mach_port_name_t name, mach_port_name_t pset);
 kern_return_t mach_port_request_notification(mach_port_t task, mach_port_name_t name, int id, uint32_t sync, mach_port_t notify, int poly, mach_port_t *previous);
+kern_return_t task_info(mach_port_t task, int flavor, void *info, uint32_t *count);
+uint32_t _dyld_image_count(void);
+const void *_dyld_get_image_header(uint32_t index);
 
 mach_msg_return_t mach_msg(mach_msg_header_t *msg, int option, uint32_t send_size, uint32_t rcv_size,
                            mach_port_name_t rcv_name, uint32_t timeout, mach_port_name_t notify);
@@ -195,6 +198,36 @@ int main(void) {
     kern_return_t kr;
     struct mach_timebase_info tb;
     mach_timebase_info(&tb);
+
+    /* XNU packs TASK_DYLD_INFO into five natural_t words. Compare the
+     * published loader state with libdyld using independent guest ABI types. */
+    struct __attribute__((packed, aligned(4))) {
+        uint64_t address, size;
+        uint32_t format, canary;
+    } dyld = { .canary = 0xa5a5a5a5 };
+    uint32_t word_count = 5;
+    if (task_info(mach_task_self(), 17, &dyld, &word_count) || word_count != 5 ||
+        dyld.format != 1 || !dyld.address || dyld.size < 26 || dyld.canary != 0xa5a5a5a5) {
+        printf("FAIL TASK_DYLD_INFO result\n"); return 1;
+    }
+    struct image_record { const void *header; const char *path; uint64_t mtime; };
+    const struct {
+        uint32_t version, count;
+        const struct image_record *images;
+        uintptr_t notify;
+        uint8_t detached, initialized;
+    } *infos = (const void *)(uintptr_t)dyld.address;
+    if (infos->version < 2 || !infos->initialized || !_dyld_image_count() ||
+        infos->count != _dyld_image_count() || !infos->images) {
+        printf("FAIL TASK_DYLD_INFO image list\n"); return 1;
+    }
+    for (uint32_t i = 0; i < infos->count; i++) {
+        if (infos->images[i].header != _dyld_get_image_header(i) ||
+            !infos->images[i].path || !*infos->images[i].path) {
+            printf("FAIL TASK_DYLD_INFO image index %u\n", i); return 1;
+        }
+    }
+    printf("ok TASK_DYLD_INFO: libSystem initialized, %u loaded images\n", infos->count);
 
     /* 1. allocate receive, insert MAKE_SEND, mach_port_type = RECEIVE|SEND, get_refs send=1 */
     mach_port_t p1 = 0;

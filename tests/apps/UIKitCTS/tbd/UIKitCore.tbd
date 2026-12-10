@@ -1,0 +1,9 @@
+--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-ios ]
+install-name: '/System/Library/PrivateFrameworks/UIKitCore.framework/UIKitCore'
+exports:
+  - targets: [ arm64-ios ]
+    objc-classes: [ UIAction, UIActivityIndicatorView, UIAlertAction, UIAlertController, UIApplication, UIBarButtonItem, UIBezierPath, UIBlurEffect, UIButton, UIButtonConfiguration, UICellAccessoryCheckmark, UICellAccessoryDisclosureIndicator, UICellAccessoryLabel, UICollectionLayoutListConfiguration, UICollectionView, UICollectionViewCellRegistration, UICollectionViewCompositionalLayout, UICollectionViewListCell, UIColor, UIContextMenuConfiguration, UIContextMenuInteraction, UIContextualAction, UIDatePicker, UIDevice, UIGraphicsImageRenderer, UIImage, UIImageSymbolConfiguration, UIImageView, UIImpactFeedbackGenerator, UILabel, UIListContentConfiguration, UIMenu, UINavigationController, UINotificationFeedbackGenerator, UIPageControl, UIPickerView, UIProgressView, UIRefreshControl, UIResponder, UIScreen, UIScrollView, UISearchBar, UISearchController, UISegmentedControl, UISelectionFeedbackGenerator, UISheetPresentationControllerDetent, UISlider, UIStackView, UIStepper, UISwipeActionsConfiguration, UISwitch, UITabBarController, UITabBarItem, UITableView, UITableViewCell, UITextField, UITextView, UIToolbar, UITraitCollection, UIVibrancyEffect, UIView, UIViewController, UIVisualEffectView, UIWindow ]
+    symbols: [ _UIApplicationMain, _UIContentSizeCategoryAccessibilityExtraExtraExtraLarge, _UIContentSizeCategoryExtraExtraExtraLarge, _UIFontTextStyleBody, _UIFontTextStyleCallout, _UIFontTextStyleCaption1, _UIFontTextStyleCaption2, _UIFontTextStyleFootnote, _UIFontTextStyleHeadline, _UIFontTextStyleLargeTitle, _UIFontTextStyleSubheadline, _UIFontTextStyleTitle1, _UIFontTextStyleTitle2, _UIFontTextStyleTitle3, _UIImagePNGRepresentation, _UIKeyboardDidShowNotification, _UIKeyboardFrameEndUserInfoKey ]
+...

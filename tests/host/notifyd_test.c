@@ -1,4 +1,4 @@
-/* notifyd_test.c: host test for the notifyd MIG server (S2).
+/* notifyd_test.c: host test for the notifyd MIG server (task 009, S2).
  *
  * What it covers (scenarios H1-H18, adapted from the research doc
  * section 11 to the server-check fallback: there is no shared-memory
@@ -66,7 +66,7 @@
  *
  * No em dashes are used in this file.
  */
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -74,6 +74,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <sys/uio.h>
 #include "ipc.h"
 #include "launchd.h"
 #include "notifyd.h"
@@ -424,7 +425,8 @@ static void tm_u32(test_msg *m, uint32_t v) {
 }
 
 static void tm_u64(test_msg *m, uint64_t v) {
-    m->off = (m->off + 7u) & ~7u;
+    /* Apple MIG uses #pragma pack(push, 4), so uint64_t is 4-byte aligned. */
+    m->off = (m->off + 3u) & ~3u;
     put_u64(m->buf + m->off, v);
     m->off += 8;
 }
@@ -434,6 +436,9 @@ static void tm_cstring(test_msg *m, const char *s) {
     uint32_t cnt = len + 1;
     uint32_t padded = (cnt + 3u) & ~3u;
     uint32_t i;
+    /* Apple MIG c_string: uint32 Offset (0), uint32 Cnt, bytes[roundup4(Cnt)]. */
+    put_u32(m->buf + m->off, 0);
+    m->off += 4;
     put_u32(m->buf + m->off, cnt);
     m->off += 4;
     i = 0;
@@ -528,11 +533,12 @@ static uint64_t do_register_check(const char *name, int token,
     CHECK(rsize > 0);
     CHECK_EQ_U64(reply_id(reply), 1012 + 100);
     CHECK_EQ_INT(reply_retcode(reply), 0);
-    CHECK_EQ_U64(rsize, 64);
+    /* 23G90 libsystem_notify expects 0x38 (56) bytes: hdr(24)+NDR(8)+RetCode(4)+size(4)+slot(4)+nid(8)+status(4). */
+    CHECK_EQ_U64(rsize, 56);
     CHECK_EQ_INT(rr_i32(reply, 36), -1);
     CHECK_EQ_INT(rr_i32(reply, 40), -1);
-    *status_out = rr_i32(reply, 56);
-    return rr_u64(reply, 48);
+    *status_out = rr_i32(reply, 52);
+    return rr_u64(reply, 44);
 }
 
 static void do_post_4(const char *name) {
@@ -589,7 +595,8 @@ static int do_post_2(const char *name, uint32_t uid) {
     CHECK(rsize > 0);
     CHECK_EQ_U64(reply_id(reply), 1008 + 100);
     CHECK_EQ_INT(reply_retcode(reply), 0);
-    return rr_i32(reply, 48);
+    CHECK_EQ_U64(rsize, 48);
+    return rr_i32(reply, 44);
 }
 
 static void test_h1_init(void) {
@@ -669,9 +676,9 @@ static void test_h4_mach_port_3(void) {
     CHECK(tm_deliver(&m, reply, &rsize) == 1);
     CHECK(rsize > 0);
     CHECK_EQ_U64(reply_id(reply), 1027 + 100);
-    CHECK_EQ_U64(rsize, 56);
-    CHECK_EQ_INT(reply_retcode(reply), 0);
-    st = rr_u32(reply, 52);
+    /* Complex reply: hdr(24)+body(4)+desc(12)+NDR(8)+status(4) = 52 (no RetCode). */
+    CHECK_EQ_U64(rsize, 52);
+    st = rr_u32(reply, 48);
     CHECK_EQ_U64(st, 0);
     recv = rr_u32(reply, 28);
     CHECK(recv != MACH_PORT_NULL);
@@ -696,13 +703,13 @@ static void test_h5_common_port(void) {
     printf("H5 common port\n");
     notifyd_test_reset();
     rp = test_port_alloc();
+    /* 1025 generate_common_port: 24-byte request (no NDR). */
     tm_init(&m, 1025, 0, rp);
-    tm_ndr(&m);
     CHECK(tm_deliver(&m, reply, &rsize) == 1);
     CHECK(rsize > 0);
     CHECK_EQ_U64(reply_id(reply), 1025 + 100);
-    CHECK_EQ_INT(reply_retcode(reply), 0);
-    st = rr_u32(reply, 52);
+    CHECK_EQ_U64(rsize, 52);
+    st = rr_u32(reply, 48);
     CHECK_EQ_U64(st, 0);
     recv = rr_u32(reply, 28);
     CHECK(recv != MACH_PORT_NULL);
@@ -740,24 +747,27 @@ static void test_h6_state(void) {
     CHECK(tm_deliver(&m, reply, &rsize) == 1);
     CHECK_EQ_U64(reply_id(reply), 1020 + 100);
     CHECK_EQ_INT(reply_retcode(reply), 0);
-    CHECK_EQ_U64(rr_u64(reply, 40), nid);
-    CHECK_EQ_INT(rr_i32(reply, 48), 0);
+    CHECK_EQ_U64(rsize, 48);
+    CHECK_EQ_U64(rr_u64(reply, 36), nid);
+    CHECK_EQ_INT(rr_i32(reply, 44), 0);
     rp = test_port_alloc();
     tm_init(&m, 1018, 0, rp);
     tm_ndr(&m);
     tm_u32(&m, 5);
     CHECK(tm_deliver(&m, reply, &rsize) == 1);
     CHECK_EQ_U64(reply_id(reply), 1018 + 100);
-    CHECK_EQ_U64(rr_u64(reply, 40), 0x1122334455667788ULL);
-    CHECK_EQ_U64(rr_u64(reply, 48), nid);
-    CHECK_EQ_INT(rr_i32(reply, 56), 0);
+    CHECK_EQ_U64(rsize, 56);
+    CHECK_EQ_U64(rr_u64(reply, 36), 0x1122334455667788ULL);
+    CHECK_EQ_U64(rr_u64(reply, 44), nid);
+    CHECK_EQ_INT(rr_i32(reply, 52), 0);
     rp = test_port_alloc();
     tm_init(&m, 1017, 0, rp);
     tm_ndr(&m);
     tm_u64(&m, nid);
     CHECK(tm_deliver(&m, reply, &rsize) == 1);
-    CHECK_EQ_U64(rr_u64(reply, 40), 0x1122334455667788ULL);
-    CHECK_EQ_INT(rr_i32(reply, 48), 0);
+    CHECK_EQ_U64(rsize, 48);
+    CHECK_EQ_U64(rr_u64(reply, 36), 0x1122334455667788ULL);
+    CHECK_EQ_INT(rr_i32(reply, 44), 0);
     tm_init(&m, 1019, 0, MACH_PORT_NULL);
     tm_ndr(&m);
     tm_u64(&m, nid);
@@ -770,8 +780,9 @@ static void test_h6_state(void) {
     tm_ndr(&m);
     tm_u64(&m, nid);
     CHECK(tm_deliver(&m, reply, &rsize) == 1);
-    CHECK_EQ_U64(rr_u64(reply, 40), 42);
-    CHECK_EQ_INT(rr_i32(reply, 48), 0);
+    CHECK_EQ_U64(rsize, 48);
+    CHECK_EQ_U64(rr_u64(reply, 36), 42);
+    CHECK_EQ_INT(rr_i32(reply, 44), 0);
 }
 
 static void test_h7_cancel(void) {
@@ -811,7 +822,8 @@ static void test_h8_suspend_resume(void) {
     tm_cstring(&m, "com.example.susp");
     tm_u32(&m, 9);
     CHECK(tm_deliver(&m, reply, &rsize) == 1);
-    CHECK_EQ_INT(rr_u32(reply, 52), 0);
+    CHECK_EQ_U64(rsize, 52);
+    CHECK_EQ_INT(rr_u32(reply, 48), 0);
     recv = rr_u32(reply, 28);
     CHECK(test_gen_send_for_recv(recv, &send) == 1);
     rp = test_port_alloc();
@@ -849,10 +861,10 @@ static void test_h9_filtered_checkin(void) {
     printf("H9 filtered checkin\n");
     notifyd_test_reset();
     tm_init(&m, 1028, 0, rp);
-    tm_ndr(&m);
     CHECK(tm_deliver(&m, reply, &rsize) == 1);
     CHECK_EQ_U64(reply_id(reply), 1028 + 100);
     CHECK_EQ_INT(reply_retcode(reply), 0);
+    CHECK_EQ_U64(rsize, 48);
     CHECK_EQ_U64(rr_u32(reply, 36), 3);
     CHECK_EQ_U64(rr_u32(reply, 40), (uint32_t)getpid());
     CHECK_EQ_INT(rr_i32(reply, 44), 0);
@@ -994,7 +1006,7 @@ static void test_h16_regenerate(void) {
     tm_u32(&m, 3);
     tm_u64(&m, 111);
     CHECK(tm_deliver(&m, reply, &rsize) == 1);
-    CHECK_EQ_INT(rr_i32(reply, 48), 0);
+    CHECK_EQ_INT(rr_i32(reply, 44), 0);
     do_cancel(3);
     dummy = test_port_alloc();
     rp = test_port_alloc();
@@ -1013,7 +1025,7 @@ static void test_h16_regenerate(void) {
     CHECK(tm_deliver(&m, reply, &rsize) == 1);
     CHECK_EQ_U64(reply_id(reply), 1022 + 100);
     CHECK_EQ_INT(reply_retcode(reply), 0);
-    CHECK_EQ_U64(rsize, 56);
+    CHECK_EQ_U64(rsize, 52);
     CHECK_EQ_INT(rr_i32(reply, 36), -1);
     /* The cancel freed the name (refcount 0), so the regenerate
      * re-created it with a fresh name id; the reply carries the
@@ -1026,7 +1038,7 @@ static void test_h16_regenerate(void) {
     tm_ndr(&m);
     tm_u64(&m, new_nid);
     CHECK(tm_deliver(&m, reply, &rsize) == 1);
-    CHECK_EQ_U64(rr_u64(reply, 40), 222);
+    CHECK_EQ_U64(rr_u64(reply, 36), 222);
     dummy = test_port_alloc();
     rp = test_port_alloc();
     tm_init(&m, 1022, 1, rp);
@@ -1111,21 +1123,124 @@ static void test_h18_trace(void) {
     setenv("IOSWINE_SVC_TRACE", "1", 1);
     rp = test_port_alloc();
     tm_init(&m, 1023, 0, rp);
-    tm_ndr(&m);
     CHECK(tm_deliver(&m, reply, &rsize) == 1);
+    CHECK_EQ_U64(rsize, 48);
     CHECK_EQ_INT(rr_i32(reply, 44), 0);
     unsetenv("IOSWINE_SVC_TRACE");
     bsxpc_set_trace(-1);
     rp = test_port_alloc();
     tm_init(&m, 1023, 0, rp);
-    tm_ndr(&m);
     CHECK(tm_deliver(&m, reply, &rsize) == 1);
+    CHECK_EQ_U64(rsize, 48);
     CHECK_EQ_INT(rr_i32(reply, 44), 0);
+}
+
+/* Regression test for 23G90 libsystem_notify.dylib exact wire format:
+ * 1) trustd CFNetwork NSURLSession background-session creation calls
+ *    notify_register_dispatch("com.apple.mobile.keybagd.lock_status"):
+ *    checkin (24-byte req -> 48-byte reply), generate_common_port
+ *    (24-byte req -> 52-byte complex reply, no RetCode), and
+ *    register_common_port (c_string with Offset=0 + Cnt).
+ * 2) Claude nwi_state_copy calls notify_register_check("com.apple.system.network_information"):
+ *    register_check_2 (c_string with Offset=0 + Cnt -> 56-byte #pragma pack(4) reply). */
+static void test_h19_23g90_lock_status_and_nwi_state(void) {
+    test_msg m;
+    uint8_t reply[NOTIFYD_MAX_REPLY];
+    uint32_t rsize = 0;
+    mach_port_name_t rp;
+    mach_port_name_t recv;
+    mach_port_name_t send = MACH_PORT_NULL;
+    int st = -1;
+    uint64_t nid;
+    printf("H19 23G90 trustd lock_status + nwi_state\n");
+    notifyd_test_reset();
+    /* 1. 24-byte NOTIFYD_CHECKIN (1023) -> 48-byte reply (0x30) */
+    rp = test_port_alloc();
+    tm_init(&m, 1023, 0, rp);
+    tm_set_audit(&m, 282, 282, 282, 282);
+    CHECK_EQ_U64(m.off, 24);
+    CHECK(tm_deliver(&m, reply, &rsize) == 1);
+    CHECK_EQ_U64(rsize, 48);
+    CHECK_EQ_U64(reply_id(reply), 1123);
+    CHECK_EQ_INT(reply_retcode(reply), 0);
+    CHECK_EQ_U64(rr_u32(reply, 36), 3);
+    CHECK_EQ_INT(rr_i32(reply, 44), 0);
+    /* 2. 24-byte NOTIFYD_GENERATE_COMMON_PORT (1025) -> 52-byte complex reply (0x34) */
+    rp = test_port_alloc();
+    tm_init(&m, 1025, 0, rp);
+    tm_set_audit(&m, 282, 282, 282, 282);
+    CHECK_EQ_U64(m.off, 24);
+    CHECK(tm_deliver(&m, reply, &rsize) == 1);
+    CHECK_EQ_U64(rsize, 52);
+    CHECK_EQ_U64(reply_id(reply), 1125);
+    CHECK_EQ_U64(rr_u32(reply, 48), 0);
+    recv = rr_u32(reply, 28);
+    CHECK(recv != MACH_PORT_NULL);
+    CHECK(test_gen_send_for_recv(recv, &send) == 1);
+    /* 3. NOTIFYD_REGISTER_COMMON_PORT (1026) for lock_status */
+    tm_init(&m, 1026, 0, MACH_PORT_NULL);
+    tm_set_audit(&m, 282, 282, 282, 282);
+    tm_ndr(&m);
+    tm_cstring(&m, "com.apple.mobile.keybagd.lock_status");
+    tm_u32(&m, 42);
+    CHECK(tm_deliver(&m, reply, &rsize) == 1);
+    CHECK_EQ_U64(rsize, 0);
+    CHECK(notifyd_test_client_info(282, 42, NULL, NULL, NULL, NULL) == 1);
+    /* 4. NOTIFYD_REGISTER_CHECK_2 (1012) for nwi_state -> 56-byte reply (0x38) */
+    nid = do_register_check("com.apple.system.network_information", 99, &st);
+    CHECK_EQ_INT(st, 0);
+    CHECK(nid != 0xffffffffffffffffULL);
 }
 
 /* ------------------------------------------------------------------ */
 /* Fuzz (H12) + main.                                                 */
 /* ------------------------------------------------------------------ */
+
+/* 086 PlatformCTS on zeus: "[notifyd] request rejected id=501".
+ * 23G90 libsystem_notify MIG stubs leave msgh_size 0 and pass the size
+ * as the mach_msg send_size; XNU ignores msgh_size. The ipc.c route
+ * used msgh_size, so the 52-byte trailer landed on top of the header
+ * and msgh_id read the audit auid (501). Mirror both router layouts. */
+static uint32_t h20_route(const uint8_t *src, uint32_t send_size, int fixed,
+                          uint8_t *dst) {
+    uint32_t msz = fixed ? (send_size & ~3u) : ((rr_u32(src, 4) + 3u) & ~3u);
+    uint32_t i;
+    for (i = 0; i < msz; i++) dst[i] = src[i];
+    if (fixed) put_u32(dst + 4, msz);
+    memset(dst + msz, 0, 52);
+    put_u32(dst + msz + 4, 52);
+    put_u32(dst + msz + 20, 501);
+    put_u32(dst + msz + 40, (uint32_t)getpid());
+    return msz + 52;
+}
+
+static void test_h20_zero_msgh_size(void) {
+    test_msg m;
+    uint8_t routed[256];
+    uint8_t reply[NOTIFYD_MAX_REPLY];
+    uint32_t rsize = 0, send_size, n;
+    mach_port_name_t rp;
+    printf("H20 msgh_size 0 from 23G90 MIG stubs\n");
+    notifyd_test_reset();
+    rp = test_port_alloc();
+    tm_init(&m, NOTIFYD_CHECKIN, 0, rp);
+    m.buf[0] = (uint8_t)MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE);
+    put_u32(m.buf + 8, TEST_NOTIFYD_PORT);
+    put_u32(m.buf + 12, rp);
+    put_u32(m.buf + 20, NOTIFYD_CHECKIN);
+    send_size = m.off;
+    put_u32(m.buf + 4, 0);
+    n = h20_route(m.buf, send_size, 0, routed);
+    CHECK_EQ_U64(rr_u32(routed, 20), 501);
+    (void)notifyd_process_msg((const mach_msg_header_t *)routed, n, reply,
+                              NOTIFYD_MAX_REPLY, &rsize);
+    rsize = 0;
+    n = h20_route(m.buf, send_size, 1, routed);
+    CHECK(notifyd_process_msg((const mach_msg_header_t *)routed, n, reply,
+                              NOTIFYD_MAX_REPLY, &rsize) == 1);
+    CHECK_EQ_U64(reply_id(reply), NOTIFYD_CHECKIN + 100);
+    CHECK_EQ_INT(reply_retcode(reply), 0);
+}
 
 static uint32_t fuzz_rand(uint32_t *s) {
     uint32_t x = *s;
@@ -1178,7 +1293,6 @@ static uint32_t fuzz_base(int which, uint8_t *buf) {
     case 3:
         rp = test_port_alloc();
         tm_init(&m, 1023, 0, rp);
-        tm_ndr(&m);
         break;
     default:
         rp = test_port_alloc();
@@ -1272,7 +1386,39 @@ static void test_h12_fuzz(void) {
     }
 }
 
+long lsk_copy_bytes(void *dst, const void *src, size_t size) {
+    struct iovec local = {dst, size}, remote = {(void *)src, size};
+    return process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == (ssize_t)size ? 0 : -14;
+}
+
+static void test_monitor_file(void) {
+    static const char path[] = "/tmp/notify";
+    test_msg m;
+    uint8_t reply[NOTIFYD_MAX_REPLY];
+    uint32_t size;
+    int status;
+    notifyd_test_reset();
+    do_register_check("com.example.monitor", 11, &status);
+    tm_init(&m, 1021, 1, 77); /* reply port exposes parse errors even on a simpleroutine */
+    mach_msg_ool_descriptor_t descriptor = {.address = (uintptr_t)path, .size = sizeof(path),
+                                            .type = MACH_MSG_OOL_DESCRIPTOR};
+    memcpy(m.buf + m.off, &descriptor, sizeof(descriptor));
+    m.off += sizeof(descriptor);
+    tm_ndr(&m);
+    tm_u32(&m, 11);
+    tm_u32(&m, sizeof(path));
+    tm_u32(&m, 0);
+    CHECK(tm_deliver(&m, reply, &size) == 1 && size == 0);
+    put_u32(m.buf + m.off - 8, sizeof(path) + 1);
+    CHECK(tm_deliver(&m, reply, &size) == 1 && size && reply_retcode(reply) != 0);
+    put_u32(m.buf + m.off - 8, sizeof(path));
+    descriptor.address = 1;
+    memcpy(m.buf + 28, &descriptor, sizeof(descriptor));
+    CHECK(tm_deliver(&m, reply, &size) == 1 && size && reply_retcode(reply) != 0);
+}
+
 int main(void) {
+    test_monitor_file();
     test_h1_init();
     test_h2_register_check();
     test_h3_post_check();
@@ -1290,6 +1436,8 @@ int main(void) {
     test_h16_regenerate();
     test_h17_suspend_pid();
     test_h18_trace();
+    test_h19_23g90_lock_status_and_nwi_state();
+    test_h20_zero_msgh_size();
     test_h12_fuzz();
     printf("TOTAL: %d checks, %d failures\n", g_checks, g_failures);
     if (g_failures == 0) printf("PASS\n");

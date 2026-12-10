@@ -5,8 +5,10 @@
 typedef unsigned long size_t;
 
 void *malloc(size_t size);
+void *calloc(size_t count, size_t size);
 void free(void *ptr);
 int puts(const char *s);
+int printf(const char *format, ...);
 void exit(int status);
 
 #define NUM_BLOCKS 1000
@@ -16,7 +18,36 @@ void exit(int status);
 static void *blocks[NUM_BLOCKS];
 static size_t sizes[NUM_BLOCKS];
 
+/* Exercise xzone's page-sized chunk reuse with the size of the two pointer
+ * arrays in the keyboard dictionary. Fresh anonymous pages alone hide a
+ * broken MADV_ZERO implementation. */
+static int check_recycled_calloc(void) {
+    enum { count = 16 };
+    const size_t bytes = 4523 * 2 * sizeof(void *);
+    void *batch[count];
+    for (int i = 0; i < count; i++) {
+        volatile unsigned char *p = batch[i] = malloc(bytes);
+        if (!p) return 1;
+        for (size_t j = 0; j < bytes; j++) p[j] = 0x5a;
+    }
+    for (int i = 0; i < count; i++) free(batch[i]);
+    for (int i = 0; i < count; i++) {
+        const unsigned char *p = batch[i] = calloc(1, bytes);
+        if (!p) return 1;
+        for (size_t j = 0; j < bytes; j++) {
+            if (p[j] != 0) {
+                printf("calloc returned 0x%x at byte %lu of %lu\n", p[j], j, bytes);
+                return 1;
+            }
+        }
+    }
+    for (int i = 0; i < count; i++) free(batch[i]);
+    return 0;
+}
+
 int main(void) {
+    if (check_recycled_calloc()) return 1;
+
     /* Allocate 1000 blocks of varying sizes (16 B - 1 MiB) */
     for (int i = 0; i < NUM_BLOCKS; i++) {
         size_t sz = MIN_SIZE + (size_t)(((unsigned long long)i * 104729ULL) % (MAX_SIZE - MIN_SIZE + 1));

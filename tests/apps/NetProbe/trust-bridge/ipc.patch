@@ -1,0 +1,109 @@
+--- libsystem_kernel/src/ipc.c
++++ build/trust-bridge/ipc.c
+@@ -215,7 +215,11 @@
+ static int trust_bridge_materialize(struct trust_bridge_frame *, mach_msg_header_t *);
+ static void trust_bridge_trailer(uint8_t *, uint32_t, const struct ipc_kmsg *);
+
++struct tb_frame;
++static void tb_free(struct tb_frame *);
+ struct ipc_kmsg {
++    struct tb_frame *tb_frame;
++    uint32_t tb_uid, tb_pid;
+     struct trust_bridge_frame *trust_frame;
+     uint32_t trust_uid, trust_pid;
+     struct ipc_kmsg *next;
+@@ -376,6 +380,8 @@
+             if (!g_kmsg_in_use[i]) {
+                 g_kmsg_in_use[i] = 1;
+                 struct ipc_kmsg *k = (struct ipc_kmsg *)g_kmsg_pool[i];
++                k->tb_frame = NULL;
++                k->tb_uid = k->tb_pid = 0;
+                 k->trust_frame = NULL;
+                 k->trust_uid = k->trust_pid = 0;
+                 k->next = NULL;
+@@ -403,6 +409,8 @@
+     void *p = sys_mmap(0, rounded, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+     if ((uintptr_t)p >= (uintptr_t)-4095) return NULL;
+     struct ipc_kmsg *k = (struct ipc_kmsg *)p;
++    k->tb_frame = NULL;
++    k->tb_uid = k->tb_pid = 0;
+     k->trust_frame = NULL;
+     k->trust_uid = k->trust_pid = 0;
+     k->next = NULL;
+@@ -424,6 +432,7 @@
+ }
+
+ static void kmsg_release_storage(struct ipc_kmsg *kmsg) {
++    tb_free(kmsg->tb_frame);
+     if (kmsg->trust_frame) trust_bridge_free(kmsg->trust_frame);
+     if (kmsg->is_listener_checkin) {
+         struct launchd_listener *listener = &launchd_listeners[kmsg->listener_index];
+@@ -2589,10 +2598,16 @@
+ static int trust_bridge_intercept_locked(mach_msg_header_t *, uint32_t, struct ipc_port *, int *);
+ static int ipc_send_locked_opt(mach_msg_header_t *hdr, uint32_t send_size, uint64_t option, int intercept);
+
++#include "mach.h"
++static int tb_intercept_locked(mach_msg_header_t *,uint32_t,struct ipc_port *,int *);
+ static int ipc_send_locked(mach_msg_header_t *hdr, uint32_t send_size, uint64_t option) {
+     return ipc_send_locked_opt(hdr, send_size, option, 1);
+ }
+
++static int tb_send_locked(mach_msg_header_t *hdr, uint32_t send_size, uint64_t option, int intercept) {
++    return ipc_send_locked_opt(hdr, send_size, option, intercept);
++}
++
+ static int ipc_send_locked_opt(mach_msg_header_t *hdr, uint32_t send_size, uint64_t option, int intercept) {
+     (void)option;
+     if (send_size < sizeof(mach_msg_header_t)) {
+@@ -2781,7 +2781,9 @@
+     }
+ 
+     /* Handle kobject ports */
++    int tb_kr;
++    if (intercept && tb_intercept_locked(hdr, send_size, dest_p, &tb_kr)) return tb_kr;
+     if (dest_p->kobject_kind == IPC_PORT_REMOTE) return relay_send_locked(dest_p, hdr, send_size);
+     int trust_kr;
+     if (intercept && g_trust_service && trust_bridge_intercept_locked(hdr, send_size, dest_p, &trust_kr))
+         return trust_kr;
+@@ -3337,6 +3354,15 @@
+                 }
+                 memcpy(desc, &addr, sizeof(addr));
+             }
++            if (kmsg->tb_frame) {
++                ipc_unlock();
++                int ready = tb_materialize(kmsg->tb_frame, (void *)kmsg->data);
++                ipc_lock();
++                if (!ready) {
++                    kmsg_free(kmsg);
++                    return MACH_RCV_BODY_ERROR;
++                }
++            }
+             if (kmsg->trust_frame) {
+                 ipc_unlock();
+                 int ready = trust_bridge_materialize(kmsg->trust_frame, (void *)kmsg->data);
+@@ -3377,7 +3403,10 @@
+             out_hdr->msgh_bits = MACH_MSGH_BITS(out_hdr->msgh_remote_port ? kmsg->reply_type : 0, dest_type);
+
+             /* Rewrite descriptors for receiver */
+-            if (kmsg->trust_frame) {
++            if (kmsg->tb_frame) {
++                if (kmsg->tb_frame->ool || kmsg->tb_frame->count)
++                    out_hdr->msgh_bits |= MACH_MSGH_BITS_COMPLEX;
++            } else if (kmsg->trust_frame) {
+                 if (kmsg->trust_frame->ool || kmsg->trust_frame->count)
+                     out_hdr->msgh_bits |= MACH_MSGH_BITS_COMPLEX;
+             } else if (kmsg->is_cas_reply) {
+@@ -3470,6 +3499,7 @@
+             uint8_t *trailer_ptr = dst + ((kmsg->size + 3) & ~3);
+             ipc_fill_trailer(trailer_ptr, trailer_size, kmsg->seqno, recv_port, kmsg->is_launchd, kmsg->is_kernel_notification);
+             if (kmsg->trust_pid) trust_bridge_trailer(trailer_ptr, trailer_size, kmsg);
++            tb_trailer(trailer_ptr, trailer_size, kmsg);
+             out_hdr->msgh_size = kmsg->size;
+
+             if (g_ipc_trace) {
+@@ -3898,3 +3928,5 @@
+ }
+
+ #include "trust_bridge_ipc.h"
++
++#include TB_ROLE

@@ -1,5 +1,5 @@
-/* ioswine loader entry: parse Linux stack, load Mach-O, build Darwin stack, hand off
-   (ARCHITECTURE.md §1, §2, §4). */
+/* ioswine loader entry: parse Linux stack, load Mach-O, build Darwin stack, hand off.
+   Orchestrator-owned (ARCHITECTURE.md §1, §2, §4). */
 #include "macho.h"
 #include "rt.h"
 #include "dsc.h"
@@ -214,10 +214,11 @@ static const char *resolve_app_bundle(const char *path) {
     return path;
 }
 
+extern void dsc_load_with_samples(const char *path);
 __attribute__((noreturn)) static void dsc_selftest(char **envp) {
     const char *path = getenv_(envp, "IOSWINE_DSC");
     if (!path) die("set IOSWINE_DSC=<main cache file>");
-    dsc_load(path);
+    dsc_load_with_samples(path);
     ldprintf(1, "dsc: rebased %lu plain, %lu auth\n", dsc_stat_plain, dsc_stat_auth);
     int bad = 0;
     for (int i = 0; i < dsc_nsamples; i++) {
@@ -272,6 +273,33 @@ static uint64_t build_darwin_stack(uint64_t top, int argc, char **argv, char **e
     return (uint64_t)v;
 }
 
+static char *put_hex_u64(char *p, uint64_t v) {
+    static const char hd[] = "0123456789abcdef";
+    *p++ = '0';
+    *p++ = 'x';
+    if (!v) {
+        *p++ = '0';
+        return p;
+    }
+    char tmp[16];
+    int n = 0;
+    while (v) {
+        tmp[n++] = hd[v & 0xf];
+        v >>= 4;
+    }
+    while (n > 0) *p++ = tmp[--n];
+    return p;
+}
+
+static void format_main_stack_apple(char *buf, uint64_t top, uint64_t ssize) {
+    memcpy(buf, "main_stack=", 11);
+    char *p = buf + 11;
+    p = put_hex_u64(p, top);
+    *p++ = ',';
+    p = put_hex_u64(p, ssize);
+    memcpy(p, ",0x0,0x0", 9);
+}
+
 __attribute__((noreturn)) void loader_main(long *sp) {
     int argc = (int)sp[0];
     char **argv = (char **)(sp + 1);
@@ -280,9 +308,21 @@ __attribute__((noreturn)) void loader_main(long *sp) {
     while (*e) e++;
     for (uint64_t *av = (uint64_t *)(e + 1); av[0] != AT_NULL; av += 2)
         if (av[0] == AT_PAGESZ) g_pagesize = av[1];
-    for (e = envp; *e; e++)
+    int ready_fd = loader_take_ready_fd(envp);
+    /* A legacy loader treats this protocol marker as an impossible Mach-O
+       path. Never let a version mismatch turn a supervised boot into ungated execution. */
+    int supervised = argc >= 2 && !strcmp(argv[1], "/dev/null/ioswine-gated-v1");
+    if (supervised) {
+        if (ready_fd < 0 || argc < 3) die("missing supervisor readiness gate or app");
+        ++argv;
+        --argc;
+    }
+    for (e = envp; *e; e++) {
         if (starts_with(*e, "IOSWINE_LOG=1")) rt_log_enabled = 1;
+        else if (!strcmp(*e, "IOSWINE_BOOT_TIMING=1")) rt_boot_timing = 1;
+    }
 
+    if (ready_fd >= 0 && argc >= 2 && argv[1][0] == '-') die("supervised loader requires an app");
     if (argc >= 2 && !strcmp(argv[1], "--dsc-selftest")) dsc_selftest(envp);
     if (argc >= 2 && !strcmp(argv[1], "--pac-keys-test")) {
         long g = sys5(SYS_prctl, 61 /* PR_PAC_GET_ENABLED_KEYS */, 0, 0, 0, 0);
@@ -317,6 +357,7 @@ __attribute__((noreturn)) void loader_main(long *sp) {
         ldprintf(2, "usage: %s <mach-o executable> [args...]\n", argv[0]);
         sys1(SYS_exit_group, 2);
     }
+    rt_boot_stage("loader_setup");
     argv[1] = (char *)resolve_app_bundle(argv[1]);
     const char *path = argv[1];
     LOG("pagesize %lu, loading %s\n", g_pagesize, path);
@@ -356,9 +397,11 @@ __attribute__((noreturn)) void loader_main(long *sp) {
         img.entry_kind = ENTRY_MAIN;
         img.entry = dyld_setup(path, dsc, envp, &boot_fn);
     } else {
+        rt_boot_stage("prepare_images_bind");
         macho_load(path, 0, &img);
     }
 
+    rt_boot_stage("handoff_setup");
     uint64_t ssize = img.stacksize ? (img.stacksize + g_pagesize - 1) & ~(g_pagesize - 1) : DEFAULT_STACK;
     uint8_t *stk = sys_mmap(0, ssize + g_pagesize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (MAP_FAILED_P(stk)) die("stack mmap");
@@ -370,18 +413,24 @@ __attribute__((noreturn)) void loader_main(long *sp) {
     if (pl > 500) die("path too long");
     memcpy(exe, "executable_path=", 16);
     memcpy(exe + 16, path, pl + 1);
-    char *apple[] = { exe };
+    char mstack[96];
+    format_main_stack_apple(mstack, top, ssize);
+    char *apple[] = { exe, mstack };
 
     char **dargv, **denvp, **dapple;
-    uint64_t dsp = build_darwin_stack(top, argc - 1, argv + 1, envp, apple, 1, &dargv, &denvp, &dapple);
+    uint64_t dsp = build_darwin_stack(top, argc - 1, argv + 1, envp, apple, 2, &dargv, &denvp, &dapple);
 
     sigsys_allow_range((uint64_t)__ehdr_start, (uint64_t)etext);
     sigsys_install();
 
     LOG("handoff -> 0x%lx sp 0x%lx\n", img.entry, dsp);
+    loader_wait_ready(ready_fd);
     if (boot_fn)
         call_main_on_stack(boot_fn, dsp, argc - 1, (long)dargv, (long)denvp, (long)dapple);
-    if (img.entry_kind == ENTRY_MAIN)
+    if (img.entry_kind == ENTRY_MAIN) {
+        rt_boot_stage("app_main_handoff");
         call_main_on_stack(img.entry, dsp, argc - 1, (long)dargv, (long)denvp, (long)dapple);
+    }
+    rt_boot_stage("unixthread_handoff");
     jump_unixthread(img.entry, dsp);
 }

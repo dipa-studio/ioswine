@@ -1,5 +1,5 @@
 /*
- * e2e_touch_present_test.c - End-to-end host simulation for ioswine.
+ * e2e_touch_present_test.c - End-to-end host simulation for ioswine 019.
  *
  * Drives the REAL present.c (presenter socket loopback + protocol parser)
  * and the REAL touch.c (TOUCH_HOST_TEST) through a mock UIKit pipeline
@@ -23,14 +23,14 @@
  * event really reaches sendEvent:. A drop anywhere upstream leaves the
  * tab at 0, which is the bug this test is built to catch.
  *
- * The direct-sendEvent fallback case models the fallback behavior in
- * touch.c (synthesize UITouchesEvent, call sendEvent: directly when the
- * pipeline drops the event). The fallback is invoked here from the test,
- * not from touch.c: this test defines the expected behavior and proves
- * the mock window switches on direct sendEvent:. The real fallback exists
- * in touch.c as route D's last step and is covered by
- * test_combined_route_fallback in touch_test.c; this test does NOT prove
- * the real fallback. That proof is the device check.
+ * The direct-sendEvent fallback case models the contract lane 01 must
+ * implement in touch.c (synthesize UITouchesEvent, call sendEvent:
+ * directly when the pipeline drops the event). The fallback is invoked
+ * here from the test, not from touch.c: this test defines the contract
+ * and proves the mock window switches on direct sendEvent:. The real
+ * fallback now exists in touch.c as route D's last step (020) and is
+ * covered by test_combined_route_fallback in touch_test.c; this test
+ * does NOT prove lane 01's real fallback. That proof is the device check.
  *
  * Geometry: phone 1440x3200, client frame 720x1600 (scale 2.0), window
  * 360x800 pt. The selftest tap at window point (107, 791) is client
@@ -153,7 +153,7 @@ typedef struct mock_hid_event {
     uint32_t options;
     int64_t disp_integrated;
     int64_t context_id;
-    /* Context id stamped by BKSHIDEventSetDigitizerInfo,
+    /* 020 lane 02: context id stamped by BKSHIDEventSetDigitizerInfo,
      * the real setter (WebKit HIDEventGenerator.mm). The guessed
      * 0xb0005 field is no longer written by default. */
     int64_t bks_context_id;
@@ -370,7 +370,7 @@ static void mock_set_sender(void *ev_v, uint64_t senderID) {
     ev->sender_id = senderID;
 }
 
-/* BKSHIDEventSetDigitizerInfo(event, contextID, ...).
+/* 020 lane 02: BKSHIDEventSetDigitizerInfo(event, contextID, ...).
  * Records the stamped context id and the call count on the event. */
 static void mock_BKSHIDEventSetDigitizerInfo(void *ev_v, uint32_t contextID,
                                              uint8_t a, uint8_t b, void *c,
@@ -511,7 +511,7 @@ static void mock_hit_test_and_switch(void) {
     record_stage(STAGE_HITTEST);
     if (g_drop == DROP_HITTEST) return;
     /* Hit test in the digitizer event's coordinate space:
-     * normalized [0,1] (the HID constructors receive
+     * normalized [0,1] (019 lane 01: the HID constructors receive
      * normalized coords, not window points). The Browse tab strip
      * is y in [750, 800] window points = [0.9375, 1.0] normalized,
      * x anywhere across the 360 pt window. */
@@ -557,7 +557,7 @@ static void *mock_objc_msgSend(void *obj, void *sel, void *arg1, void *arg2) {
         return NULL;
     }
     if (obj == &g_fake_fetcher_obj && sel == &g_sel_receive_hid) {
-        /* Route A: _receiveHIDEvent: is the
+        /* Route A (019 lane 01): _receiveHIDEvent: is the
          * thread-safe wrapper. It retains the event and performs
          * the block onto the fetch thread, which runs
          * _receiveHIDEventInternal:, signals the dispatcher, and
@@ -654,8 +654,8 @@ static void mock_receive_internal(void *fetcher, void *event) {
     g_internal_receive_count++;
     record_stage(STAGE_RECEIVE_INTERNAL);
     if (ev) {
-        /* The context id now arrives via BKSHIDEventSetDigitizerInfo,
-         * not the 0xb0005 field. */
+        /* 020 lane 02: the context id now arrives via
+         * BKSHIDEventSetDigitizerInfo, not the 0xb0005 field. */
         g_last_ctx_id = (int)ev->bks_context_id;
         g_last_sender_id = ev->sender_id;
         g_last_disp_integrated = (int)ev->disp_integrated;
@@ -926,11 +926,12 @@ static void test_e2e_healthy(void) {
     CHECK(g_tab_selected_index == 1);
     /* The HID event carried the window context id, the pinned sender id,
      * display integration, and the tap point as NORMALIZED digitizer
-     * coordinates (digitizer coords are [0,1], not window
+     * coordinates (019 lane 01: digitizer coords are [0,1], not window
      * points; the old code passed window points and hit-testing found
      * nothing). Window point (107, 791) = (107/360, 791/800). */
     CHECK(g_last_ctx_id == 42);
-    /* Default sender id is the key window's _contextId (* the legacy magic constant is a per-device IORegistry entry id
+    /* Default sender id is the key window's _contextId (019 lane 01:
+     * the legacy magic constant is a per-device IORegistry entry id
      * from another device, so it cannot be this device's digitizer
      * id; it is only used with IOSWINE_TOUCH_SENDER_ID=magic). */
     CHECK(g_last_sender_id == 42);
@@ -969,7 +970,7 @@ static void test_drop_dispatcher_reproduces_device(void) {
     CHECK(feed_touch(ISWS_TOUCH_DOWN, 214.0f, 1582.0f) == 0);
     CHECK(feed_touch(ISWS_TOUCH_UP, 214.0f, 1582.0f) == 0);
     CHECK(strstr(g_log_buf, "[touch] fetcher thread present? 1") != NULL);
-    /* Route D (default) drives the chain synchronously on the
+    /* Route D (020, default) drives the chain synchronously on the
      * main queue: direct Internal receive, then the source signal.
      * The old route A log line ("queued via _receiveHIDEvent:") no
      * longer appears: the wrapper is behind IOSWINE_TOUCH_QUEUE=1
@@ -1030,10 +1031,10 @@ static void test_selftest_healthy(void) {
     CHECK(strstr(g_log_buf, "[touch] selftest") == NULL);
 }
 
-/* 5. Direct-sendEvent fallback: with the pipeline dropped, a direct
- * sendEvent: call (what the fallback must do in touch.c) still switches
- * the tab. Proves the fallback route works; the real fallback code
- * itself is verified on device. */
+/* 5. Direct-sendEvent fallback contract: with the pipeline dropped, a
+ * direct sendEvent: call (what lane 01's fallback must do in touch.c)
+ * still switches the tab. Proves the fallback route works; the real
+ * fallback code itself is lane 01's deliverable, verified on device. */
 static void test_fallback_contract(void) {
     setup_touch();
     g_drop = DROP_DISPATCHER;
@@ -1044,7 +1045,7 @@ static void test_fallback_contract(void) {
      * directly, bypassing the dropped pipeline. */
     g_drop = DROP_NONE;
     g_fake_touch_count = 1;
-    /* Normalized digitizer coords, as the HID event
+    /* Normalized digitizer coords (019 lane 01), as the HID event
      * carries them: window point (107, 791). */
     g_last_touch_x = 107.0 / 360.0;
     g_last_touch_y = 791.0 / 800.0;

@@ -1,35 +1,52 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- ioswine-surface presenter: a NativeActivity with no Java of our own.
-     The activity is the server; the iOS side (or the test client)
-     connects to the abstract socket "@ioswine-surface". -->
+<!-- The presenter owns the native socket server, the guest SurfaceView and the one-file SAF picker. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="org.ioswine.surface"
     android:versionCode="1"
-    android:versionName="1.0">
+    android:versionName="2.0">
 
-    <uses-sdk android:minSdkVersion="34" android:targetSdkVersion="34" />
+    <!-- package.sh supplies minSdkVersion: 34 normally, 29 for the opt-in scanout build. -->
+    <uses-sdk android:targetSdkVersion="34" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="true" />
+    <queries>
+        <intent><action android:name="android.support.customtabs.action.CustomTabsService" /></intent>
+    </queries>
 
     <application
         android:label="ioswine-surface"
-        android:theme="@android:style/Theme.NoTitleBar.Fullscreen"
-        android:hardwareAccelerated="false"
-        android:hasCode="false"
+        android:theme="@style/Theme.IoSwine"
+        android:hardwareAccelerated="true"
+        android:hasCode="true"
         android:extractNativeLibs="true">
+        <!-- Handle every runtime change in place: recreating the Activity would
+             drop the running guest's presenter connection. -->
         <activity
-            android:name="android.app.NativeActivity"
+            android:name=".PresenterActivity"
             android:label="ioswine-surface"
-            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|layoutDirection|locale"
             android:launchMode="singleTask"
             android:screenOrientation="fullSensor"
-            android:exported="true">
-            <meta-data
-                android:name="android.app.lib_name"
-                android:value="ioswine-surface" />
+            android:windowSoftInputMode="stateAlwaysHidden|adjustNothing"
+            android:exported="false" />
+        <!-- Preserve the installed launcher icon and explicit am start component. -->
+        <activity-alias android:name="android.app.NativeActivity"
+            android:targetActivity=".PresenterActivity" android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
-        </activity>
+        </activity-alias>
+        <!-- Automation API (LAUNCH/STOP/STATUS) for agents: only shell and root hold DUMP;
+             explicit component only, no intent filter. -->
+        <receiver
+            android:name=".AutomationReceiver"
+            android:exported="true"
+            android:permission="android.permission.DUMP" />
+        <!-- Read-only share-sheet copies (cache/share/r<id>/<name>), reachable only through a per-Intent grant. -->
+        <provider
+            android:name=".ShareFileProvider"
+            android:authorities="org.ioswine.surface.share"
+            android:exported="false"
+            android:grantUriPermissions="true" />
     </application>
 </manifest>

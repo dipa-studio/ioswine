@@ -60,7 +60,7 @@ static char fake_fps_line[96];   /* last [fps] line, NUL-terminated */
 static int fake_frame_lines;     /* [carender] frame lines logged */
 static char fake_frame_line[128]; /* last [carender] frame line */
 
-/* Tick records: every on_vsync call appends its
+/* Tick records (021 lane 06): every on_vsync call appends its
  * timestamp, so the self-clocked test can measure the tick rate
  * and the longest stall. Recording is harmless to the older
  * tests, which never read these. */
@@ -173,7 +173,7 @@ static const carender_ops_t g_ops = {
 };
 
 /* ------------------------------------------------------------------ */
-/* Fake coalesced snapshot backend                      */
+/* Fake coalesced snapshot backend (020 lane 09)                      */
 /* ------------------------------------------------------------------ */
 
 /* Models the real snapshot.c coalescer: snapshot_request() records
@@ -270,7 +270,7 @@ static void fake_reset(void) {
     carender_test_set_frame(1080, 2400, 3.0);
 }
 
-/* Clock sleep for the self-clocked tests: advances
+/* Clock sleep for the self-clocked tests (021 lane 06): advances
  * the fake clock by the requested milliseconds, with no snapshot
  * side effects (unlike fake_snap_sleep_ms). */
 static void fake_clock_sleep_ms(int ms) {
@@ -456,7 +456,7 @@ static void test_damage(void) {
 }
 
 /* F: vsync timeouts are counted, not fatal; a single vsync error
- * no longer stops the step (the engine survives a
+ * no longer stops the step (021 lane 06: the engine survives a
  * session that is not live yet and still ticks). Only 30
  * continuous seconds of wait errors stop the step with -1. */
 static void test_vsync_faults(void) {
@@ -496,7 +496,7 @@ static void test_snap_failure(void) {
     CHECK(st.frames == 1);
 }
 
-/* H: [fps] log line: once per second, form
+/* H: [fps] log line (019 lane 10 contract): once per second, form
  * "[fps] frames=<N> fps=<N>". Idle engine still logs (0 frames),
  * so a stalled engine is visible instead of silent. */
 static void test_fps_log(void) {
@@ -530,7 +530,7 @@ static void test_fps_log(void) {
     CHECK(strstr(fake_fps_line, " fps=") != NULL);
 }
 
-/* I: coalesced snapshot fallback: the engine
+/* I: coalesced snapshot fallback (020 lane 09): the engine
  * requests one tick through the snapshot coalescer and waits
  * bounded 100 ms for the frame counter. While the main queue is
  * stalled, repeated dirty vsyncs issue requests but dispatch only
@@ -598,7 +598,7 @@ static void test_snap_coalesced(void) {
     CHECK(st.snap_frames == 2);
 }
 
-/* J: self-clocked vsync: with FRAME_DONE acks never
+/* J: self-clocked vsync (021 lane 06): with FRAME_DONE acks never
  * arriving (fake_vsync_mode = 1, the device reality under
  * IOSWINE_CARENDER=1), the engine still ticks on its own clock
  * and sustains 30+ fps over a simulated 10 s window with no
@@ -642,7 +642,7 @@ static void test_vsync_self_clocked(void) {
     }
 }
 
-/* K: vsync wait errors: a session that is not live
+/* K: vsync wait errors (021 lane 06): a session that is not live
  * yet (the engine starts before main, the presenter session is
  * lazy) must not kill the engine. One error still ticks and
  * renders, so the first tick bootstraps the session through

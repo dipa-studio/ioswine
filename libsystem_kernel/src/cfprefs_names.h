@@ -1,5 +1,5 @@
 /*
- * cfprefs_names.h: the wire-string table for the fake cfprefsd.
+ * cfprefs_names.h: the wire-string table for the fake cfprefsd (task 009, S1).
  *
  * Same pattern as fakeboard_names.h / daemon_names.h: every string
  * the service puts on the wire lives here and nowhere else, so a
@@ -18,11 +18,12 @@
  */
 #pragma once
 
-/* Service names (Mach service names, one per role, one handler). */
+/* Service names (Mach service names, one per role, one handler).
+ * [src: the preferences protocol] */
 #define CFP_SVC_AGENT  "com.apple.cfprefsd.agent"
 #define CFP_SVC_DAEMON "com.apple.cfprefsd.daemon"
 
-/* Message keys [src: aidoku device log]. */
+/* Message keys. [src: aidoku device log] */
 #define CFP_KEY_OPERATION          "CFPreferencesOperation"
 #define CFP_KEY_DOMAIN             "CFPreferencesDomain"
 #define CFP_KEY_USER               "CFPreferencesUser"
@@ -37,16 +38,20 @@
 #define CFP_KEY_HOST_BUNDLE_ID     "CFPreferencesHostBundleIdentifier"
 
 /* User-scope values (the literal strings sent on the wire, not the
- * CF constant names). */
+ * CF constant names). [src: the preferences protocol] */
 #define CFP_USER_CURRENT "kCFPreferencesCurrentUser"
 #define CFP_USER_ANY     "kCFPreferencesAnyUser"
 
-/* The global domain, as sent in CFPreferencesDomain
- * [src: aidoku device log]. */
+/* The global domain, as sent in CFPreferencesDomain.
+ * [src: aidoku device log] */
 #define CFP_DOMAIN_GLOBAL  "NSGlobalDomain"
 #define CFP_DOMAIN_ANY_APP "kCFPreferencesAnyApplication"
 
-/* Reply keys. The svchost handler puts the error code under "error".
+/* Reply keys. The svchost handler contract puts the error code
+ * under "error". This duplicates DAEMON_KEY_ERROR in daemon_names.h
+ * on purpose: daemon_names.h cannot compile until all five
+ * *_names.h files exist, and cfprefsd.c must compile standalone
+ * now. The two spellings must stay identical.
  * CFP_KEY_PLIST_DATA is the read domain reply key [src: 0x183569874, 0x18357d12c].
  * CFP_KEY_SHMEM_* are the shared-memory cache validation keys
  * [src: 0x1835694c4-0x183569518, 0x18357d108-0x18357d1f0]. */

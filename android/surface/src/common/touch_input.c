@@ -2,7 +2,8 @@
  * touch_input.c - Presenter-side motion-event to ISWS TOUCH mapper.
  *
  * Implements touch_input.h. Pure C11, no platform calls, no malloc.
- * See the header for the rules.
+ * See the header for the rules; the audit findings are in PLAN.md
+ * (F2, F3, F4, F5, F13).
  */
 #include "touch_input.h"
 
@@ -49,6 +50,106 @@ static int ti_alloc_slot(ti_mapper_t *m, uint32_t android_id) {
         }
     }
     return -1;
+}
+
+static int ti_is_canceled(const ti_mapper_t *m, uint32_t android_id) {
+    uint32_t i;
+    for (i = 0; i < TI_MAX_CANCELED; i++) {
+        if (m->canceled_active[i] && m->canceled_android_id[i] == android_id) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void ti_mark_canceled(ti_mapper_t *m, uint32_t android_id) {
+    uint32_t i;
+    if (ti_is_canceled(m, android_id)) return;
+    for (i = 0; i < TI_MAX_CANCELED; i++) {
+        if (!m->canceled_active[i]) {
+            m->canceled_active[i] = 1;
+            m->canceled_android_id[i] = android_id;
+            return;
+        }
+    }
+    i = m->canceled_next % TI_MAX_CANCELED;
+    m->canceled_next = (i + 1u) % TI_MAX_CANCELED;
+    m->canceled_active[i] = 1;
+    m->canceled_android_id[i] = android_id;
+}
+
+static void ti_clear_canceled(ti_mapper_t *m, uint32_t android_id) {
+    uint32_t i;
+    for (i = 0; i < TI_MAX_CANCELED; i++) {
+        if (m->canceled_active[i] && m->canceled_android_id[i] == android_id) {
+            m->canceled_active[i] = 0;
+            m->canceled_android_id[i] = 0;
+        }
+    }
+}
+
+static void ti_clear_all_canceled(ti_mapper_t *m) {
+    uint32_t i;
+    for (i = 0; i < TI_MAX_CANCELED; i++) {
+        m->canceled_active[i] = 0;
+        m->canceled_android_id[i] = 0;
+    }
+    m->canceled_next = 0;
+}
+
+enum { TI_EDGE_NONE, TI_EDGE_LEFT, TI_EDGE_RIGHT, TI_EDGE_TOP, TI_EDGE_BOTTOM };
+
+static void ti_bar_clear(ti_mapper_t *m, uint32_t android_id) {
+    uint32_t i;
+    for (i = 0; i < ISWS_MAX_POINTERS; i++) {
+        if (m->bar_edge[i] && m->bar_android_id[i] == android_id) m->bar_edge[i] = TI_EDGE_NONE;
+    }
+}
+
+static void ti_bar_clear_all(ti_mapper_t *m) {
+    uint32_t i;
+    for (i = 0; i < ISWS_MAX_POINTERS; i++) {
+        m->bar_edge[i] = TI_EDGE_NONE;
+        m->bar_android_id[i] = 0;
+    }
+}
+
+/* Remember which bar a dropped DOWN landed in. */
+static void ti_bar_note(ti_mapper_t *m, uint32_t android_id, float sx, float sy) {
+    int32_t x0, y0, x1, y1;
+    uint8_t edge = TI_EDGE_NONE;
+    uint32_t i;
+    isws_dest_rect(&m->map, &x0, &y0, &x1, &y1);
+    if (sx < (float)x0) edge = TI_EDGE_LEFT;
+    else if (sx >= (float)x1) edge = TI_EDGE_RIGHT;
+    else if (sy < (float)y0) edge = TI_EDGE_TOP;
+    else if (sy >= (float)y1) edge = TI_EDGE_BOTTOM;
+    ti_bar_clear(m, android_id);
+    if (edge == TI_EDGE_NONE) return;
+    for (i = 0; i < ISWS_MAX_POINTERS; i++) {
+        if (!m->bar_edge[i]) {
+            m->bar_android_id[i] = android_id;
+            m->bar_edge[i] = edge;
+            return;
+        }
+    }
+}
+
+/* A contact that began in a bar enters at the frame edge it crossed. */
+static void ti_bar_enter(ti_mapper_t *m, uint32_t android_id, float *cx, float *cy) {
+    uint32_t i;
+    for (i = 0; i < ISWS_MAX_POINTERS; i++) {
+        if (!m->bar_edge[i] || m->bar_android_id[i] != android_id) continue;
+        switch (m->bar_edge[i]) {
+            case TI_EDGE_LEFT: *cx = 0.0f; break;
+            case TI_EDGE_RIGHT: *cx = (float)m->map.client_w - 1.0f; break;
+            case TI_EDGE_TOP: *cy = 0.0f; break;
+            case TI_EDGE_BOTTOM: *cy = (float)m->map.client_h - 1.0f; break;
+            default: break;
+        }
+        m->bar_edge[i] = TI_EDGE_NONE;
+        return;
+    }
 }
 
 static void ti_emit_one(ti_mapper_t *m, ti_emit_fn emit, void *emit_ctx,
@@ -103,6 +204,8 @@ void ti_mapper_init(ti_mapper_t *m) {
         m->slot_last_x[i] = 0.0f;
         m->slot_last_y[i] = 0.0f;
     }
+    ti_clear_all_canceled(m);
+    ti_bar_clear_all(m);
     m->stats.emitted = 0;
     m->stats.dropped_down_outside = 0;
     m->stats.dropped_no_slot = 0;
@@ -110,6 +213,7 @@ void ti_mapper_init(ti_mapper_t *m) {
     m->stats.dropped_dup_move = 0;
     m->stats.ignored_actions = 0;
     m->stats.cancel_all_sent = 0;
+    m->stats.dropped_canceled_move = 0;
 }
 
 void ti_mapper_set_map(ti_mapper_t *m, const isws_info_t *map,
@@ -118,17 +222,31 @@ void ti_mapper_set_map(ti_mapper_t *m, const isws_info_t *map,
     if (m->map_set && ti_map_equal(&m->map, map)) return;
     if (m->map_set && ti_active_count(m) > 0) {
         /* Geometry changed under live contacts: cancel them first so
-         * the client does not keep a finger down at stale coords. The
-         * timestamp here is 0; the client treats 0 as unknown and does
-         * not apply its stale-event guard to it. With no emit callback
-         * the contacts are still forgotten, so no stale slot survives
-         * the resize. */
+         * the client does not keep a finger down at stale coords, and
+         * remember their Android pointer IDs so subsequent MOVEs while
+         * still held do not synthesize a ghost DOWN on another button.
+         * The timestamp here is 0; the client treats 0 as unknown and
+         * does not apply its stale-event guard to it. With no emit
+         * callback the contacts are still forgotten, so no stale slot
+         * survives the resize. */
+        uint32_t i;
+        for (i = 0; i < ISWS_MAX_POINTERS; i++) {
+            if (m->slot_active[i]) {
+                ti_mark_canceled(m, m->slot_android_id[i]);
+            }
+        }
         if (emit) {
             ti_cancel_all(m, emit, emit_ctx, 0);
         } else {
-            ti_mapper_reset(m);
+            for (i = 0; i < ISWS_MAX_POINTERS; i++) {
+                m->slot_active[i] = 0;
+                m->slot_android_id[i] = 0;
+                m->slot_last_x[i] = 0.0f;
+                m->slot_last_y[i] = 0.0f;
+            }
         }
     }
+    ti_bar_clear_all(m);
     m->map = *map;
     m->map_set = 1;
 }
@@ -142,6 +260,8 @@ void ti_mapper_reset(ti_mapper_t *m) {
         m->slot_last_x[i] = 0.0f;
         m->slot_last_y[i] = 0.0f;
     }
+    ti_clear_all_canceled(m);
+    ti_bar_clear_all(m);
 }
 
 uint32_t ti_mapper_active_count(const ti_mapper_t *m) {
@@ -178,20 +298,23 @@ uint32_t ti_mapper_feed(ti_mapper_t *m, const ti_motion_t *ev,
         float cy = 0.0f;
         int inside = 0;
         int slot = -1;
-        if (idx >= ev->pointer_count) idx = 0;
-        if (ev->pointer_count == 0) {
+        if (ev->pointer_count == 0 || idx >= ev->pointer_count) {
             m->stats.ignored_actions++;
             return 0;
         }
+        ti_clear_canceled(m, ev->pointers[idx].android_id);
         inside = isws_screen_to_client(&m->map,
                                        ev->pointers[idx].x,
                                        ev->pointers[idx].y, &cx, &cy);
         if (inside != 0) {
             /* DOWN in a letterbox bar: no contact begins. A tap on a
              * black bar must not become a tap on the app edge (F3). */
+            ti_bar_note(m, ev->pointers[idx].android_id,
+                        ev->pointers[idx].x, ev->pointers[idx].y);
             m->stats.dropped_down_outside++;
             return 0;
         }
+        ti_bar_clear(m, ev->pointers[idx].android_id);
         slot = ti_find_slot(m, ev->pointers[idx].android_id);
         if (slot < 0) {
             slot = ti_alloc_slot(m, ev->pointers[idx].android_id);
@@ -212,59 +335,38 @@ uint32_t ti_mapper_feed(ti_mapper_t *m, const ti_motion_t *ev,
          * historical sample for a pointer with no slot is a contact
          * whose DOWN was dropped (for example it began in a bar and
          * slid in): start it with a DOWN at that sample (F5). */
-        for (h = 0; h < ev->history_count && h < TI_MAX_HISTORY; h++) {
+        uint32_t history = ev->history_count < TI_MAX_HISTORY ? ev->history_count : TI_MAX_HISTORY;
+        for (h = 0; h <= history; h++) {
+            int current = h == history;
+            int64_t ts = ev->timestamp_ns;
+            if (!current && ev->hist_time_ns[h]) ts = ev->hist_time_ns[h];
             for (i = 0; i < ev->pointer_count; i++) {
                 float cx = 0.0f;
                 float cy = 0.0f;
+                float x = current ? ev->pointers[i].x : ev->hist_x[h][i];
+                float y = current ? ev->pointers[i].y : ev->hist_y[h][i];
+                int outside = isws_screen_to_client(&m->map, x, y, &cx, &cy);
                 int slot = ti_find_slot(m, ev->pointers[i].android_id);
-                (void)isws_screen_to_client(&m->map, ev->hist_x[h][i],
-                                            ev->hist_y[h][i], &cx, &cy);
+                uint32_t action = ISWS_TOUCH_MOVE;
                 if (slot < 0) {
+                    if (ti_is_canceled(m, ev->pointers[i].android_id)) {
+                        m->stats.dropped_canceled_move++;
+                        continue;
+                    }
+                    if (outside) continue; /* don't start a contact until it enters the guest */
                     slot = ti_alloc_slot(m, ev->pointers[i].android_id);
                     if (slot < 0) {
                         m->stats.dropped_no_slot++;
                         continue;
                     }
-                    ti_emit_one(m, emit, emit_ctx, ISWS_TOUCH_DOWN,
-                                (uint32_t)slot, ti_active_count(m),
-                                cx, cy, ev->timestamp_ns);
-                    continue;
-                }
-                if (cx == m->slot_last_x[slot] &&
-                    cy == m->slot_last_y[slot]) {
+                    action = ISWS_TOUCH_DOWN;
+                    ti_bar_enter(m, ev->pointers[i].android_id, &cx, &cy);
+                } else if (cx == m->slot_last_x[slot] && cy == m->slot_last_y[slot]) {
                     m->stats.dropped_dup_move++;
                     continue;
                 }
-                ti_emit_one(m, emit, emit_ctx, ISWS_TOUCH_MOVE,
-                            (uint32_t)slot, ti_active_count(m),
-                            cx, cy, ev->timestamp_ns);
+                ti_emit_one(m, emit, emit_ctx, action, (uint32_t)slot, ti_active_count(m), cx, cy, ts);
             }
-        }
-        for (i = 0; i < ev->pointer_count; i++) {
-            float cx = 0.0f;
-            float cy = 0.0f;
-            int slot = ti_find_slot(m, ev->pointers[i].android_id);
-            (void)isws_screen_to_client(&m->map, ev->pointers[i].x,
-                                        ev->pointers[i].y, &cx, &cy);
-            if (slot < 0) {
-                slot = ti_alloc_slot(m, ev->pointers[i].android_id);
-                if (slot < 0) {
-                    m->stats.dropped_no_slot++;
-                    continue;
-                }
-                ti_emit_one(m, emit, emit_ctx, ISWS_TOUCH_DOWN,
-                            (uint32_t)slot, ti_active_count(m),
-                            cx, cy, ev->timestamp_ns);
-                continue;
-            }
-            if (cx == m->slot_last_x[slot] &&
-                cy == m->slot_last_y[slot]) {
-                m->stats.dropped_dup_move++;
-                continue;
-            }
-            ti_emit_one(m, emit, emit_ctx, ISWS_TOUCH_MOVE,
-                        (uint32_t)slot, ti_active_count(m),
-                        cx, cy, ev->timestamp_ns);
         }
         return m->stats.emitted - before;
     }
@@ -275,11 +377,12 @@ uint32_t ti_mapper_feed(ti_mapper_t *m, const ti_motion_t *ev,
         float cy = 0.0f;
         int slot = -1;
         uint32_t count = 0;
-        if (idx >= ev->pointer_count) idx = 0;
-        if (ev->pointer_count == 0) {
+        if (ev->pointer_count == 0 || idx >= ev->pointer_count) {
             m->stats.ignored_actions++;
             return 0;
         }
+        ti_clear_canceled(m, ev->pointers[idx].android_id);
+        ti_bar_clear(m, ev->pointers[idx].android_id);
         slot = ti_find_slot(m, ev->pointers[idx].android_id);
         if (slot < 0) {
             m->stats.dropped_unknown_up++;
@@ -300,6 +403,8 @@ uint32_t ti_mapper_feed(ti_mapper_t *m, const ti_motion_t *ev,
     if (ev->masked_action == TI_ACTION_CANCEL) {
         /* Android CANCEL applies to every pointer (F2). The changed
          * pointer index is irrelevant. */
+        ti_clear_all_canceled(m);
+        ti_bar_clear_all(m);
         if (ti_active_count(m) == 0) {
             m->stats.ignored_actions++;
             return 0;

@@ -1,5 +1,5 @@
 /*
- * cadisplay_test.c - host test for cadisplay.{c,h}.
+ * cadisplay_test.c - host test for cadisplay.{c,h} (task 012, Lane C).
  *
  * Mocks for exactly the present and iosurface functions the contract
  * allows cadisplay.c to call (present_connected, present_framebuffer,
@@ -551,7 +551,7 @@ static void test_surface_fd_seed(void) {
     CHECK_EQ_INT(cadisplay_surface_seed(999, &seed), -1);
     CHECK_EQ_INT(cadisplay_surface_fd(11, NULL), -1);
     CHECK_EQ_INT(cadisplay_surface_seed(11, NULL), -1);
-    /* The IOKit table (merged at integration): 6 services. */
+    /* The IOKit table (Lane I, merged at integration): 6 services. */
     {
         uint32_t count = 99;
         const cadisplay_iokit_service_t *tab;
@@ -643,7 +643,53 @@ static void test_fuzz(void) {
     }
 }
 
+/* 085: UIScrollView reads UIKit's update-cycle model time instead of
+ * link.timestamp. It must advance monotonically from our ticks. */
+/* 086: a completed dispatch_once token on ioswine is 2, not -1. */
+static void test_once_token_done(void) {
+    CHECK(cadisplay_once_token_done(-1L) == 1);
+    CHECK(cadisplay_once_token_done(2L) == 1);              /* gen 0 quiescing */
+    CHECK(cadisplay_once_token_done((5L << 2) | 2L) == 1);  /* gen 5 quiescing */
+    CHECK(cadisplay_once_token_done(0L) == 0);              /* never run */
+    CHECK(cadisplay_once_token_done(0x16b4f2000L) == 0);    /* running: owner tid */
+}
+
+static void test_model_time(void) {
+    volatile double slot = 0.0;
+    CHECK(cadisplay_publish_model_time(NULL, 1.0) == 0);
+    CHECK(cadisplay_publish_model_time(&slot, 0.0) == 0 && slot == 0.0);
+    CHECK(cadisplay_publish_model_time(&slot, -1.0) == 0 && slot == 0.0);
+    CHECK(cadisplay_publish_model_time(&slot, __builtin_nan("")) == 0 && slot == 0.0);
+    CHECK(cadisplay_publish_model_time(&slot, 100.0) == 1 && slot == 100.0);
+    CHECK(cadisplay_publish_model_time(&slot, 100.0 + 1.0 / 60) == 1 && slot > 100.0);
+    double prev = slot;
+    CHECK(cadisplay_publish_model_time(&slot, 99.0) == 0 && slot == prev);
+    CHECK(cadisplay_publish_model_time(&slot, prev) == 0 && slot == prev);
+    /* A real update cycle ahead of us is never rewound. */
+    slot = 500.0;
+    CHECK(cadisplay_publish_model_time(&slot, 400.0) == 0 && slot == 500.0);
+}
+
+/* Tick time must be in the CACurrentMediaTime (mach ticks * timebase)
+ * domain, exactly, with no overflow at long uptimes. */
+static void test_mach_ns(void) {
+    CHECK(cadisplay_mach_ns(1000, 0, 1) == -1);
+    CHECK(cadisplay_mach_ns(1000, 1, 0) == -1);
+    CHECK(cadisplay_mach_ns(1000, 1, 1) == 1000);
+    /* 19.2 MHz CNTFRQ: 625/12. 259477.59 s uptime. */
+    uint64_t ticks = 4981969728000ULL; /* 259477.59 s * 19.2e6 */
+    CHECK(cadisplay_mach_ns(ticks, 625, 12) == 259477590000000LL);
+    CHECK(cadisplay_mach_ns(ticks + 19200, 625, 12) - cadisplay_mach_ns(ticks, 625, 12) == 1000000);
+    /* 24 MHz: 125/3, remainder carried. */
+    CHECK(cadisplay_mach_ns(7, 125, 3) == 291);
+    CHECK(cadisplay_mach_ns(UINT64_MAX, 1000, 1) == -1);
+    CHECK(cadisplay_mach_ns(UINT64_MAX, 1, 2) == (int64_t)(UINT64_MAX / 2));
+}
+
 int main(void) {
+    test_model_time();
+    test_once_token_done();
+    test_mach_ns();
     test_init_shutdown();
     test_vsync();
     test_copy_path();

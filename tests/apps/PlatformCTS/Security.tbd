@@ -1,0 +1,9 @@
+--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-ios ]
+install-name: '/System/Library/Frameworks/Security.framework/Security'
+exports:
+  - targets: [ arm64-ios ]
+    symbols: [ _SecItemAdd, _SecItemCopyMatching, _SecItemDelete, _kSecClass, _kSecClassGenericPassword,
+               _kSecAttrService, _kSecAttrAccount, _kSecAttrAccessGroup, _kSecValueData, _kSecReturnData, _kSecReturnAttributes ]
+...

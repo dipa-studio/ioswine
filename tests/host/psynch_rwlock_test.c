@@ -1,6 +1,28 @@
+/* Portions Copyright (c) 2000-2003, 2007, 2008 Apple Inc. All rights reserved.
+ * Modified by ioswine, November 18, 2026: the replica_* lock, unlock and
+ * update routines adapt the user-space consumer in libpthread's
+ * src/pthread_rwlock.c for a host test of the XNU psynch protocol.
+ * The upstream file also retains Copyright (c) 1998 Alex Nash under the
+ * two-clause BSD license; its full notice is in THIRD_PARTY_NOTICES.md.
+ *
+ * This file contains Original Code and/or Modifications of Original Code
+ * as defined in and that are subject to the Apple Public Source License
+ * Version 2.0 (the 'License'). You may not use this file except in
+ * compliance with the License. Please obtain a copy of the License at
+ * http://www.opensource.apple.com/apsl/ and read it before using this
+ * file. A copy is also provided in LICENSES/APSL-2.0.txt.
+ *
+ * The Original Code and all software distributed under the License are
+ * distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
+ * EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
+ * INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
+ * Please see the License for the specific language governing rights and
+ * limitations under the License.
+ */
 #pragma GCC diagnostic warning "-Wincompatible-pointer-types"
 /*
- * psynch_rwlock_test.c - Host stress test for psynch rwlock.
+ * psynch_rwlock_test.c - Host stress test for ioswine task 024.
  *
  * Tests the in-process psynch_rw_* implementation in
  * libsystem_kernel/src/thread.c against a faithful replica of the
@@ -11,8 +33,8 @@
  * cannot use the glibc entry points: it replicates the Apple caller
  * instead, and the qrun gate runs the real libpthread.
  *
- * What the replica does:
- *   - rwlock word layout: sig at +0x00, lock at
+ * What the replica does (contract shared/api-024.md sections 6, 7, 10):
+ *   - rwlock word layout per contract section 4: sig at +0x00, lock at
  *     +0x08, rw_flags at +0x10, rw_tid at +0x18, seq area (L, S, U, pad)
  *     at +0x20, 16-byte aligned. Initial L = 0xC0, S = 0x01, U = 0.
  *   - fast path: read acquires iff (L & (WBIT|KBIT)) == 0, clearing
@@ -43,7 +65,7 @@
  *
  * Replica judgement calls (documented, qrun is the authority):
  *   - modbits masks updateval to its low byte before OR-ing, so the
- *     result keeps the OLD L count field;
+ *     result keeps the OLD L count field, as the design doc states;
  *     OR-ing the full updateval would leak the granted count into L.
  *   - updateval advances the S count by the granted count in both the
  *     fresh and the overlap case, then masks it: a non-overlap grant
@@ -58,7 +80,7 @@
  *     window where a waiter can increment L between them, so the kernel
  *     is called with a stale oldL. On host x86-64 the 128-bit atomic
  *     needs libatomic, so the harness links -latomic for this test.
- *   - The test declares the psynch functions with the kernel signature
+ *   - The test declares the psynch functions with the contract signature
  *     (uintptr_t first argument, uint32_t return). Against the base tree
  *     the callee reads only the low 32 bits of the address, which is
  *     exactly the pointer-truncation bug, and the return register is
@@ -71,7 +93,7 @@
  * the field crashes, and they are the qrun gate's job with the real
  * libpthread under qemu.
  *
- * Coverage: reader-after-writer,
+ * Coverage (contract section 10.3): reader-after-writer,
  * writer-after-reader, writer-after-writer (lowest seq wins), many
  * readers with a writer queued behind them (readers above the writer
  * must NOT be granted), prepost (unlock arriving before the waiter),
@@ -84,10 +106,10 @@
  * readers/writers). Invariants asserted throughout: never reader+writer
  * inside at once, never two writers inside at once, no lost wakeups (no
  * test thread stuck after all holders released), and every slow-path
- * grant returns nonzero updatebits (returning 0
+ * grant returns nonzero updatebits (contract section 9: returning 0
  * from rdlock/wrlock when the caller is not granted is a bug).
  *
- * RED check: run against the base tree first.
+ * RED check (contract section 10.4): run against the base tree first.
  * The no-op functions return 0, so every contended waiter is "granted"
  * instantly and the overlap/ordering/count assertions fail.
  */
@@ -105,7 +127,7 @@
 #include <time.h>
 #include <unistd.h>
 
-/* Declarations from libsystem_kernel/src/thread.c, kernel signature
+/* Declarations from libsystem_kernel/src/thread.c, contract signature
  * (see header comment). __asm__ names are what the loader binds by. */
 uint32_t lsk_psynch_rw_rdlock(uintptr_t rwlock, uint32_t lgenval, uint32_t ugenval, uint32_t rw_wc, int flags) __asm__("___psynch_rw_rdlock");
 uint32_t lsk_psynch_rw_wrlock(uintptr_t rwlock, uint32_t lgenval, uint32_t ugenval, uint32_t rw_wc, int flags) __asm__("___psynch_rw_wrlock");
@@ -139,7 +161,7 @@ int thread_test_rt_sigprocmask(int how, const uint64_t *set, uint64_t *oset) {
 
 long (*g_thread_test_write_hook)(int fd, const void *buf, size_t len) = NULL;
 
-/* ---- Constants (synch_internal.h) ---- */
+/* ---- Constants (contract section 3, synch_internal.h) ---- */
 #define PTHRW_INC          0x100u
 #define PTHRW_BIT_MASK     0xFFu
 #define PTHRW_COUNT_MASK   (~0xFFu)
@@ -159,7 +181,7 @@ long (*g_thread_test_write_hook)(int fd, const void *buf, size_t len) = NULL;
 #define DARWIN_EINTR       4
 #define DARWIN_ESRCH       3
 
-/* ---- rwlock word layout ---- */
+/* ---- rwlock word layout (contract section 4) ---- */
 typedef struct {
     uint64_t sig;          /* +0x00 'RWLK' */
     uint32_t lock;         /* +0x08 os_unfair_lock */
@@ -285,7 +307,7 @@ static void tracker_reset(tracker_t *t) {
 /* ---- Replica of _pthread_rwlock_modbits (pthread_rwlock.c L896-937) ---- */
 static uint32_t replica_modbits(uint32_t lval, uint32_t uval, uint32_t savebits) {
     /* Mask updateval to its low byte: the result keeps the OLD count
-     * field, the count advance lives in S. */
+     * field, the count advance lives in S (design doc section 6). */
     uint32_t nlval = (lval | (uval & PTHRW_BIT_MASK)) & ~PTH_RWL_MBIT;
     if ((uval & PTH_RWL_KBIT) == 0 && (lval & PTH_RWL_WBIT) == 0)
         nlval &= ~PTH_RWL_KBIT;
@@ -1105,7 +1127,7 @@ static void test_stale_unlock(void) {
     /* The same generation unlocked twice: an exact replay of the most
      * recent unlock is NOT caught by the kernel's stale check, so it
      * must return lgenval again, not 0. Adjudicated 2026-11-18 against
-     * the kern_synch.c snapshot:
+     * contract section 7.2 and the kern_synch.c snapshot (lane 02):
      * the stale check is strict is_seqlower(ugenval,
      * kw_lastunlockseq), guarded by kw_lastunlockseq !=
      * PTHRW_RWL_INIT. The real unlock above ran handle_unlock, which
@@ -1115,7 +1137,7 @@ static void test_stale_unlock(void) {
      * _ksyn_check_init resets kw_lastunlockseq to PTHRW_RWL_INIT
      * (0x80) before the stale check, so the guard skips it entirely.
      * Either way diff = 1 with empty queues goes to prepost
-     * (prepost step 4) and returns lgenval. The stale check only
+     * (section 7.2 step 4) and returns lgenval. The stale check only
      * catches a replay of an OLDER generation, whose ugenval is
      * strictly below kw_lastunlockseq. The earlier expectation of 0
      * assumed the check would catch an exact replay; it does not.

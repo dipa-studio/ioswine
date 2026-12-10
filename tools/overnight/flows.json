@@ -1,0 +1,121 @@
+{
+  "_doc": [
+    "Scripted flows for tools/overnight/hunt.py. Coordinates are 1440x3200 presenter space (guest 1080x2400@3; guest px * 4/3).",
+    "Steps: tap:X:Y, swipe:X1:Y1:X2:Y2:MS, sleep:S, shot:name, back (left-edge back swipe), long:X:Y (900 ms press),",
+    "{\"repeat\": N, \"steps\": [...]} (shot names get -<k> suffixes).",
+    "home: fresh (default, empty home) | clone (the app's logged-in bundle-* home, copied by run.sh) | bundle-<x>.",
+    "Clone flows are validated: no taps/swipes in the bottom 12% (y >= 2816), no long-presses, no horizontal row swipes",
+    "(only vertical scrolls and left-edge back swipes). There is no text-typing action at all.",
+    "verified=false: coordinates estimated from layout conventions, not yet confirmed on zeus; check the flow's shots."
+  ],
+  "flows": [
+    {
+      "name": "aidoku-add-source-sheet",
+      "app": "Aidoku",
+      "home": "fresh",
+      "verified": true,
+      "_note": "Browse tab (432,3040) and the Browse '+' (1328,88) measured on build/overnight/validate-1 shots (0005: '+' at y=290 missed, sheet never opened)",
+      "steps": [
+        "sleep:12", "shot:start",
+        "tap:432:3040", "sleep:2", "shot:browse",
+        {"repeat": 5, "steps": [
+          "tap:1328:88", "sleep:2", "shot:sheet",
+          "swipe:720:500:720:2700:250", "sleep:1.5", "shot:closed"
+        ]}
+      ]
+    },
+    {
+      "name": "ddg-passwords-sheet",
+      "app": "DuckDuckGo",
+      "home": "fresh",
+      "verified": false,
+      "steps": [
+        "sleep:15", "shot:start",
+        {"repeat": 3, "steps": [
+          "tap:1296:3040", "sleep:2", "shot:menu",
+          "tap:720:1900", "sleep:3", "shot:passwords",
+          "swipe:720:500:720:2700:250", "sleep:2", "shot:closed"
+        ]}
+      ]
+    },
+    {
+      "name": "telegram-three-chats",
+      "app": "Telegram",
+      "home": "clone",
+      "verified": true,
+      "_note": "rows (720,480)/(720,760)/(720,1400) are the chat-list taps used in build/092-tg-chat-crash; only back swipes leave the chat, never the send bar",
+      "steps": [
+        "sleep:15", "shot:list",
+        "tap:720:480", "sleep:4", "shot:chat1", "back", "sleep:2", "shot:list1",
+        "tap:720:760", "sleep:4", "shot:chat2", "back", "sleep:2", "shot:list2",
+        "tap:720:1400", "sleep:4", "shot:chat3", "back", "sleep:2", "shot:list3",
+        "swipe:720:1800:720:900:300", "sleep:1.5", "swipe:720:900:720:1800:300", "sleep:2", "shot:end"
+      ]
+    },
+    {
+      "name": "speedtest-reject-go",
+      "app": "SpeedTest",
+      "home": "fresh",
+      "verified": true,
+      "_note": "Reject All (450,1817)/900 and GO (450,748)/900 measured on build/092-realworld-repro/st-consent.png and st-after-reject.png",
+      "steps": [
+        "sleep:12", "shot:consent",
+        "tap:720:2907", "sleep:4", "shot:after-reject",
+        "tap:720:1197", "sleep:10", "shot:go-10", "sleep:10", "shot:go-20", "sleep:10", "shot:go-30",
+        "sleep:2", "shot:go-32"
+      ]
+    },
+    {
+      "name": "youtube-use-without-login",
+      "app": "YouTube",
+      "home": "fresh",
+      "verified": false,
+      "steps": [
+        "sleep:15", "shot:start",
+        "tap:720:2860", "sleep:6", "shot:after-tap",
+        "sleep:8", "shot:feed-14",
+        "swipe:720:2200:720:900:300", "sleep:3", "shot:scrolled",
+        "sleep:2", "shot:end1", "sleep:1.5", "shot:end2"
+      ]
+    },
+    {
+      "name": "overcast-tabs",
+      "app": "Overcast",
+      "home": "fresh",
+      "verified": true,
+      "_note": "Current/All segment and gear/search measured on build/091-real-apps/overcast.png",
+      "steps": [
+        "sleep:10", "shot:start",
+        {"repeat": 3, "steps": ["tap:858:1131", "sleep:1.5", "shot:current", "tap:1181:1131", "sleep:1.5", "shot:all"]},
+        "tap:117:86", "sleep:2.5", "shot:settings", "back", "sleep:2", "shot:back1",
+        "tap:1325:86", "sleep:2.5", "shot:search", "back", "sleep:2", "shot:back2",
+        "tap:240:575", "sleep:2.5", "shot:downloaded", "back", "sleep:2", "shot:end"
+      ]
+    },
+    {
+      "name": "spotify-welcome",
+      "app": "Spotify",
+      "home": "fresh",
+      "verified": false,
+      "_note": "fresh home only (no logged-in clone); launch/welcome screen, scroll, no taps on sign-in buttons or text fields",
+      "steps": [
+        "sleep:15", "shot:welcome", "sleep:5", "shot:welcome-20",
+        "swipe:720:1700:720:700:300", "sleep:2", "shot:scrolled",
+        "swipe:720:700:720:1700:300", "sleep:2", "shot:back-top",
+        "back", "sleep:2", "shot:end1", "sleep:1.5", "shot:end2"
+      ]
+    },
+    {
+      "name": "messenger-welcome",
+      "app": "Messenger",
+      "home": "fresh",
+      "verified": false,
+      "_note": "fresh home only (no logged-in clone); login screen must render and settle, nothing is typed",
+      "steps": [
+        "sleep:20", "shot:login", "sleep:5", "shot:login-25",
+        "swipe:720:1600:720:800:300", "sleep:2", "shot:scrolled",
+        "back", "sleep:2", "shot:end1", "sleep:1.5", "shot:end2", "sleep:1.5", "shot:end3"
+      ]
+    }
+  ]
+}

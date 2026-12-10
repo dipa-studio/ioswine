@@ -22,7 +22,7 @@
  *
  * Status: written but NOT compiled and NOT tested on device (no NDK in
  * this environment at authoring time). Enable only by setting
- * IOSWINE_USE_EGL=1 in CMakeLists.txt and verifying on the phone that
+ * IOSWINE_USE_EGL=1 in CMakeLists.txt and verifying on zeus that
  * (a) it links, (b) frames appear, (c) FPS/latency beat the lock path
  * measured with the test client. Until then the lock path is the only
  * supported one.

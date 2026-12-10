@@ -1,0 +1,10 @@
+--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-ios ]
+install-name: '/System/Library/PrivateFrameworks/Pasteboard.framework/Pasteboard'
+exports:
+  - targets: [ arm64-ios ]
+    objc-classes: [ PBItem, PBItemCollection, PBSaveResponse, PBServerConnection ]
+    symbols: [ _PBGeneralPasteboardName, _PBNewClientToServerXPCInterface, _PBNewDataProviderXPCInterface,
+               _PBNotAuthorizedError, _PBPasteboardNameNotAvailableError ]
+...

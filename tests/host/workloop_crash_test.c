@@ -1,5 +1,5 @@
 /*
- * workloop_crash_test.c - Workloop crash regression test.
+ * workloop_crash_test.c - ioswine 020 lane 03: workloop crash regression.
  *
  * The defect: kevent_get_next_ready() in libsystem_kernel/src/kevent.c
  * leaves *out_wlh stale when it returns 0. It sets *out_wlh = wlh right
@@ -15,7 +15,7 @@
  * consumer of a WORKLOOP-flagged wq entry, and it assumes nevents >= 1
  * (dispatch_assume is live in release builds and calls _dispatch_bug,
  * which is a brk / SIGILL trap; the inlined _dispatch_adopt_wlh also
- * traps on a lingering DISPATCH_WLH_ANON). The observed device crash was exactly that:
+ * traps on a lingering DISPATCH_WLH_ANON). The interactive device run showed:
  * SIGILL at __dispatch_workloop_worker_thread+272 after 36 frames.
  * If the trap did not fire first, the same defect livelocks the park
  * loop: the sync-waiter knote is never consumed, so every park-loop

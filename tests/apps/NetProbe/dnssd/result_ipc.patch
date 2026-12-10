@@ -1,0 +1,54 @@
+--- libsystem_kernel/src/ipc.c
++++ libsystem_kernel/src/ipc.c
+@@ -403,8 +403,11 @@
+     return k;
+ }
+
++#include "result_handoff.h"
++
+ static void kmsg_free(struct ipc_kmsg *kmsg) {
+     if (!kmsg) return;
++    if (kmsg == result_woot) result_drop_request();
+     if (kmsg->reply_port && kmsg->reply_port->gen == kmsg->reply_gen)
+         ipc_iokit_release_locked(kmsg->reply_port);
+     for (uint32_t off = sizeof(mach_msg_base_t); off < kmsg->iokit_desc_end;) {
+@@ -2442,6 +2445,7 @@
+     /* Validate destination rights in table */
+     struct ipc_entry *dest_e = NULL;
+     struct ipc_port *dest_p = NULL;
++    struct ipc_kmsg *pending_woot = NULL;
+     int dest_is_dead = (dest_name == 0 || dest_name == MACH_PORT_DEAD);
+
+     if (!dest_is_dead) {
+@@ -2453,7 +2457,8 @@
+         } else {
+             dest_p = dest_e->port;
+             if (!dest_p || (!dest_p->has_receive_right && dest_p->kobject_kind == PORT_KOBJECT_NONE)) {
+-                dest_is_dead = 1;
++                if (dest_p) pending_woot = result_pending_woot(dest_p, hdr, send_size);
++                dest_is_dead = pending_woot == NULL;
+             }
+         }
+     }
+@@ -3104,6 +3109,13 @@
+         }
+     }
+
++    if (pending_woot) {
++        result_woot = pending_woot;
++        result_request = kmsg;
++        ipc_print_str("[dnssd-result] inline request staged before w00t copyout\n");
++        return MACH_MSG_SUCCESS;
++    }
++
+     /* Enqueue to dest_p */
+     if (dest_p->queue_tail) {
+         dest_p->queue_tail->next = kmsg;
+@@ -3438,6 +3450,7 @@
+                 ipc_print_str("\n");
+             }
+
++            if (kmsg == result_woot) result_deliver_request((const mach_msg_base_t *)msg);
+             kmsg_free(kmsg);
+             return MACH_MSG_SUCCESS;
+         }

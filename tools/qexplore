@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # qexplore - automated UI exploration on the PC (qemu + hostpresent).
-# usage: tools/qexplore SEED SECONDS
-set -u
+# usage: [QEXPLORE_OUTDIR=build/qexplore/before] tools/qexplore SEED SECONDS
+# Existing SEED-N logs are kept. Use separate output directories for A/B runs
+# and QIDs to select separate qrun homes and live FIFO/socket names.
+set -eu
 
 SEED=${1:?usage: tools/qexplore SEED SECONDS}
 BUDGET=${2:?usage: tools/qexplore SEED SECONDS}
@@ -9,16 +11,19 @@ BUDGET=${2:?usage: tools/qexplore SEED SECONDS}
 SCRIPT=$(readlink -f "$0" 2>/dev/null || echo "$0")
 REPO=$(cd "$(dirname "$SCRIPT")/.." && pwd)
 QID=${QID:-$SEED}
-D=/data/local/tmp/ioswine
+if [[ ! $SEED =~ ^[0-9]+$ || ! $BUDGET =~ ^[0-9]+$ || ! $QID =~ ^[A-Za-z0-9._-]+$ ]]; then
+  echo 'qexplore: expected numeric SEED and SECONDS, and a filename-safe QID' >&2
+  exit 2
+fi
+BUDGET=$((10#$BUDGET))
+. "$REPO/tools/qsession.sh"
 CTL="$D/hostpresent-q${QID}.ctl"
 QLOG="$D/q-q${QID}.log"
-OUTDIR="$REPO/build/qexplore"
-TMPDIR_WORK="$REPO/build/tmp"
+OUTDIR=${QEXPLORE_OUTDIR:-"$REPO/build/qexplore"}
 
-mkdir -p "$OUTDIR" "$TMPDIR_WORK"
-rm -f "$OUTDIR/${SEED}-"*.log
+mkdir -p "$OUTDIR"
 
-RANDOM=$SEED
+RANDOM=$((10#$SEED))
 TABS=(144 437 720 995 1296)
 
 QR=""
@@ -27,11 +32,31 @@ QRUN_OUT=""
 CUR_LOG=""
 FINALIZED=1
 
+# Linux uptime is a monotonic boot clock, printed in centiseconds.
+read_clock() {
+  local up rest
+  read -r up rest < /proc/uptime
+  CLOCK_CS=$((10#${up/./}))
+  NOW=$((CLOCK_CS / 100))
+}
+
+# Record the guest log prefix visible at this watchdog poll. The report can
+# date frame and window traces in that prefix without another live log scan.
+sample_log() {
+  local bytes
+  bytes=$(stat -c %s "$QLOG" 2>/dev/null) || bytes=''
+  read_clock
+  if [[ -n $bytes ]] && (( NOW < DEADLINE )); then
+    printf '[qexplore-poll] bytes=%s elapsed_ms=%s\n' "$bytes" "$(((CLOCK_CS - RUN_START_CS) * 10))" >> "$ACT_TMP"
+  fi
+}
+
 count_frames() {
   local f="$1"
   local n=0
   [ -f "$f" ] || { echo 0; return; }
-  n=$(grep -acE '\[(snapshot|carender)\] frame ' "$f" 2>/dev/null || true)
+  # carender reports successful forwards; snapshot logs failed presents too.
+  n=$(grep -acE '\[carender\] frame [0-9]+([[:space:]]|$)|\[snapshot\] frame [0-9]+ [^][]*\brc=0([[:space:]]|$)' "$f" 2>/dev/null || true)
   echo "${n:-0}"
 }
 
@@ -41,33 +66,35 @@ finalize_run() {
   local reason="$1" rc="$2" elapsed="$3"
   local frames=0
   if [ -f "$QLOG" ]; then
-    cp "$QLOG" "$CUR_LOG"
-    frames=$(count_frames "$CUR_LOG")
+    cp "$QLOG" "$CUR_LOG.partial"
+    frames=$(count_frames "$CUR_LOG.partial")
   else
-    : > "$CUR_LOG"
+    : > "$CUR_LOG.partial"
   fi
-  if [ -f "$ACT_TMP" ] && [ -s "$ACT_TMP" ]; then
-    cat "$ACT_TMP" >> "$CUR_LOG"
-  fi
-  printf '[qexplore] seed=%s run=%s reason=%s rc=%s elapsed=%ss frames=%s\n' \
-    "$SEED" "$run" "$reason" "$rc" "$elapsed" "$frames" >> "$CUR_LOG"
-  rm -f "$ACT_TMP" "$QRUN_OUT"
+  # A guest killed mid-write need not end its last diagnostic with a newline.
+  printf '\n' >> "$CUR_LOG.partial"
+  cat "$ACT_TMP" >> "$CUR_LOG.partial"
+  printf '[qexplore] seed=%s run=%s reason=%s rc=%s elapsed=%ss frames=%s stall_phase=%s\n' \
+    "$SEED" "$run" "$reason" "$rc" "$elapsed" "$frames" "$stall_phase" >> "$CUR_LOG.partial"
+  mv "$CUR_LOG.partial" "$CUR_LOG"
+  rm -f "$ACT_TMP"
 }
 
 cleanup() {
+  trap '' INT TERM HUP
   if [ -n "$QR" ]; then
     kill "$QR" 2>/dev/null || true
     wait "$QR" 2>/dev/null || true
     QR=""
   fi
   if [ "$FINALIZED" -eq 0 ] && [ -n "$CUR_LOG" ]; then
-    local now=$(date +%s)
-    finalize_run "interrupted" "?" "$((now - RUN_START))"
+    read_clock
+    finalize_run "interrupted" "?" "$((NOW - RUN_START))"
   fi
 }
 trap cleanup EXIT
-trap 'cleanup; exit 130' INT
-trap 'cleanup; exit 143' TERM HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
 
 send_ctl() {
   local cmd="$1"
@@ -94,50 +121,64 @@ monkey_step() {
     cmd="swipe 700 2400 700 900 300"
     msg="[monkey] swipe-up"
   fi
-  send_ctl "$cmd" || return 1
-  printf '%s\n' "$msg" >> "$ACT_TMP"
-  return 0
+  if send_ctl "$cmd"; then
+    printf '%s\n' "$msg" >> "$ACT_TMP"
+  else
+    printf '[monkey-failed] %s\n' "$cmd" >> "$ACT_TMP"
+  fi
 }
 
-START=$(date +%s)
+read_clock
+START=$NOW
+DEADLINE=$((START + BUDGET))
 run=0
+runs_started=0
 RUN_START=$START
 
 while true; do
-  NOW=$(date +%s)
-  ELAPSED=$((NOW - START))
-  REMAIN=$((BUDGET - ELAPSED))
+  read_clock
+  REMAIN=$((DEADLINE - NOW))
   [ "$REMAIN" -lt 10 ] && break
 
-  run=$((run + 1))
-  CUR_LOG="$OUTDIR/${SEED}-${run}.log"
-  ACT_TMP="$TMPDIR_WORK/qexplore-${SEED}-${run}.actions"
-  QRUN_OUT="$TMPDIR_WORK/qexplore-${SEED}-${run}.qrun"
+  while :; do
+    run=$((run + 1))
+    CUR_LOG="$OUTDIR/${SEED}-${run}.log"
+    QRUN_OUT="$OUTDIR/${SEED}-${run}.qrun"
+    [[ -e $CUR_LOG || -e $QRUN_OUT ]] || break
+  done
+  runs_started=$((runs_started + 1))
+  defer_run_signals
+  ACT_TMP="$OUTDIR/.${SEED}-${run}.actions"
   : > "$ACT_TMP"
   : > "$QRUN_OUT"
   rm -f "$QLOG"
+  stall_phase=none
   FINALIZED=0
-  RUN_START=$(date +%s)
+  read_clock
+  RUN_START=$NOW
+  RUN_START_CS=$CLOCK_CS
 
-  QPRESENT=1 QCARENDER="${QCARENDER:-0}" QID="$QID" nice -n 10 "$REPO/tools/qrun" "$((REMAIN + 15))" > "$QRUN_OUT" 2>&1 &
+  QPRESENT=1 QCARENDER="${QCARENDER:-0}" QID="$QID" nice -n 10 "$REPO/tools/qrun" "$((REMAIN + 15))" "${QEXE:-Aidoku.app/Aidoku}" > "$QRUN_OUT" 2>&1 &
   QR=$!
+  handle_run_signals
 
   end_reason=""
   cur_frames=0
 
   # Wait for first frame (snapshot or carender) or boot stall / exit / budget.
   while kill -0 "$QR" 2>/dev/null; do
-    NOW=$(date +%s)
-    if [ $((NOW - START)) -ge "$BUDGET" ]; then
-      end_reason="budget"
-      break
-    fi
+    sample_log
     cur_frames=$(count_frames "$QLOG")
     if [ "$cur_frames" -ge 1 ]; then
       break
     fi
-    if [ $((NOW - RUN_START)) -ge 90 ]; then
+    if (( NOW >= RUN_START + 90 && RUN_START + 90 <= DEADLINE )); then
       end_reason="stall"
+      stall_phase=boot
+      break
+    fi
+    if (( NOW >= DEADLINE )); then
+      end_reason="budget"
       break
     fi
     sleep 1
@@ -146,42 +187,43 @@ while true; do
   # Drive UI with monkey actions every 1.5 s while checking for 30 s frame stalls.
   if [ -z "$end_reason" ] && [ "$cur_frames" -ge 1 ] && kill -0 "$QR" 2>/dev/null; then
     last_frame_count=$cur_frames
-    last_frame_ts=$(date +%s)
+    last_frame_ts=$NOW
     while kill -0 "$QR" 2>/dev/null; do
-      NOW=$(date +%s)
-      if [ $((NOW - START)) -ge "$BUDGET" ]; then
-        end_reason="budget"
-        break
-      fi
+      sample_log
       cur_frames=$(count_frames "$QLOG")
       if [ "$cur_frames" -gt "$last_frame_count" ]; then
         last_frame_count=$cur_frames
         last_frame_ts=$NOW
-      elif [ $((NOW - last_frame_ts)) -ge 30 ]; then
+      elif (( NOW >= last_frame_ts + 30 && last_frame_ts + 30 <= DEADLINE )); then
         end_reason="stall"
+        stall_phase=ui
         break
       fi
-      monkey_step || true
+      if (( NOW >= DEADLINE )); then
+        end_reason="budget"
+        break
+      fi
+      monkey_step
       sleep 1.5
     done
   fi
 
   if [ "$end_reason" = "stall" ]; then
-    # thread dump of this instance's guest (identified by its own socket env)
-    for qp in $(pidof qemu-aarch64-ios); do
-      if tr '\0' '\n' < /proc/$qp/environ 2>/dev/null | grep -qx "IOSWINE_SURFACE_SOCKET=ioswine-surface-q${QID}"; then
-        kill -QUIT "$qp" 2>/dev/null; sleep 4
-      fi
-    done
+    # Request a thread dump only from this launch's guest.
+    if read -r qp < "$D/qemu-q${QID}.pid" &&
+       grep -zFxq "IOSWINE_SURFACE_SOCKET=ioswine-surface-q${QID}" "/proc/$qp/environ" 2>/dev/null; then
+      kill -QUIT "$qp" 2>/dev/null && sleep 4
+    fi
   fi
   if [ -n "$end_reason" ] && kill -0 "$QR" 2>/dev/null; then
     kill "$QR" 2>/dev/null || true
   fi
-  wait "$QR" 2>/dev/null || true
+  wait_rc=0
+  wait "$QR" 2>/dev/null || wait_rc=$?
   QR=""
 
-  RUN_END=$(date +%s)
-  RUN_ELAPSED=$((RUN_END - RUN_START))
+  read_clock
+  RUN_ELAPSED=$((NOW - RUN_START))
   rc="?"
   if [ -f "$QRUN_OUT" ]; then
     rc_line=$(grep -m1 '^rc=' "$QRUN_OUT" 2>/dev/null || true)
@@ -190,9 +232,17 @@ while true; do
       rc=${rc%% *}
     fi
   fi
-  [ -z "$end_reason" ] && end_reason="exit"
+  if [[ -z $end_reason || ( $end_reason == budget && $rc != '?' ) ]]; then
+    # A normal qrun rc= footer means the guest already exited, even if our
+    # budget expired while qrun was still printing its diagnostics.
+    end_reason="exit"
+    # qrun can fail during setup, before it emits the guest's rc= line.
+    [ "$rc" != '?' ] || rc=$wait_rc
+  fi
 
+  defer_run_signals
   finalize_run "$end_reason" "$rc" "$RUN_ELAPSED"
+  handle_run_signals
 
   frames=$(count_frames "$CUR_LOG")
   echo "=== run $SEED-$run reason=$end_reason rc=$rc elapsed=${RUN_ELAPSED}s frames=$frames"
@@ -202,4 +252,4 @@ while true; do
   [ "$end_reason" = "budget" ] && break
 done
 
-echo "=== qexplore done seed=$SEED runs=$run"
+echo "=== qexplore done seed=$SEED runs=$runs_started logs=$OUTDIR"

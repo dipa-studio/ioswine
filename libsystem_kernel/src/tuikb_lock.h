@@ -1,16 +1,11 @@
 /* tuikb_lock.h - serialize TUIKBGraphSerialization's decoded-object
- * cache.
+ * cache (task 067 lane 05-dict).
  *
  * The cache is the _deserializationCache NSMutableDictionary, ivar +80
  * of TUIKBGraphSerialization (TextInputUI, 23G90). Its only accessor,
  * -[TUIKBGraphSerialization objectForOffset:], has no lock anywhere
  * in it (and the class has no lock ivar): lookup, decode and store
- * are all unguarded. Two threads decoding the same keyboard layout
- * graph at once race on the dictionary, which is the
- * ___NSMUTABLEDICTIONARY_CONCURRENT_MODIFICATION_DETECTED__ crash
- * and, once the dictionary storage is corrupted, the downstream
- * -[__NSArrayM insertObject:atIndex:] and objectForKey: faults
- *
+ * are all unguarded. The guard serializes decodes across threads.
  *
  * This module swizzles -[TUIKBGraphSerialization objectForOffset:]
  * to a wrapper that takes a recursive lock around the original IMP.
@@ -32,11 +27,10 @@
 #include <stdint.h>
 #include <stddef.h>
 
-/* Install the objectForOffset: wrapper. Returns 0 when the hooks
- * are installed (or were already installed), -1 when they are
- * disabled (IOSWINE_NO_TUIKB_LOCK=1), when the class or a runtime
- * symbol is missing, or when the method cannot be found. Safe to
- * call more than once; the second call is a no-op. */
+/* Install the objectForOffset: wrapper. Returns 0 once installed, -1
+ * when disabled (IOSWINE_NO_TUIKB_LOCK=1), unavailable or another
+ * install is in progress. Concurrent and reentrant retries never wait
+ * for the installer. A later call can retry an unavailable class. */
 int tuikb_lock_install_hooks(void);
 
 /* Statistics for the device log / host test. */
@@ -70,7 +64,7 @@ typedef struct {
     long (*futex_wake_fn)(volatile int *addr, int count);
 } tuikb_ops_t;
 
-/* Host test only: install the ops table and reset all state. */
+/* Host test only: install the ops table and reset all state while quiescent. */
 void tuikb_lock_test_configure(const tuikb_ops_t *ops);
 void tuikb_lock_test_reset(void);
 /* Host test only: the currently installed IMP for objectForOffset:

@@ -1,4 +1,5 @@
-/* lsd_test.c: host test for the fake LaunchServices daemon.
+/* lsd_test.c: host test for the fake LaunchServices daemon
+ * (task 009, S4 lane).
  *
  * What it covers:
  *   1. lsd_init(): the three services register (xpc, mapdb,
@@ -39,6 +40,11 @@
  *      client messages must never crash, never hang, and always get
  *      a parseable reply or no reply for a one-way message.
  *
+ * Before registration a binary Info.plist from a second app and an XML
+ * Aidoku fixture exercise the same executable_path handoff as startup.
+ * Unknown IDs, schemes, invalid plists and executable mismatches must
+ * never select a previously loaded app.
+ *
  * How the service is driven on host: there is no real ipc.c here,
  * so this file stubs the ipc_* symbols the .c files reference
  * (found with `nm -u` on the compiled objects: g_ipc_trace,
@@ -51,7 +57,11 @@
  * with msgh_id 0x20000000 in the same buffer. Any other msgh_id
  * returns MACH_SEND_INVALID_DEST.
  *
- * The test links src/container.c and src/csops.c. The csops
+ * container.h / csops.h are the REAL S5/S6 headers in src/ now.
+ * The test links the real src/container.c (S5, complete) and the
+ * real src/csops.c (S6, complete since 2026-11-12; the earlier
+ * TEST STUB block for csops_parse / csops_entitlements_plist /
+ * csops_has_entitlement was deleted at integration). The csops
  * fixture is a hand-built superblob (build_cd / build_blob /
  * build_superblob below, same pattern as csops_test.c): slot 0 is
  * a CodeDirectory version 0x20500, ident "app.aidoku.Aidoku",
@@ -65,7 +75,7 @@
  * same placeholders the service uses. The fixture values below are
  * TEST_* defines, not wire strings.
  *
- * Build (run from the daemons directory). The target linux.h
+ * Build (run from ~/workspace/ioswine/daemons). The target linux.h
  * is aarch64-only, so the build needs the host shim first on the
  * -I path (tests/host/host-shim/linux.h); it translates the
  * aarch64 syscall numbers the target code uses to host libc calls.
@@ -93,6 +103,8 @@
 #include <stdint.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <stdarg.h>
+#include <sys/stat.h>
 #include "xpcwire.h"
 #include "bsxpc.h"
 #include "svchost.h"
@@ -113,7 +125,7 @@
 #define TEST_BUNDLE_UUID "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"
 #define TEST_DATA_HOME "/private/var/mobile/Containers/Data/Application/" TEST_DATA_UUID
 #define TEST_BUNDLE_ROOT "/private/var/containers/Bundle/Application/" TEST_BUNDLE_UUID
-#define TEST_BUNDLE_URL "file:///private/var/containers/Bundle/Application/" TEST_BUNDLE_UUID "/Aidoku.app/"
+#define TEST_BUNDLE_URL "file://" TEST_BUNDLE_ROOT "/Aidoku.app/"
 #define TEST_BUNDLE_CONTAINER_URL "file:///private/var/containers/Bundle/Application/" TEST_BUNDLE_UUID "/"
 #define TEST_DATA_CONTAINER_URL "file:///private/var/mobile/Containers/Data/Application/" TEST_DATA_UUID "/"
 #define TEST_TEAM_ID "TEAMID1234"
@@ -138,6 +150,24 @@ uint32_t _getuid(void) {
 
 const char *lsk_getenv(const char *name) {
     return getenv(name);
+}
+
+/* Map the open host fixture directory into the simulated install root,
+ * independent of the length or encoding of the checkout's path. */
+int _fcntl(int fd, int cmd, ...) {
+    if (cmd != 50) return -1;
+    va_list args;
+    va_start(args, cmd);
+    char *out = va_arg(args, char *);
+    va_end(args);
+    char link[64], path[4096];
+    snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(link, path, sizeof(path));
+    if (n < 0 || (size_t)n >= sizeof(path)) return -1;
+    path[n] = 0;
+    const char *last = strrchr(path, '/');
+    if (!last) return -1;
+    return snprintf(out, CONTAINER_MAX_PATH, "%s%s", TEST_BUNDLE_ROOT, last) < CONTAINER_MAX_PATH ? 0 : -1;
 }
 
 mach_port_name_t ipc_task_self(void) {
@@ -607,8 +637,8 @@ static int build_array_root(uint8_t *body, uint32_t cap,
 
 /* Synthetic NSXPC-shaped dict (NOT a real capture): an archiver
  * dict with no operation key, carrying the bundle id string inside
- * an objects array. include_bundle 0 leaves the bundle id out. */
-static int build_archiver(uint8_t *body, uint32_t cap, int include_bundle,
+ * an objects array. NULL leaves the bundle id out. */
+static int build_archiver(uint8_t *body, uint32_t cap, const char *bundle_id,
                           uint32_t *out_len) {
     xw_builder b;
     int r = xw_builder_init(&b, body, cap);
@@ -616,8 +646,8 @@ static int build_archiver(uint8_t *body, uint32_t cap, int include_bundle,
     if (r == XW_OK) r = xw_dict_add_string(&b, "$archiver", "NSKeyedArchiver");
     if (r == XW_OK) r = xw_dict_add_array_begin(&b, "$objects");
     if (r == XW_OK) r = xw_add_string(&b, "$null");
-    if (r == XW_OK && include_bundle)
-        r = xw_add_string(&b, LSD_APP_BUNDLE_ID);
+    if (r == XW_OK && bundle_id)
+        r = xw_add_string(&b, bundle_id);
     if (r == XW_OK) r = xw_add_string(&b, "someSelector:");
     if (r == XW_OK) r = xw_array_end(&b);
     if (r == XW_OK) r = xw_dict_add_dict_begin(&b, "$top");
@@ -773,8 +803,8 @@ static uint32_t g_largest_record_reply = 0;
 static uint32_t g_largest_noent_reply = 0;
 
 /* Check one own-bundle record reply in full. Expects the reply
- * already parsed into rd; verifies every field that the fixture
- * can pin down. */
+ * already parsed into rd; verifies every field of section 4.2 of
+ * the research doc that the fixture can pin down. */
 static void check_record_reply(xw_reader *rd, int with_entitlements) {
     const char *s = NULL;
     xw_value v, arr, item;
@@ -797,9 +827,9 @@ static void check_record_reply(xw_reader *rd, int with_entitlements) {
     CHECK_RC(find_str_r(rd, LSD_REC_LOCALIZED_NAME, &s));
     CHECK(s != NULL && strcmp(s, LSD_APP_NAME) == 0);
     CHECK_RC(find_str_r(rd, LSD_REC_CF_BUNDLE_SHORT_VERSION, &s));
-    CHECK(s != NULL && strcmp(s, LSD_APP_SHORT_VERSION) == 0);
+    CHECK(s != NULL && strcmp(s, "0.9") == 0);
     CHECK_RC(find_str_r(rd, LSD_REC_CF_BUNDLE_VERSION, &s));
-    CHECK(s != NULL && strcmp(s, LSD_APP_VERSION) == 0);
+    CHECK(s != NULL && strcmp(s, "4") == 0);
     /* Bool flags live at the root; read them via a root value. */
     {
         xw_value root;
@@ -1230,7 +1260,7 @@ static void scen_8_nsxpc(void) {
     const char *s = NULL;
     SCEN_BEGIN(8, "NSXPC placeholder (synthetic)");
     /* Archiver dict carrying the bundle id: answers the record. */
-    CHECK_RC(build_archiver(body, sizeof(body), 1, &body_len));
+    CHECK_RC(build_archiver(body, sizeof(body), LSD_APP_BUNDLE_ID, &body_len));
     ret = deliver(lsd_process_msg, g_xpc_port, TEST_REPLY_PORT,
                   body, body_len, reply, sizeof(reply), &reply_size);
     CHECK(ret == 1);
@@ -1240,7 +1270,7 @@ static void scen_8_nsxpc(void) {
     CHECK_RC(find_str_r(&rd, LSD_KEY_BUNDLE_ID, &s));
     CHECK(s != NULL && strcmp(s, LSD_APP_BUNDLE_ID) == 0);
     /* Archiver dict without the bundle id: error 1. */
-    CHECK_RC(build_archiver(body, sizeof(body), 0, &body_len));
+    CHECK_RC(build_archiver(body, sizeof(body), NULL, &body_len));
     ret = deliver(lsd_process_msg, g_xpc_port, TEST_REPLY_PORT,
                   body, body_len, reply, sizeof(reply), &reply_size);
     CHECK(ret == 1);
@@ -1305,7 +1335,7 @@ static int tst_file_contains(const char *path, const char *needle) {
 }
 
 static void scen_10_trace(void) {
-    const char *log_path = "/tmp/lsd_trace.log";
+    const char *log_path = "lsd_trace.log";
     uint8_t body[1024];
     uint8_t reply[2048];
     uint32_t body_len = 0, reply_size = 0;
@@ -1346,6 +1376,7 @@ static void scen_10_trace(void) {
     CHECK(ret == 1);
     size_after = tst_file_size(log_path);
     CHECK(size_after == size_before);
+    CHECK(unlink(log_path) == 0);
     bsxpc_set_trace(-1);
     SCEN_END(10);
 }
@@ -1499,9 +1530,246 @@ static void scen_13_csops_additive(void) {
 /* main.                                                               */
 /* ------------------------------------------------------------------ */
 
+static int write_fixture(const char *path, const void *bytes, size_t len) {
+    FILE *f = fopen(path, "wb");
+    if (!f) return -1;
+    int ok = fwrite(bytes, 1, len, f) == len;
+    return fclose(f) == 0 && ok ? 0 : -1;
+}
+
+/* Exercise the startup handoff and normal request handler before the
+ * ports are published. The second bundle has a renamed directory and
+ * executable, neither of which can be used to guess the bundle ID. */
+static void check_startup_query(const uint8_t *body, uint32_t len, int expected,
+                                const char *expected_id, int is_list) {
+    uint8_t reply_buf[SVCHOST_MAX_REPLY_BODY];
+    xw_reader request = {0}, rd = {0};
+    xw_builder reply;
+    CHECK_RC(xw_reader_init(&request, body, len, NULL, 0));
+    CHECK_RC(xw_builder_init(&reply, reply_buf, sizeof(reply_buf)));
+    int rc = lsd_svchost_handler(&request, &reply, NULL);
+    CHECK(rc == expected);
+    if (rc || expected) return;
+    CHECK_RC(xw_reader_init(&rd, reply_buf, xw_builder_len(&reply), NULL, 0));
+    xw_value record;
+    if (is_list) {
+        xw_value arr;
+        uint32_t n = 0;
+        CHECK_RC(find_array_r(&rd, LSD_KEY_RECORDS, &arr));
+        CHECK_RC(xw_array_len_v(&arr, &n));
+        CHECK(n == (expected_id ? 1u : 0u));
+        if (!expected_id || n != 1) return;
+        CHECK_RC(xw_array_at_v(&arr, 0, &record));
+    } else {
+        CHECK_RC(xw_reader_root(&rd, &record));
+    }
+    const char *value = NULL;
+    CHECK_RC(find_str(&record, LSD_KEY_BUNDLE_ID, &value));
+    CHECK(value && !strcmp(value, expected_id));
+    CHECK_RC(find_str(&record, LSD_REC_BUNDLE_URL, &value));
+    CHECK(value && !strcmp(value, "file://" TEST_BUNDLE_ROOT "/Other%20App.app/"));
+    CHECK_RC(find_str(&record, LSD_REC_LOCALIZED_NAME, &value));
+    CHECK(value && !strcmp(value, "Reader"));
+    xw_value missing;
+    CHECK(xw_dict_find_v(&record, LSD_REC_DATA_CONTAINER_URL, &missing) == XW_ERR_NOT_FOUND);
+    CHECK(xw_dict_find_v(&record, LSD_REC_BUNDLE_CONTAINER_URL, &missing) == XW_ERR_NOT_FOUND);
+    CHECK(xw_dict_find_v(&record, LSD_REC_CF_BUNDLE_VERSION, &missing) == XW_ERR_NOT_FOUND);
+}
+
+static void test_profile_startup(void) {
+    const char *const other[] = { "other=value", "executable_path=Other App.app/launch", NULL };
+    const char *const wrong_exe[] = { "executable_path=Other App.app/Aidoku", NULL };
+    const char *const aidoku[] = { "executable_path=Aidoku.app/Aidoku", NULL };
+    const char *id = "org.example.reader";
+    uint8_t body[512], bytes[2048], arena_bytes[4096];
+    uint32_t len = 0;
+    SCEN_BEGIN(14, "main bundle identity: binary and XML profiles, schemes and failed loads");
+    bp_arena arena;
+    bp_arena_init(&arena, arena_bytes, sizeof(arena_bytes));
+    bp_value *info = bp_new(&arena, BP_DICT);
+    bp_value *types = bp_new(&arena, BP_ARRAY);
+    bp_value *type = bp_new(&arena, BP_DICT);
+    bp_value *schemes = bp_new(&arena, BP_ARRAY);
+    CHECK_RC(bp_dict_set(&arena, info, "CFBundleIdentifier", bp_new_string(&arena, id)));
+    CHECK_RC(bp_dict_set(&arena, info, "CFBundleExecutable", bp_new_string(&arena, "launch")));
+    CHECK_RC(bp_dict_set(&arena, info, "CFBundleName", bp_new_string(&arena, "Reader")));
+    CHECK_RC(bp_array_append(&arena, schemes, bp_new_string(&arena, "reader")));
+    CHECK_RC(bp_array_append(&arena, schemes, bp_new_string(&arena, "reader-auth")));
+    CHECK_RC(bp_dict_set(&arena, type, LSD_REC_URL_SCHEMES, schemes));
+    CHECK_RC(bp_array_append(&arena, types, type));
+    CHECK_RC(bp_dict_set(&arena, info, LSD_REC_URL_TYPES, types));
+    CHECK_RC(bp_write(info, bytes, sizeof(bytes), &len));
+    CHECK(mkdir("Other App.app", 0700) == 0);
+    CHECK(write_fixture("Other App.app/Info.plist", bytes, len) == 0);
+    CHECK(setenv(CONTAINER_ENV_FIXED_HOME, "/data/local/tmp/ioswine/home/aidoku", 1) == 0);
+    lsd_load_main_bundle(other);
+    /* A group identifier is not an alias for the owning application's record. */
+    CHECK_RC(build_op_bundle(body, sizeof(body), LSD_OP_RECORD, "group.org.example.reader", &len));
+    check_startup_query(body, len, SVCHOST_ERR_UNKNOWN_MESSAGE, NULL, 0);
+    CHECK_RC(build_op_bundle(body, sizeof(body), LSD_OP_RECORD, id, &len));
+    check_startup_query(body, len, 0, id, 0);
+    CHECK_RC(build_op_only(body, sizeof(body), LSD_OP_ALL_APPLICATIONS, &len));
+    check_startup_query(body, len, 0, id, 1);
+    CHECK_RC(build_op_bundle(body, sizeof(body), LSD_OP_RECORD, LSD_APP_BUNDLE_ID, &len));
+    check_startup_query(body, len, SVCHOST_ERR_UNKNOWN_MESSAGE, NULL, 0);
+    CHECK_RC(build_op_url(body, sizeof(body), LSD_OP_HANDLER_FOR_SCHEME, "READER-AUTH://return", &len));
+    check_startup_query(body, len, 0, id, 0);
+    CHECK_RC(build_op_url(body, sizeof(body), LSD_OP_HANDLER_FOR_SCHEME, "aidoku://open", &len));
+    check_startup_query(body, len, LSD_ERR_NO_HANDLER, NULL, 0);
+    /* canOpenURL: own schemes only, case-insensitive, with or without ':'. */
+    CHECK(lsd_main_bundle_handles_url("Reader://x") && lsd_main_bundle_handles_url("reader-auth"));
+    CHECK(!lsd_main_bundle_handles_url("readerx://") && !lsd_main_bundle_handles_url("aidoku:") &&
+          !lsd_main_bundle_handles_url("https://example.org") && !lsd_main_bundle_handles_url(NULL));
+    CHECK_RC(build_archiver(body, sizeof(body), "org.example.reader.plus", &len));
+    check_startup_query(body, len, SVCHOST_ERR_UNKNOWN_MESSAGE, NULL, 0);
+    CHECK_RC(build_archiver(body, sizeof(body), "com.org.example.reader", &len));
+    check_startup_query(body, len, SVCHOST_ERR_UNKNOWN_MESSAGE, NULL, 0);
+    CHECK_RC(build_archiver(body, sizeof(body), id, &len));
+    check_startup_query(body, len, 0, id, 0);
+    CHECK_RC(build_archiver(body, sizeof(body), LSD_APP_BUNDLE_ID, &len));
+    check_startup_query(body, len, SVCHOST_ERR_UNKNOWN_MESSAGE, NULL, 0);
+    lsd_load_main_bundle(wrong_exe);
+    CHECK(!lsd_main_bundle_handles_url("reader://"));
+    CHECK_RC(build_op_only(body, sizeof(body), LSD_OP_ALL_APPLICATIONS, &len));
+    check_startup_query(body, len, 0, NULL, 1);
+    CHECK(write_fixture("Other App.app/Info.plist", "broken", 6) == 0);
+    lsd_load_main_bundle(other);
+    check_startup_query(body, len, 0, NULL, 1);
+    CHECK(unlink("Other App.app/Info.plist") == 0);
+    CHECK(rmdir("Other App.app") == 0);
+    CHECK(unsetenv(CONTAINER_ENV_FIXED_HOME) == 0);
+
+    static const char plist[] =
+        "<plist><dict><key>CFBundleIdentifier</key><string>app.aidoku.Aidoku</string>"
+        "<key>CFBundleExecutable</key><string>Aidoku</string>"
+        "<key>CFBundleDisplayName</key><string>Aidoku</string>"
+        "<key>CFBundleShortVersionString</key><string>0.9</string>"
+        "<key>CFBundleVersion</key><string>4</string>"
+        "<key>CFBundleURLTypes</key><array><dict><key>CFBundleURLName</key><string>Aidoku</string>"
+        "<key>CFBundleURLSchemes</key><array><string>aidoku</string></array></dict></array></dict></plist>";
+    CHECK(mkdir("Aidoku.app", 0700) == 0);
+    CHECK(write_fixture("Aidoku.app/Info.plist", plist, sizeof(plist) - 1) == 0);
+    lsd_load_main_bundle(aidoku);
+    CHECK(unlink("Aidoku.app/Info.plist") == 0);
+    CHECK(rmdir("Aidoku.app") == 0);
+    SCEN_END(14);
+}
+
+static void tst_put_le32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
+}
+
+static void tst_put_be32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v;
+}
+
+/* Thin arm64 Mach-O whose LC_CODE_SIGNATURE SuperBlob carries slot 5
+ * (XML) and slot 7 (DER) entitlements, optionally wrapped in a fat header. */
+static size_t tst_build_signed_macho(uint8_t *out, int fat, const char *xml, size_t xml_len,
+                                     const uint8_t *der, size_t der_len) {
+    size_t base = fat ? 4096u : 0u;
+    uint8_t *m = out + base;
+    memset(out, 0, base + 64u);
+    tst_put_le32(m, 0xfeedfacfu);
+    tst_put_le32(m + 4, 0x0100000cu);
+    tst_put_le32(m + 12, 2u);
+    tst_put_le32(m + 16, 1u);
+    tst_put_le32(m + 20, 16u);
+    tst_put_le32(m + 32, 0x1du);
+    tst_put_le32(m + 36, 16u);
+    uint8_t *sb = m + 64;
+    uint32_t xml_off = 12u + 2u * 8u;
+    uint32_t xml_blen = 8u + (uint32_t)xml_len;
+    uint32_t der_off = xml_off + xml_blen;
+    uint32_t der_blen = 8u + (uint32_t)der_len;
+    uint32_t sb_len = der_off + der_blen;
+    tst_put_be32(sb, CS_MAGIC_SUPERBLOB);
+    tst_put_be32(sb + 4, sb_len);
+    tst_put_be32(sb + 8, 2u);
+    tst_put_be32(sb + 12, CS_SLOT_ENTITLEMENTS);
+    tst_put_be32(sb + 16, xml_off);
+    tst_put_be32(sb + 20, CS_SLOT_DER_ENTITLEMENTS);
+    tst_put_be32(sb + 24, der_off);
+    tst_put_be32(sb + xml_off, CS_MAGIC_ENTITLEMENTS);
+    tst_put_be32(sb + xml_off + 4, xml_blen);
+    memcpy(sb + xml_off + 8, xml, xml_len);
+    tst_put_be32(sb + der_off, CS_MAGIC_DER_ENTITLEMENTS);
+    tst_put_be32(sb + der_off + 4, der_blen);
+    memcpy(sb + der_off + 8, der, der_len);
+    tst_put_le32(m + 40, 64u);
+    tst_put_le32(m + 44, sb_len);
+    size_t slice_len = 64u + sb_len;
+    if (fat) {
+        tst_put_be32(out, 0xcafebabeu);
+        tst_put_be32(out + 4, 1u);
+        tst_put_be32(out + 8, 0x0100000cu);
+        tst_put_be32(out + 16, 4096u);
+        tst_put_be32(out + 20, (uint32_t)slice_len);
+        tst_put_be32(out + 24, 14u);
+    }
+    return base + slice_len;
+}
+
+/* The SecTaskLoadEntitlements protocol (23G90 0x188eccb84): CS_OPS_STATUS,
+ * then an 8-byte DER probe that must fail with ERANGE, then the full read. */
+static void tst_self_entitlements(int fat) {
+    static const char xml[] =
+        "<plist><dict><key>application-identifier</key><string>C67CF9S4VU.ph.telegra.Telegraph</string>"
+        "<key>com.apple.developer.icloud-container-identifiers</key>"
+        "<array><string>iCloud.ph.telegra.Telegraph</string></array></dict></plist>";
+    static const uint8_t der[] = { 0x70, 0x03, 0x02, 0x01, 0x01 };
+    static uint8_t file[8192];
+    const char *const apple[] = { "executable_path=Tg.app/Telegram", NULL };
+    size_t len = tst_build_signed_macho(file, fat, xml, sizeof(xml) - 1, der, sizeof(der));
+    CHECK(mkdir("Tg.app", 0700) == 0);
+    CHECK(write_fixture("Tg.app/Telegram", file, (uint32_t)len) == 0);
+    lsd_load_main_bundle(apple);
+    int pid = getpid(), err = -1;
+    uint32_t token[8] = { 0, 0, 0, 0, 0, (uint32_t)pid, 0, 1 };
+    uint32_t status = 0;
+    CHECK(lsd_csops_self(pid, CS_OPS_STATUS, &status, sizeof(status), token, &err) == 1);
+    CHECK(err == 0 && (status & 1u));
+    uint8_t hdr[8], buf[1024];
+    err = -1;
+    CHECK(lsd_csops_self(pid, CS_OPS_DER_ENTITLEMENTS_BLOB, hdr, sizeof(hdr), token, &err) == 1);
+    CHECK(err == 34);
+    uint32_t blen = ((uint32_t)hdr[4] << 24) | ((uint32_t)hdr[5] << 16) | ((uint32_t)hdr[6] << 8) | hdr[7];
+    CHECK(blen == 8u + sizeof(der));
+    err = -1;
+    CHECK(lsd_csops_self(pid, CS_OPS_DER_ENTITLEMENTS_BLOB, buf, blen, token, &err) == 1);
+    CHECK(err == 0 && memcmp(buf + 8, der, sizeof(der)) == 0);
+    err = -1;
+    CHECK(lsd_csops_self(0, CS_OPS_ENTITLEMENTS_BLOB, hdr, sizeof(hdr), NULL, &err) == 1);
+    CHECK(err == 34);
+    blen = ((uint32_t)hdr[4] << 24) | ((uint32_t)hdr[5] << 16) | ((uint32_t)hdr[6] << 8) | hdr[7];
+    CHECK(blen == 8u + sizeof(xml) - 1);
+    err = -1;
+    CHECK(lsd_csops_self(0, CS_OPS_ENTITLEMENTS_BLOB, buf, sizeof(buf), NULL, &err) == 1);
+    CHECK(err == 0 && memcmp(buf + 8, xml, sizeof(xml) - 1) == 0);
+    CHECK(lsd_csops_self(pid + 1, CS_OPS_ENTITLEMENTS_BLOB, buf, sizeof(buf), NULL, &err) == 0);
+    token[5] = (uint32_t)pid + 1;
+    CHECK(lsd_csops_self(pid, CS_OPS_ENTITLEMENTS_BLOB, buf, sizeof(buf), token, &err) == 0);
+    CHECK(write_fixture("Tg.app/Telegram", "unsigned", 8) == 0);
+    lsd_load_main_bundle(apple);
+    CHECK(lsd_csops_self(pid, CS_OPS_ENTITLEMENTS_BLOB, buf, sizeof(buf), NULL, &err) == 0);
+    CHECK(unlink("Tg.app/Telegram") == 0);
+    CHECK(rmdir("Tg.app") == 0);
+}
+
+static void test_self_entitlements(void) {
+    SCEN_BEGIN(15, "self csops: real Mach-O SuperBlob slot 5 XML + slot 7 DER with ERANGE probe");
+    tst_self_entitlements(0);
+    tst_self_entitlements(1);
+    SCEN_END(15);
+}
+
 int main(void) {
     int rc = 0;
     printf("lsd_test: fake LaunchServices host test\n");
+    char work[] = "lsd_test.XXXXXX";
+    if (!mkdtemp(work) || chdir(work) != 0) return 1;
+    test_self_entitlements();
+    test_profile_startup();
     /* Container fixture: two different deterministic UUIDs. */
     rc = container_set_home(TEST_DATA_HOME);
     CHECK(rc == 0);
@@ -1517,7 +1785,10 @@ int main(void) {
     CHECK(g_tst_csops.code_directory != NULL);
     CHECK(g_tst_csops.code_directory_len == g_tst_cd_len);
     lsd_set_csops_info(&g_tst_csops);
+    CHECK(lsd_main_bundle_id() == NULL);
     scen_1_init();
+    const char *bundle_id = lsd_main_bundle_id();
+    CHECK(bundle_id != NULL && strcmp(bundle_id, "app.aidoku.Aidoku") == 0);
     scen_2_record_direct();
     scen_3_record_svchost();
     scen_4_unknown_bundle();
@@ -1530,6 +1801,8 @@ int main(void) {
     scen_11_reply_size();
     scen_12_fuzz();
     scen_13_csops_additive();
+    CHECK(chdir("..") == 0);
+    CHECK(rmdir(work) == 0);
     printf("TOTAL: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures ? 1 : 0;
 }

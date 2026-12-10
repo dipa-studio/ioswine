@@ -1,15 +1,16 @@
 /*
- * mg.c: MobileGestalt service for ioswine.
+ * mg.c: MobileGestalt service for ioswine (task 009, S3 lane).
  *
- * Owns the two answer mechanisms: the on-disk cache file (primary)
- * and the MobileGestaltHelper XPC service (fallback). The static
- * answer table below is the single source of truth for both:
- * mg_build_cache serialises it into the bplist00 cache file,
- * mg_svchost_handler answers XPC questions from it.
+ * Owns two MobileGestalt answer mechanisms:
+ * the on-disk cache file (primary) and the MobileGestaltHelper XPC
+ * service (fallback). The static answer table below is the single
+ * source of truth for both: mg_build_cache serialises it into the
+ * bplist00 cache file, mg_svchost_handler answers XPC questions
+ * from it.
  *
  * Target device for every value: iPhone17,3 (iPhone 16), iOS 26.6.2,
- * build 23G90. Main-screen answers match the BKS fake (1440x3200 @
- * 4.0), not the iPhone panel. Protected questions are denied, never
+ * build 23G90. Main-screen answers match the BKS fake
+ * (screen_geometry.h: 393x852 pt at the IOSWINE_SCREEN scale). Protected questions are denied, never
  * fabricated. CacheData is a zero-filled opaque blob. See mg_names.h
  * for the [src]/[guess] tags on every value.
  *
@@ -24,7 +25,9 @@
 #include "bplist.h"
 #include "bsxpc.h"
 #include "container.h"
+#include "linux.h"
 #include "nsxpc.h"
+#include "screen_geometry.h"
 
 /* ------------------------------------------------------------------ */
 /* Local helpers (freestanding).                                       */
@@ -71,10 +74,10 @@ static int mg_path_append(char *out, size_t cap, const char *rel) {
 
 /* mkdir -p for the directory part of path: create every directory
  * level up to (not including) the last component, ignoring errors
- * (EEXIST when a level already exists). The cache write must not
- * depend on prior directory creation: on a fresh temp home (host
- * test) or a fresh fake filesystem, no level above the file may
- * exist yet. */
+ * (EEXIST when a level already exists). The container lane owns
+ * creating the group container on the device, but the cache write
+ * must not depend on it: on a fresh temp home (host test) or a
+ * fresh fake filesystem, no level above the file may exist yet. */
 static void mg_mkdir_p(const char *path) {
     char tmp[MG_CACHE_PATH_CAP];
     size_t n = mg_strlen(path);
@@ -94,25 +97,113 @@ static void mg_mkdir_p(const char *path) {
 /* Static answer data.                                                 */
 /* ------------------------------------------------------------------ */
 
+/* Dynamic screen geometry buffers, populated from IOSWINE_SCREEN
+ * (default 1179x2556 @ 3.0, matching BKS/FrontBoard). */
+static uint8_t mg_static_info_buf[24];
+static uint8_t mg_canvas_sizes_buf[16];
+
+static void mg_wr32_le(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xffu);
+    p[1] = (uint8_t)((v >> 8) & 0xffu);
+    p[2] = (uint8_t)((v >> 16) & 0xffu);
+    p[3] = (uint8_t)((v >> 24) & 0xffu);
+}
+
+static void mg_active_screen(int64_t *w_out, int64_t *h_out,
+                             double *scale_out, int64_t *pitch_out) {
+    screen_geometry_t g = screen_geometry(lsk_getenv("IOSWINE_SCREEN"));
+    int64_t w = (int64_t)g.width_px;
+    int64_t h = (int64_t)g.height_px;
+    double scale = g.scale;
+    int64_t pitch;
+    if (w == 1440 && h == 3200) pitch = 521;
+    else if (w == 1179 && h == 2556) pitch = 460;
+    else if (w == 1080 && h == 2400) pitch = 391;
+    else if (scale >= 3.5) pitch = 521;
+    else if (scale >= 2.5) pitch = 460;
+    else pitch = 326;
+    if (w_out) *w_out = w;
+    if (h_out) *h_out = h;
+    if (scale_out) *scale_out = scale;
+    if (pitch_out) *pitch_out = pitch;
+}
+
+static const uint8_t *mg_current_static_info(void) {
+    int64_t w = 0, h = 0, pitch = 0;
+    double scale = 0.0;
+    float fscale, forient = 0.0f;
+    mg_active_screen(&w, &h, &scale, &pitch);
+    fscale = (float)scale;
+    mg_wr32_le(mg_static_info_buf + 0, (uint32_t)w);
+    mg_wr32_le(mg_static_info_buf + 4, (uint32_t)h);
+    mg_wr32_le(mg_static_info_buf + 8, (uint32_t)pitch);
+    mg_memcpy(mg_static_info_buf + 12, &fscale, 4);
+    mg_memcpy(mg_static_info_buf + 16, &forient, 4);
+    mg_wr32_le(mg_static_info_buf + 20, 8u);
+    return mg_static_info_buf;
+}
+
+static const uint8_t *mg_current_canvas_sizes(void) {
+    int64_t w = 0, h = 0;
+    double dw, dh;
+    mg_active_screen(&w, &h, NULL, NULL);
+    dw = (double)w;
+    dh = (double)h;
+    mg_memcpy(mg_canvas_sizes_buf + 0, &dw, 8);
+    mg_memcpy(mg_canvas_sizes_buf + 8, &dh, 8);
+    return mg_canvas_sizes_buf;
+}
+
+/* Query real Linux filesystem capacity/availability via statfs.
+ * Both aarch64 and x86_64 Linux use the same 64-bit struct statfs layout:
+ * ls[1] = f_bsize, ls[2] = f_blocks, ls[3] = f_bfree, ls[4] = f_bavail. */
+static int mg_linux_statfs(const char *path, uint64_t ls[16]) {
+    long r;
+#if defined(__aarch64__)
+    r = sys2(SYS_statfs, (long)path, (long)ls);
+#else
+    r = syscall(137 /* x86_64 __NR_statfs */, path, ls);
+#endif
+    return (r == 0) ? 0 : -1;
+}
+
+static int mg_query_disk_usage(int64_t *total_out, int64_t *avail_out) {
+    uint64_t ls[16];
+    const char *home = container_home();
+    uint64_t bsize, total, avail;
+    if (home == NULL || home[0] == '\0' || mg_linux_statfs(home, ls) != 0) {
+        if (mg_linux_statfs("/", ls) != 0) return -1;
+    }
+    bsize = ls[1];
+    if (bsize == 0 || ls[2] == 0) return -1;
+    total = (ls[2] <= (uint64_t)INT64_MAX / bsize)
+                ? (ls[2] * bsize)
+                : (uint64_t)INT64_MAX;
+    avail = (ls[4] <= (uint64_t)INT64_MAX / bsize)
+                ? (ls[4] * bsize)
+                : (uint64_t)INT64_MAX;
+    if (avail > total) avail = total;
+    if (total_out) *total_out = (int64_t)total;
+    if (avail_out) *avail_out = (int64_t)avail;
+    return 0;
+}
+
 /* MainScreenStaticInfo, 24 bytes: 6 x little-endian u32/f32
  * (width px, height px, pitch ppi, scale float, orientation float,
- * class u32) for 1440x3200 @ 521 ppi @ 4.0, class 8. Base64 of these
- * bytes is oAUAAIAMAAAJAgAAAACAQAAAAAAIAAAA, matching the doc's
- * computed value for the host geometry. Layout is [guess] (one
- * published sample), the bytes are pinned by that base64 string.
- * Pitch is [guess]: 1440x3200 on the 6.73 inch Xiaomi 12 Pro panel
- * is about 521 ppi (sqrt(1440^2+3200^2)/6.73). */
+ * class u32). Layout is [guess] (one published sample). Static
+ * default for the iPhone 16 panel, 1179x2556 @ 460 ppi @ 3.0, class
+ * 8; mg_current_static_info answers for the active IOSWINE_SCREEN. */
 static const uint8_t mg_static_info[24] = {
-    0xA0, 0x05, 0x00, 0x00, 0x80, 0x0C, 0x00, 0x00,
-    0x09, 0x02, 0x00, 0x00, 0x00, 0x00, 0x80, 0x40,
+    0x9B, 0x04, 0x00, 0x00, 0xFC, 0x09, 0x00, 0x00,
+    0xCC, 0x01, 0x00, 0x00, 0x00, 0x00, 0x40, 0x40,
     0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00
 };
 
-/* MainScreenCanvasSizes: one CGSize {1440.0, 3200.0} as 2 x float64
+/* MainScreenCanvasSizes: one CGSize {1179.0, 2556.0} as 2 x float64
  * little-endian (16 bytes). Pixels, not points [guess]. */
 static const uint8_t mg_canvas_sizes[16] = {
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x96, 0x40,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xA9, 0x40
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x6C, 0x92, 0x40,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0xF8, 0xA3, 0x40
 };
 
 /* All-zero 52-byte opaque field (MG_K_ZERO_52) [src: DeepWiki]. */
@@ -133,7 +224,8 @@ typedef struct {
     mg_answer_t ans;
 } mg_entry_t;
 
-/* The launch-time answer table. Values are iPhone17,3 / 26.6.2. */
+/* The launch-time answer table. One entry per question in
+ * the MobileGestalt cache observations. Values are for iPhone17,3 / 26.6.2. */
 static const mg_entry_t mg_table[] = {
     { MG_Q_DEVICE_CLASS, MG_K_DEVICE_CLASS,
       { MG_ANS_STRING, MG_V_DEVICE_CLASS, 0, 0.0, 0, NULL, 0, NULL, NULL, 0 } },
@@ -208,13 +300,13 @@ static const mg_entry_t mg_table[] = {
     { MG_Q_DEVICE_COLOR, MG_K_DEVICE_COLOR,
       { MG_ANS_STRING, MG_V_DEVICE_COLOR, 0, 0.0, 0, NULL, 0, NULL, NULL, 0 } },
     { MG_Q_MAIN_SCREEN_WIDTH, MG_K_MAIN_SCREEN_WIDTH,
-      { MG_ANS_INT, NULL, 1440, 0.0, 0, NULL, 0, NULL, NULL, 0 } },
+      { MG_ANS_INT, NULL, 1179, 0.0, 0, NULL, 0, NULL, NULL, 0 } },
     { MG_Q_MAIN_SCREEN_HEIGHT, MG_K_MAIN_SCREEN_HEIGHT,
-      { MG_ANS_INT, NULL, 3200, 0.0, 0, NULL, 0, NULL, NULL, 0 } },
+      { MG_ANS_INT, NULL, 2556, 0.0, 0, NULL, 0, NULL, NULL, 0 } },
     { MG_Q_MAIN_SCREEN_SCALE, MG_K_MAIN_SCREEN_SCALE,
-      { MG_ANS_REAL, NULL, 0, 4.0, 0, NULL, 0, NULL, NULL, 0 } },
+      { MG_ANS_REAL, NULL, 0, 3.0, 0, NULL, 0, NULL, NULL, 0 } },
     { MG_Q_MAIN_SCREEN_PITCH, MG_K_MAIN_SCREEN_PITCH,
-      { MG_ANS_INT, NULL, 521, 0.0, 0, NULL, 0, NULL, NULL, 0 } },
+      { MG_ANS_INT, NULL, 460, 0.0, 0, NULL, 0, NULL, NULL, 0 } },
     { MG_Q_MAIN_SCREEN_CLASS, MG_K_MAIN_SCREEN_CLASS,
       { MG_ANS_INT, NULL, 8, 0.0, 0, NULL, 0, NULL, NULL, 0 } },
     { MG_Q_MAIN_SCREEN_STATIC_INFO, MG_K_MAIN_SCREEN_STATIC_INFO,
@@ -225,6 +317,34 @@ static const mg_entry_t mg_table[] = {
       { MG_ANS_DATA, NULL, 0, 0.0, 0, mg_canvas_sizes, 16, NULL, NULL, 0 } },
     { MG_Q_ARTWORK_TRAITS, MG_K_ARTWORK_TRAITS,
       { MG_ANS_ARTWORK_DICT, NULL, 0, 0.0, 0, NULL, 0, NULL, NULL, 0 } },
+    /* Additional iPhone 16 (iPhone17,3 / D47AP / t8140) identity, battery
+     * capability, and CamelCase display keys. */
+    { MG_Q_USER_ASSIGNED_DEVICE_NAME, MG_K_USER_ASSIGNED_DEVICE_NAME,
+      { MG_ANS_STRING, MG_V_USER_ASSIGNED_DEVICE_NAME, 0, 0.0, 0, NULL, 0, NULL, NULL, 0 } },
+    { MG_Q_MARKETING_PRODUCT_NAME, MG_K_MARKETING_PRODUCT_NAME,
+      { MG_ANS_STRING, MG_V_MARKETING_PRODUCT_NAME, 0, 0.0, 0, NULL, 0, NULL, NULL, 0 } },
+    { MG_Q_MARKETING_NAME_SHORT, MG_K_MARKETING_NAME_SHORT,
+      { MG_ANS_STRING, MG_V_MARKETING_PRODUCT_NAME, 0, 0.0, 0, NULL, 0, NULL, NULL, 0 } },
+    { MG_Q_PHYSICAL_HW_NAME, MG_K_PHYSICAL_HW_NAME,
+      { MG_ANS_STRING, MG_V_MARKETING_PRODUCT_NAME, 0, 0.0, 0, NULL, 0, NULL, NULL, 0 } },
+    { MG_Q_HARDWARE_PLATFORM, MG_K_HARDWARE_PLATFORM,
+      { MG_ANS_STRING, MG_V_HARDWARE_PLATFORM, 0, 0.0, 0, NULL, 0, NULL, NULL, 0 } },
+    { MG_Q_COMPUTER_NAME, MG_K_COMPUTER_NAME,
+      { MG_ANS_STRING, MG_V_USER_ASSIGNED_DEVICE_NAME, 0, 0.0, 0, NULL, 0, NULL, NULL, 0 } },
+    { MG_Q_LOCALIZED_DEVICE_NAME, MG_K_LOCALIZED_DEVICE_NAME,
+      { MG_ANS_STRING, MG_V_USER_ASSIGNED_DEVICE_NAME, 0, 0.0, 0, NULL, 0, NULL, NULL, 0 } },
+    { MG_Q_HAS_BATTERY, MG_K_HAS_BATTERY,
+      { MG_ANS_BOOL, NULL, 0, 0.0, 1, NULL, 0, NULL, NULL, 0 } },
+    { MG_Q_DEVICE_SUPPORTS_BATTERY, MG_K_DEVICE_SUPPORTS_BATTERY,
+      { MG_ANS_BOOL, NULL, 0, 0.0, 1, NULL, 0, NULL, NULL, 0 } },
+    { MG_Q_MAIN_SCREEN_WIDTH_CC, MG_K_MAIN_SCREEN_WIDTH_CC,
+      { MG_ANS_INT, NULL, 1179, 0.0, 0, NULL, 0, NULL, NULL, 0 } },
+    { MG_Q_MAIN_SCREEN_HEIGHT_CC, MG_K_MAIN_SCREEN_HEIGHT_CC,
+      { MG_ANS_INT, NULL, 2556, 0.0, 0, NULL, 0, NULL, NULL, 0 } },
+    { MG_Q_MAIN_SCREEN_SCALE_CC, MG_K_MAIN_SCREEN_SCALE_CC,
+      { MG_ANS_REAL, NULL, 0, 3.0, 0, NULL, 0, NULL, NULL, 0 } },
+    { MG_Q_MAIN_SCREEN_PITCH_CC, MG_K_MAIN_SCREEN_PITCH_CC,
+      { MG_ANS_INT, NULL, 460, 0.0, 0, NULL, 0, NULL, NULL, 0 } },
 };
 
 #define MG_TABLE_COUNT (sizeof(mg_table) / sizeof(mg_table[0]))
@@ -257,7 +377,6 @@ static const mg_dup_t mg_dups[] = {
     { MG_K_DUP_HW_MODEL_STR_5, MG_V_HW_MODEL_STR },
     { MG_K_DUP_HW_MODEL_STR_6, MG_V_HW_MODEL_STR },
     { MG_K_DUP_HW_MODEL_STR_7, MG_V_HW_MODEL_STR },
-    { MG_K_DUP_MARKETING_NAME_0, MG_V_MARKETING_NAME },
 };
 
 #define MG_DUP_COUNT (sizeof(mg_dups) / sizeof(mg_dups[0]))
@@ -293,9 +412,114 @@ static int g_mg_inited = 0;
 /* Lookups.                                                            */
 /* ------------------------------------------------------------------ */
 
+/* Fill live screen-geometry or statfs-backed storage answers when the
+ * question is dynamically backed. Returns 1 if handled, 0 otherwise. */
+static int mg_dynamic_host_answer(const char *question, mg_answer_t *out) {
+    int64_t w = 0, h = 0, pitch = 0;
+    double scale = 0.0;
+    int64_t total = 0, avail = 0;
+    if (mg_strcmp(question, MG_Q_MAIN_SCREEN_WIDTH) == 0 ||
+        mg_strcmp(question, MG_Q_MAIN_SCREEN_WIDTH_CC) == 0) {
+        mg_active_screen(&w, NULL, NULL, NULL);
+        if (out != NULL) {
+            out->kind = MG_ANS_INT;
+            out->s = NULL; out->i = w; out->d = 0.0; out->b = 0;
+            out->data = NULL; out->data_len = 0;
+            out->strs = NULL; out->ints = NULL; out->count = 0;
+        }
+        return 1;
+    }
+    if (mg_strcmp(question, MG_Q_MAIN_SCREEN_HEIGHT) == 0 ||
+        mg_strcmp(question, MG_Q_MAIN_SCREEN_HEIGHT_CC) == 0) {
+        mg_active_screen(NULL, &h, NULL, NULL);
+        if (out != NULL) {
+            out->kind = MG_ANS_INT;
+            out->s = NULL; out->i = h; out->d = 0.0; out->b = 0;
+            out->data = NULL; out->data_len = 0;
+            out->strs = NULL; out->ints = NULL; out->count = 0;
+        }
+        return 1;
+    }
+    if (mg_strcmp(question, MG_Q_MAIN_SCREEN_SCALE) == 0 ||
+        mg_strcmp(question, MG_Q_MAIN_SCREEN_SCALE_CC) == 0) {
+        mg_active_screen(NULL, NULL, &scale, NULL);
+        if (out != NULL) {
+            out->kind = MG_ANS_REAL;
+            out->s = NULL; out->i = 0; out->d = scale; out->b = 0;
+            out->data = NULL; out->data_len = 0;
+            out->strs = NULL; out->ints = NULL; out->count = 0;
+        }
+        return 1;
+    }
+    if (mg_strcmp(question, MG_Q_MAIN_SCREEN_PITCH) == 0 ||
+        mg_strcmp(question, MG_Q_MAIN_SCREEN_PITCH_CC) == 0) {
+        mg_active_screen(NULL, NULL, NULL, &pitch);
+        if (out != NULL) {
+            out->kind = MG_ANS_INT;
+            out->s = NULL; out->i = pitch; out->d = 0.0; out->b = 0;
+            out->data = NULL; out->data_len = 0;
+            out->strs = NULL; out->ints = NULL; out->count = 0;
+        }
+        return 1;
+    }
+    if (mg_strcmp(question, MG_Q_MAIN_SCREEN_STATIC_INFO) == 0) {
+        if (out != NULL) {
+            out->kind = MG_ANS_DATA;
+            out->s = NULL; out->i = 0; out->d = 0.0; out->b = 0;
+            out->data = mg_current_static_info(); out->data_len = 24;
+            out->strs = NULL; out->ints = NULL; out->count = 0;
+        }
+        return 1;
+    }
+    if (mg_strcmp(question, MG_Q_MAIN_SCREEN_CANVAS_SIZES) == 0) {
+        if (out != NULL) {
+            out->kind = MG_ANS_DATA;
+            out->s = NULL; out->i = 0; out->d = 0.0; out->b = 0;
+            out->data = mg_current_canvas_sizes(); out->data_len = 16;
+            out->strs = NULL; out->ints = NULL; out->count = 0;
+        }
+        return 1;
+    }
+    if (mg_strcmp(question, MG_Q_DISK_USAGE) == 0) {
+        if (mg_query_disk_usage(&total, &avail) != 0) return 0;
+        if (out != NULL) {
+            out->kind = MG_ANS_DISK_USAGE_DICT;
+            out->s = NULL; out->i = total; out->d = 0.0; out->b = 0;
+            out->data = NULL; out->data_len = 0;
+            out->strs = NULL; out->ints = NULL; out->count = 0;
+        }
+        return 1;
+    }
+    if (mg_strcmp(question, MG_Q_TOTAL_DISK_CAPACITY) == 0 ||
+        mg_strcmp(question, MG_Q_TOTAL_DATA_CAPACITY) == 0 ||
+        mg_strcmp(question, MG_Q_TOTAL_DATA_AVAILABLE) == 0 ||
+        mg_strcmp(question, MG_Q_TOTAL_SYSTEM_CAPACITY) == 0 ||
+        mg_strcmp(question, MG_Q_TOTAL_SYSTEM_AVAILABLE) == 0) {
+        int64_t val = 0;
+        if (mg_query_disk_usage(&total, &avail) != 0) return 0;
+        if (mg_strcmp(question, MG_Q_TOTAL_DISK_CAPACITY) == 0 ||
+            mg_strcmp(question, MG_Q_TOTAL_DATA_CAPACITY) == 0) {
+            val = total;
+        } else if (mg_strcmp(question, MG_Q_TOTAL_DATA_AVAILABLE) == 0) {
+            val = avail;
+        } else {
+            val = 0;
+        }
+        if (out != NULL) {
+            out->kind = MG_ANS_INT;
+            out->s = NULL; out->i = val; out->d = 0.0; out->b = 0;
+            out->data = NULL; out->data_len = 0;
+            out->strs = NULL; out->ints = NULL; out->count = 0;
+        }
+        return 1;
+    }
+    return 0;
+}
+
 int mg_answer_for(const char *question, mg_answer_t *out) {
     uint32_t i;
     if (question == NULL) return XW_ERR_NOT_FOUND;
+    if (mg_dynamic_host_answer(question, out)) return 0;
     for (i = 0; i < MG_TABLE_COUNT; i++) {
         if (mg_strcmp(question, mg_table[i].question) == 0) {
             if (out != NULL) {
@@ -422,32 +646,62 @@ static bp_value *mg_gpu_bp(bp_arena *a) {
     return d;
 }
 
+/* The DiskUsage nested dict (real statfs-backed bytes). */
+static bp_value *mg_disk_usage_bp(bp_arena *a, int64_t total, int64_t avail) {
+    bp_value *d = bp_new(a, BP_DICT);
+    int r = 0;
+    if (d == NULL) return NULL;
+    if (r == 0) r = mg_bp_set_int(a, d, MG_Q_TOTAL_DISK_CAPACITY, total);
+    if (r == 0) r = mg_bp_set_int(a, d, MG_Q_TOTAL_SYSTEM_CAPACITY, 0);
+    if (r == 0) r = mg_bp_set_int(a, d, MG_Q_TOTAL_SYSTEM_AVAILABLE, 0);
+    if (r == 0) r = mg_bp_set_int(a, d, MG_Q_TOTAL_DATA_CAPACITY, total);
+    if (r == 0) r = mg_bp_set_int(a, d, MG_Q_TOTAL_DATA_AVAILABLE, avail);
+    if (r == 0) r = mg_bp_set_int(a, d, "AmountDataAvailable", avail);
+    if (r == 0) r = mg_bp_set_int(a, d, "AmountDataReserved", 0);
+    if (r == 0) r = mg_bp_set_int(a, d, "AmountRestoreAvailable", avail);
+    if (r != 0) return NULL;
+    return d;
+}
+
 /* Add one table entry to a bp dict under its obfuscated key. */
 static int mg_add_entry(bp_arena *a, bp_value *dict,
                         const mg_entry_t *e) {
+    mg_answer_t ans;
     bp_value *v = NULL;
     uint32_t j;
-    switch (e->ans.kind) {
+    if (!mg_dynamic_host_answer(e->question, &ans)) {
+        ans.kind = e->ans.kind;
+        ans.s = e->ans.s;
+        ans.i = e->ans.i;
+        ans.d = e->ans.d;
+        ans.b = e->ans.b;
+        ans.data = e->ans.data;
+        ans.data_len = e->ans.data_len;
+        ans.strs = e->ans.strs;
+        ans.ints = e->ans.ints;
+        ans.count = e->ans.count;
+    }
+    switch (ans.kind) {
     case MG_ANS_STRING:
-        v = bp_new_string(a, e->ans.s);
+        v = bp_new_string(a, ans.s);
         break;
     case MG_ANS_INT:
-        v = bp_new_int(a, e->ans.i);
+        v = bp_new_int(a, ans.i);
         break;
     case MG_ANS_BOOL:
-        v = bp_new_bool(a, e->ans.b);
+        v = bp_new_bool(a, ans.b);
         break;
     case MG_ANS_REAL:
-        v = bp_new_real(a, e->ans.d);
+        v = bp_new_real(a, ans.d);
         break;
     case MG_ANS_DATA:
-        v = bp_new_data(a, e->ans.data, e->ans.data_len);
+        v = bp_new_data(a, ans.data, ans.data_len);
         break;
     case MG_ANS_STRING_ARRAY:
         v = bp_new(a, BP_ARRAY);
         if (v == NULL) return XW_ERR_NOSPACE;
-        for (j = 0; j < e->ans.count; j++) {
-            bp_value *el = bp_new_string(a, e->ans.strs[j]);
+        for (j = 0; j < ans.count; j++) {
+            bp_value *el = bp_new_string(a, ans.strs[j]);
             if (el == NULL) return XW_ERR_NOSPACE;
             if (bp_array_append(a, v, el) != 0) return XW_ERR_NOSPACE;
         }
@@ -455,8 +709,8 @@ static int mg_add_entry(bp_arena *a, bp_value *dict,
     case MG_ANS_INT_ARRAY:
         v = bp_new(a, BP_ARRAY);
         if (v == NULL) return XW_ERR_NOSPACE;
-        for (j = 0; j < e->ans.count; j++) {
-            bp_value *el = bp_new_int(a, e->ans.ints[j]);
+        for (j = 0; j < ans.count; j++) {
+            bp_value *el = bp_new_int(a, ans.ints[j]);
             if (el == NULL) return XW_ERR_NOSPACE;
             if (bp_array_append(a, v, el) != 0) return XW_ERR_NOSPACE;
         }
@@ -509,6 +763,25 @@ int mg_build_cache(uint8_t *out, uint32_t cap, uint32_t *out_len) {
     if (v == NULL) return XW_ERR_NOSPACE;
     r = bp_dict_set(&arena, extra, MG_K_GPU_COMPRESSION, v);
     if (r != 0) return r;
+    {
+        int64_t total = 0, avail = 0;
+        if (mg_query_disk_usage(&total, &avail) == 0) {
+            r = mg_bp_set_int(&arena, extra, MG_K_TOTAL_DISK_CAPACITY, total);
+            if (r != 0) return r;
+            r = mg_bp_set_int(&arena, extra, MG_K_TOTAL_DATA_CAPACITY, total);
+            if (r != 0) return r;
+            r = mg_bp_set_int(&arena, extra, MG_K_TOTAL_DATA_AVAILABLE, avail);
+            if (r != 0) return r;
+            r = mg_bp_set_int(&arena, extra, MG_K_TOTAL_SYSTEM_CAPACITY, 0);
+            if (r != 0) return r;
+            r = mg_bp_set_int(&arena, extra, MG_K_TOTAL_SYSTEM_AVAILABLE, 0);
+            if (r != 0) return r;
+            v = mg_disk_usage_bp(&arena, total, avail);
+            if (v == NULL) return XW_ERR_NOSPACE;
+            r = bp_dict_set(&arena, extra, MG_K_DISK_USAGE, v);
+            if (r != 0) return r;
+        }
+    }
     r = bp_dict_set(&arena, root, MG_KEY_CACHE_EXTRA, extra);
     if (r != 0) return r;
     /* CacheUUID and CacheVersion. */
@@ -590,6 +863,14 @@ int mg_cache_valid(void) {
     v = bp_dict_get(extra, MG_K_PRODUCT_TYPE);
     if (v == NULL || v->type != BP_STRING || v->s == NULL) return 0;
     if (mg_strcmp((const char *)v->s, MG_V_PRODUCT_TYPE) != 0) return 0;
+    {
+        int64_t want_w = 0, want_h = 0;
+        mg_active_screen(&want_w, &want_h, NULL, NULL);
+        v = bp_dict_get(extra, MG_K_MAIN_SCREEN_WIDTH);
+        if (v == NULL || v->type != BP_INT || v->i != want_w) return 0;
+        v = bp_dict_get(extra, MG_K_MAIN_SCREEN_HEIGHT);
+        if (v == NULL || v->type != BP_INT || v->i != want_h) return 0;
+    }
     return 1;
 }
 
@@ -630,6 +911,24 @@ static int mg_artwork_xw(xw_builder *b, const char *key) {
     return r;
 }
 
+/* The DiskUsage nested dict in an XPC reply. */
+static int mg_disk_usage_xw(xw_builder *b, const char *key) {
+    int64_t total = 0, avail = 0;
+    int r;
+    if (mg_query_disk_usage(&total, &avail) != 0) return XW_ERR_BAD_TYPE;
+    r = xw_dict_add_dict_begin(b, key);
+    if (r == XW_OK) r = xw_dict_add_int64(b, MG_Q_TOTAL_DISK_CAPACITY, total);
+    if (r == XW_OK) r = xw_dict_add_int64(b, MG_Q_TOTAL_SYSTEM_CAPACITY, 0);
+    if (r == XW_OK) r = xw_dict_add_int64(b, MG_Q_TOTAL_SYSTEM_AVAILABLE, 0);
+    if (r == XW_OK) r = xw_dict_add_int64(b, MG_Q_TOTAL_DATA_CAPACITY, total);
+    if (r == XW_OK) r = xw_dict_add_int64(b, MG_Q_TOTAL_DATA_AVAILABLE, avail);
+    if (r == XW_OK) r = xw_dict_add_int64(b, "AmountDataAvailable", avail);
+    if (r == XW_OK) r = xw_dict_add_int64(b, "AmountDataReserved", 0);
+    if (r == XW_OK) r = xw_dict_add_int64(b, "AmountRestoreAvailable", avail);
+    if (r == XW_OK) r = xw_dict_end(b);
+    return r;
+}
+
 /* Add one answer value to an XPC reply dict under key. */
 static int mg_add_answer_xw(xw_builder *b, const char *key,
                             const mg_answer_t *ans) {
@@ -665,6 +964,9 @@ static int mg_add_answer_xw(xw_builder *b, const char *key,
         break;
     case MG_ANS_ARTWORK_DICT:
         r = mg_artwork_xw(b, key);
+        break;
+    case MG_ANS_DISK_USAGE_DICT:
+        r = mg_disk_usage_xw(b, key);
         break;
     default:
         r = XW_ERR_BAD_TYPE;
@@ -721,7 +1023,8 @@ int mg_svchost_handler(xw_reader *msg, xw_builder *reply, void *ctx) {
             if (mg_strcmp(req.selector, "getServerAnswerForQuestion:reply:") == 0) {
                 if (sig == NULL) sig = "v@?@";
                 if (req.has_question && req.question[0] != '\0') {
-                    if (mg_answer_for(req.question, &ans) == 0) {
+                    if (mg_answer_for(req.question, &ans) == 0 &&
+                        ans.kind != MG_ANS_DISK_USAGE_DICT) {
                         r = nsxpc_build_reply_dict(reply, sig, &ans);
                         return (r == XW_OK) ? 0 : SVCHOST_ERR_NO_MEMORY;
                     }
@@ -808,9 +1111,26 @@ int mg_svchost_handler(xw_reader *msg, xw_builder *reply, void *ctx) {
     return SVCHOST_ERR_UNKNOWN_MESSAGE;
 }
 
+/* The cache group root containermanager answers for this system group
+ * (SystemGroups/<id> under the app home, containermanager.c
+ * cm_resolve_isolated_subdir), so libMobileGestalt finds the file mg
+ * writes. Nothing registered the group before, so no cache was ever
+ * written and in-process MGCopyAnswer fell back to its defaults:
+ * DeviceClass "iPod", DeviceName and UIDevice.model "iPod touch",
+ * ProductType nil. An explicit registration (host tests) wins. */
+int mg_register_default_group(void) {
+    char path[MG_CACHE_PATH_CAP];
+    if (container_group(MG_CACHE_GROUP_ID, path, sizeof(path)) == XW_OK) return XW_OK;
+    if (container_home() == NULL) (void)container_setup();
+    int rc = container_join("Library/SharedResources/SystemGroups/" MG_CACHE_GROUP_ID, path, sizeof(path));
+    if (rc != XW_OK) return rc;
+    return container_set_group(MG_CACHE_GROUP_ID, path);
+}
+
 int mg_init(void) {
     int kr;
     if (g_mg_inited) return KERN_SUCCESS;
+    (void)mg_register_default_group();
     /* Best effort: the XPC service answers even when the cache file
      * cannot be written, so a cache failure does not fail init. */
     (void)mg_ensure_cache();

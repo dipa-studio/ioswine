@@ -18,13 +18,19 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* Initialize snapshot pump if IOSWINE_SNAPSHOT=1; strict no-op otherwise. */
+/* Install requested ObjC hooks; arm the CPU pump only for IOSWINE_SNAPSHOT=1. */
 void snapshot_init(void);
 
-/* carender: render one frame on demand, on the
+static inline void snapshot_init_late(const char *snapshot, const char *renders_locally) {
+    if ((snapshot && snapshot[0] == '1' && !snapshot[1]) ||
+        (renders_locally && renders_locally[0] == '1' && !renders_locally[1]))
+        snapshot_init();
+}
+
+/* carender (019 lane 03): render one frame on demand, on the
  * caller's thread. Does not arm or disarm the 1 s pump. The frame
  * is tagged src=ca. The carender engine itself no longer calls
- * this: it uses snapshot_request_frame_ca(), which
+ * this (020 lane 09): it uses snapshot_request_frame_ca(), which
  * coalesces through the same ticks-owed counter as the pump, so a
  * stalled main queue can never stack snapshot ticks. */
 void snapshot_render_now(void);
@@ -37,13 +43,17 @@ void snapshot_render_now(void);
  * display link, presenter event loop): it only touches atomic
  * flags and posts to the main queue; the render itself always runs
  * on the main thread. No-op when the pump is not started. This is
- * the entry point display-link rendering calls. The tick
+ * the entry point lane 03 (display-link rendering) calls. The tick
  * it produces is tagged src=pump in the frame log. */
 void snapshot_request_frame(void);
 
+/* A delivered touch or VC appearance also schedules navigation/bridge work
+ * in this turn. Multiple notifications before capture share one request. */
+void snapshot_request_interaction_frame(void);
+
 /* Same coalescing as snapshot_request_frame(), but the tick it
  * produces is tagged src=ca in the frame log: the carender vsync
- * engine calls this instead of dispatching its own
+ * engine calls this (020 lane 09) instead of dispatching its own
  * snapshot tick, so a stalled main queue can never accumulate
  * carender snapshot ticks: at most one tick is ever queued or
  * running, however many vsyncs arrive while the main thread is
@@ -80,7 +90,7 @@ void snapshot_frame_counts(uint64_t *pump_frames, uint64_t *ca_frames);
 void snapshot_shutdown(void);
 
 /*
- * Presenter entry point (provided by present.c when present).
+ * Presenter entry point (provided by task 026 present.c when present).
  * Declared here with a weak local stub in snapshot.c returning -1.
  */
 int ioswine_present_frame(const void *bgra, uint32_t w, uint32_t h, uint32_t stride);
@@ -98,4 +108,7 @@ typedef struct {
 void snapshot_test_configure(const snapshot_test_ops_t *ops);
 void snapshot_test_reset(void);
 void snapshot_test_tick(void);
+uint64_t snapshot_test_pump_next_deadline(uint64_t next_ns, uint64_t now_ns, uint64_t interval_ns);
+void snapshot_test_pump_fire(void);
+void snapshot_test_animation_added(void);
 #endif

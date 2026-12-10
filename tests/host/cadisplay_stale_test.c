@@ -1,4 +1,4 @@
-/* cadisplay_stale_test.c - host test for the cadisplay
+/* cadisplay_stale_test.c - host test for the 019 lane-09 cadisplay
  * copy-path fix: a surface shorter than the display, or narrower
  * than the present stride, must not leave the previous frame's
  * pixels in the uncovered region. Also checks the stride

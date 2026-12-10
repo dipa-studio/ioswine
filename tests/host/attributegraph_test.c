@@ -1,8 +1,8 @@
 /*
  * attributegraph_test.c - host test for attributegraph.{c,h}
+ * (task 021, lane 03).
  *
- *
- * The device fault this pins (measured 2026-11-17):
+ * The fault observed in the device trace:
  *   [lsk CRASH] sig=0xb pc=0x1b6cecb70 lr=0x1b6cec914
  *   x0=1 x8=0 x9=0x20
  * i.e. SIGSEGV in AG::Graph::UpdateStack::update, x8=0: the update
@@ -185,7 +185,7 @@ static void test_device_replay(void) {
      * ever recorded. The guard refuses; no update runs, no fault. */
     CHECK(drive_update(NULL) == -1);
     CHECK_EQ_INT(mock_update_invocations, 0);
-    /* The display link fires once. The same flush now
+    /* The display link (lane 02) fires once. The same flush now
      * has its time source and completes. */
     ag_note_display_tick(DEVICE_TAP_UP_TS);
     disp.host_time_ns = DEVICE_TAP_UP_TS;

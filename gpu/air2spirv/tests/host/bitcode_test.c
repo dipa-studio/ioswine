@@ -494,6 +494,116 @@ static void fuzz_once(const uint8_t *good, size_t len, uint8_t *scratch)
     }
 }
 
+static void test_appstore_edge_cases(void)
+{
+    bw_t s;
+    bw_t m;
+    bc_event_t ev;
+    int rc;
+
+    /* 1. 64-bit VBR values straddling bit 64 (width=6 -> shift=60, 4 top bits),
+     *    Fixed(0) abbrev op (LLVM TYPE_BLOCK), 10-op abbrev (>8), and
+     *    >512-operand unabbreviated record with graceful tail-skip. */
+    memset(&s, 0, sizeof(s));
+    memset(&m, 0, sizeof(m));
+
+    /* Record 1: 64-bit VBR edge values. */
+    {
+        uint64_t hi64[2] = {0xffffffffffffffffULL, 0x8000000000000001ULL};
+        bw_unabbrev(&m, 4, 42, hi64, 2);
+    }
+
+    /* Record 2: Fixed(0) + 10-operand abbrev (> old BC_MAX_ABBREV_OPS=8). */
+    {
+        tabbrev_op_t ops10[10] = {
+            {1, 0, 77},
+            {0, BC_OP_FIXED, 0},
+            {0, BC_OP_FIXED, 1},
+            {0, BC_OP_FIXED, 2},
+            {0, BC_OP_FIXED, 3},
+            {0, BC_OP_FIXED, 4},
+            {0, BC_OP_VBR, 4},
+            {0, BC_OP_CHAR6, 0},
+            {0, BC_OP_FIXED, 0},
+            {1, 0, 99},
+        };
+        bw_abbrev(&m, 4, ops10, 10);
+        bw_bits(&m, 4, 4); /* abbrev id 4 */
+        /* Fixed(0) consumes 0 bits */
+        bw_bits(&m, 1, 1);
+        bw_bits(&m, 2, 2);
+        bw_bits(&m, 5, 3);
+        bw_bits(&m, 9, 4);
+        bw_vbr(&m, 123, 4);
+        bw_bits(&m, 62, 6); /* '.' in Char6 */
+        /* Fixed(0) consumes 0 bits; literal 99 consumes 0 bits */
+    }
+
+    /* Record 3: 600-operand unabbreviated record (> BC_MAX_OPERANDS=512). */
+    {
+        uint64_t big[600];
+        uint32_t k;
+        for (k = 0; k < 600; k++)
+            big[k] = k + 1;
+        bw_unabbrev(&m, 4, 88, big, 600);
+    }
+
+    /* Record 4: sentinel record after truncated record to prove sync is kept. */
+    {
+        uint64_t tail[1] = {0x1234u};
+        bw_unabbrev(&m, 4, 89, tail, 1);
+    }
+
+    bw_end_block(&m, 4);
+    bw_bytes(&s, (const uint8_t *)"\x42\x43\xc0\xde", 4);
+    bw_subblock(&s, 2, BC_MODULE_BLOCK_ID, 4, &m);
+
+    rc = bc_open(s.buf, (uint32_t)(s.bitpos / 8), &g_reader);
+    CHECK_ERR(rc, BC_OK);
+    if (rc == BC_OK) {
+        CHECK_ERR(bc_next(&g_reader, &ev), BC_OK);
+        CHECK(ev.kind == BC_EV_BLOCK_ENTER && ev.block_id == BC_MODULE_BLOCK_ID);
+
+        CHECK_ERR(bc_next(&g_reader, &ev), BC_OK);
+        CHECK(ev.kind == BC_EV_RECORD && ev.code == 42 && ev.op_count == 2);
+        CHECK(ev.ops[0] == 0xffffffffffffffffULL);
+        CHECK(ev.ops[1] == 0x8000000000000001ULL);
+
+        CHECK_ERR(bc_next(&g_reader, &ev), BC_OK);
+        CHECK(ev.kind == BC_EV_RECORD && ev.code == 77 && ev.op_count == 9);
+        CHECK(ev.ops[0] == 0 && ev.ops[1] == 1 && ev.ops[2] == 2 &&
+              ev.ops[3] == 5 && ev.ops[4] == 9 && ev.ops[5] == 123 &&
+              ev.ops[6] == 62 && ev.ops[7] == 0 && ev.ops[8] == 99);
+
+        CHECK_ERR(bc_next(&g_reader, &ev), BC_OK);
+        CHECK(ev.kind == BC_EV_RECORD && ev.code == 88);
+        CHECK(ev.op_count == BC_MAX_OPERANDS);
+        CHECK(ev.total_ops == 600);
+        CHECK(ev.ops_truncated == 1);
+        CHECK(ev.ops[0] == 1 && ev.ops[BC_MAX_OPERANDS - 1] == BC_MAX_OPERANDS);
+
+        CHECK_ERR(bc_next(&g_reader, &ev), BC_OK);
+        CHECK(ev.kind == BC_EV_RECORD && ev.code == 89 && ev.op_count == 1);
+        CHECK(ev.ops[0] == 0x1234u && ev.ops_truncated == 0);
+
+        CHECK_ERR(bc_next(&g_reader, &ev), BC_OK);
+        CHECK(ev.kind == BC_EV_BLOCK_END && ev.block_id == BC_MODULE_BLOCK_ID);
+
+        CHECK_ERR(bc_next(&g_reader, &ev), BC_OK);
+        CHECK(ev.kind == BC_EV_EOF);
+    }
+
+    CHECK(bc_char6_decode(0) == 'a');
+    CHECK(bc_char6_decode(26) == 'A');
+    CHECK(bc_char6_decode(52) == '0');
+    CHECK(bc_char6_decode(62) == '.');
+    CHECK(bc_char6_decode(63) == '_');
+    CHECK(bc_char6_decode(64) == '?');
+
+    free(m.buf);
+    free(s.buf);
+}
+
 int main(int argc, char **argv)
 {
     size_t len = 0;
@@ -507,6 +617,7 @@ int main(int argc, char **argv)
 
     test_walk();
     test_error_paths();
+    test_appstore_edge_cases();
 
     for (i = 0; i < iterations; i++)
         fuzz_once(good, len, scratch);

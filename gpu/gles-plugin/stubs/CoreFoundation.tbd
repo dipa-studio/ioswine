@@ -1,0 +1,10 @@
+--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-ios, arm64e-ios ]
+install-name: '/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation'
+exports:
+  - targets: [ arm64-ios, arm64e-ios ]
+    symbols: [ _CFRetain, _CFRelease, _CFDictionaryCreate, _CFNumberCreate,
+               _kCFAllocatorDefault, _kCFTypeDictionaryKeyCallBacks,
+               _kCFTypeDictionaryValueCallBacks ]
+...

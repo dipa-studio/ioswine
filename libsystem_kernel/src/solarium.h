@@ -1,15 +1,14 @@
 /*
  * solarium.h: Liquid Glass (Solarium) decision model for ioswine.
  *
- * UIKit and SwiftUI decide per app whether to render
+ * Task 021 lane 11. UIKit and SwiftUI decide per app whether to render
  * the iOS 26 floating Liquid Glass design or the legacy iOS 18 design.
  * This file pins the decision rule as reverse-engineered from the
- * iOS 26.6.2 (23G90) dyld shared cache,
- * so the rule is testable on host (tests/host/liquid_glass_test.c)
- * and so other components (notably the backdrop renderer) can ask
- * the same question UIKit asks.
+ * iOS 26.6.2 (23G90) dyld shared cache, so the rule is testable on host
+ * (tests/host/liquid_glass_test.c) and so other lanes (notably the
+ * backdrop renderer, lane 07) can ask the same question UIKit asks.
  *
- * The rule:
+ * The rule (see the doc for the evidence and the [guess] marks):
  *
  * UIKit gate, __UISolariumEnabled (UIKitCore, 0x18914dcfc):
  *   Liquid Glass iff __UISolariumFeatureFlagEnabled AND the current
@@ -38,7 +37,7 @@
  *       (__UISolariumIsLowPerformanceDevice is false); a
  *       com.apple.SwiftUI.IgnoreSolariumHardwareCheck default
  *       overrides it. iPhone17,3 is not low-performance, so this
- *       leg passes for the test phone's emulated device.
+ *       leg passes for the zeus's emulated device.
  *
  * So, in one predicate, Liquid Glass iff ALL of:
  *     (a) the app's linked SDK is >= iOS 26.0 (0x001a0000), AND
@@ -48,7 +47,7 @@
  *     (e) the device has hardware support (not low-performance).
  *   When the flag is unknown (no FeatureFlags dir in the sysroot),
  *   the answer is legacy: an unknown flag is a disabled flag. That
- *   is the device observation: Aidoku is SDK-27.1-linked with
+ *   is the 021 device observation: Aidoku is SDK-27.1-linked with
  *   no compatibility key, yet renders legacy, because the sysroot
  *   has no FeatureFlags dir at all.
  *

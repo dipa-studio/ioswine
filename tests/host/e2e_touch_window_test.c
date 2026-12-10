@@ -1,24 +1,26 @@
 /*
  * e2e_touch_window_test.c - End-to-end touch: presenter wire bytes to
- * tab switch.
+ * tab switch (task 053).
  *
  * Drives the REAL protocol.c + touch.c through the device-faithful
  * async mock (mock_uikit_async.h):
  *   presenter screen tap (1440x3200 px) -> isws_screen_to_client
  *   -> ISWS_MSG_TOUCH wire bytes (encode) -> decode -> inject
  *   (touch_test_process_touch, client 360x800) -> fetcher queue
- *   -> (Internal + signal + drain) -> sendEvent:
+ *   -> (lane 01 fix: Internal + signal + drain) -> sendEvent:
  *   -> window hit-test by context id -> tab switch.
  *
- * The gate (after=1, sendevent>=1) requires that touch_inject trigger
- * the drain synchronously after queueing; see device_log_replay_test.c
- * for the dependency note. The other sub-cases branch on whether the
- * drain already fired: the multi-touch case pins the delivered total
- * (pump + already delivered == 4), and the context-id sub-case
- * reproduces the stale-context symptom at the mock level only when
- * drain has not yet occurred (app sendEvent: fires, window sendEvent:
- * does not, tab stays 0); under a synchronous drain that symptom
- * cannot occur, and the sub-case asserts the immediate delivery instead.
+ * The gate (after=1, sendevent>=1) FAILS on the unpatched tree and
+ * PASSES once lane 01 makes touch_inject trigger the drain
+ * synchronously after queueing; see device_log_replay_test.c for
+ * the dependency note. The other sub-cases branch on whether the
+ * drain already fired, so the whole test goes green after the fix:
+ * the multi-touch case pins the delivered total (pump + already
+ * delivered == 4), and the context-id sub-case reproduces the 052
+ * symptom at the mock level only on the unpatched tree (app
+ * sendEvent: fires, window sendEvent: does not, tab stays 0);
+ * under a synchronous drain that symptom cannot occur, and the
+ * sub-case asserts the immediate delivery instead.
  *
  * Plain cc + ASan/UBSan on Linux host. No Apple code, no device.
  */
@@ -75,7 +77,7 @@ static void test_geometry_mapping(void) {
     isws_info_t info;
     float cx = -1.0f, cy = -1.0f;
     int32_t x0 = -1, y0 = -1, x1 = -1, y1 = -1;
-    /* Geometry: 1440x3200 phone, 360x800 pt window at
+    /* 020 geometry goal: 1440x3200 phone, 360x800 pt window at
      * scale 4.0 is an exact fit, no margin, no bar. */
     CHECK(isws_compute_mapping(1440, 3200, 360, 800, 0, &info) == 0);
     CHECK(info.scale == 4.0f);
@@ -88,7 +90,7 @@ static void test_geometry_mapping(void) {
     CHECK(isws_screen_to_client(&info, 428.0f, 3164.0f, &cx, &cy) == 0);
     CHECK_NEAR(cx, 107.0, 0.001);
     CHECK_NEAR(cy, 791.0, 0.001);
-    /* A tap in the black top bar of a non-exact-fit frame would map
+    /* A tap in the black top bar of the 019 screenshot would map
      * outside the client frame; with the exact-fit mapping there is
      * no bar, so every screen point maps inside. */
     CHECK(isws_screen_to_client(&info, 720.0f, 1600.0f, &cx, &cy) == 0);
@@ -96,8 +98,8 @@ static void test_geometry_mapping(void) {
     CHECK_NEAR(cy, 400.0, 0.001);
 }
 
-/* Async-mock fixture; the default route is D, so these tests exercise
- * the synchronous Internal path, not route A. */
+/* Async-mock fixture; the default route is D since 020 lane 01, so
+ * these tests exercise the synchronous Internal path, not route A. */
 static void setup_async(void) {
     touch_test_reset();
     reset_mocks();
@@ -126,9 +128,9 @@ static void test_wire_tap_tab_switch(void) {
     CHECK(touch_test_process_touch(&t, 360, 800) == 0);
 
     /* Three events through _receiveHIDEventInternal: (route D).
-     * If queued through the wrapper without synchronous drain,
-     * none is drained yet; with synchronous drain enabled,
-     * it has already delivered them. */
+     * On the unpatched tree they are queued through the wrapper
+     * and none is drained yet (device outcome); on a lane 01 fixed
+     * tree the synchronous drain already delivered them. */
     CHECK(g_direct_internal_count == 3);
     if (touch_test_sendevent_count() == 0) {
         CHECK(g_raw_queue_count == 3);
@@ -136,7 +138,7 @@ static void test_wire_tap_tab_switch(void) {
         CHECK(g_tab_selected_index == 0);
     }
 
-    /* GATE: requires synchronous drain. */
+    /* GATE: fails on the unpatched tree, passes after lane 01. */
     CHECK(touch_test_sendevent_count() >= 1);
     CHECK(g_window_send_event_count >= 1);
     CHECK(g_tab_selected_index == 1);
@@ -162,7 +164,7 @@ static void test_wire_multitouch(void) {
     CHECK(touch_test_fingers_down() == 0);
 
     /* Diagnostic pump: both taps deliver, the tab flips exactly
-     * once, from finger 0. With synchronous drain enabled, the
+     * once, from finger 0. On a lane 01 fixed tree the synchronous
      * drain already delivered them and the pump is a no-op; the
      * total is what is pinned. */
     {
@@ -187,14 +189,14 @@ static void test_context_id_mismatch(void) {
     CHECK(g_last_received.bks_context_id == (int64_t)0x54321u);
     CHECK(g_last_received.context_id == 0);
     /* ...but by drain time the key window has a different context
-     * id (window recreated / stale event). Stale-context symptom:
+     * id (window recreated / stale event). The 052 symptom:
      * -[UIApplication sendEvent:] fires, -[UIWindow sendEvent:]
      * never runs, the tab does not switch. */
     if (touch_test_sendevent_count() == 0) {
-        /* Asynchronous drain: the events drain after the window
-         * changed context, so -[UIApplication sendEvent:] fires
-         * but -[UIWindow sendEvent:] never runs and the tab does
-         * not switch. */
+        /* Unpatched tree: the 052 symptom. The events drain after
+         * the window changed context, so -[UIApplication sendEvent:]
+         * fires but -[UIWindow sendEvent:] never runs and the tab
+         * does not switch. */
         g_fake_context_id = 0x99999u;
         CHECK(mock_run_fetch_thread() == 2);
         mock_fire_main_runloop_source();
@@ -202,9 +204,9 @@ static void test_context_id_mismatch(void) {
         CHECK(g_window_send_event_count == 0);
         CHECK(g_tab_selected_index == 0);
     } else {
-        /* Synchronous drain: delivered both events while the
-         * context still matched, so the stale-context symptom
-         * cannot occur. */
+        /* Lane 01 fixed tree: the synchronous drain delivered both
+         * events while the context still matched, so the
+         * stale-context symptom cannot occur. */
         CHECK(g_window_send_event_count >= 1);
         CHECK(g_tab_selected_index == 1);
     }

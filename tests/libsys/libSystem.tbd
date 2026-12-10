@@ -7,9 +7,12 @@ exports:
   - targets:     [ arm64-ios ]
     symbols:     [ _printf, _puts, _malloc, _free, _calloc, _realloc,
                    _pthread_create, _pthread_join, _pthread_self, _exit,
-                   _write, _strlen, _memset, _snprintf, ___stdoutp, _fflush,
+                   _write, _strlen, _memset, _memcmp, _snprintf, ___stdoutp, _fflush,
                    ___error, _getcwd, _open, _close, _usleep, _unlink,
-                   _mach_task_self_, _bootstrap_port, _bootstrap_look_up,
+                   _getenv, _strncmp, _strcmp, _strstr,
+                   _mach_task_self_, _task_info, __dyld_image_count, __dyld_get_image_header, __dyld_shared_cache_contains_path,
+                   _mach_thread_self, _thread_suspend, _thread_resume,
+                   _bootstrap_port, _bootstrap_look_up,
                    _bootstrap_register2, _bootstrap_check_in2,
                    _mach_port_allocate, _mach_port_deallocate,
                    _mach_port_destroy, _mach_port_insert_right, _mach_port_type,
@@ -19,10 +22,11 @@ exports:
                    _vm_allocate, _vm_deallocate, _mk_timer_create, _mk_timer_destroy,
                    _mk_timer_arm, _mk_timer_cancel,
                    _pipe, _read,
+                   _socket, _bind, _getsockname, _connect, _listen, _accept, _sendto, _recvfrom, _fcntl, _poll, _setsockopt, _getsockopt,
                    __dispatch_main_q, __dispatch_source_type_timer, __dispatch_source_type_read,
                    _dispatch_get_global_queue, _dispatch_queue_create,
                    _dispatch_semaphore_create, _dispatch_semaphore_wait, _dispatch_semaphore_signal,
-                   _dispatch_time, _dispatch_async_f, _dispatch_after_f,
+                   _dispatch_time, _dispatch_main, _dispatch_async_f, _dispatch_after_f,
                    _dispatch_group_create, _dispatch_group_async_f, _dispatch_group_wait,
                    _dispatch_source_create, _dispatch_source_set_timer,
                    _dispatch_source_set_event_handler_f, _dispatch_source_cancel, _dispatch_resume,
@@ -32,5 +36,9 @@ exports:
                    _xpc_connection_cancel, _xpc_dictionary_create, _xpc_dictionary_set_int64,
                    _xpc_dictionary_set_string, _xpc_dictionary_get_int64, _xpc_dictionary_get_bool,
                    _xpc_dictionary_get_string, _xpc_release, __NSConcreteGlobalBlock, __NSConcreteStackBlock,
-                   _dlsym, _ioswine_present_frame ]
+                   _dlopen, _dlclose, _dlsym, _ioswine_present_frame,
+                   ___sysctlbyname, _mach_port_mod_refs, _dispatch_async, _dispatch_after, __Block_object_assign, __Unwind_Resume,
+                   _xpc_connection_create, _xpc_endpoint_create, _xpc_get_type, __xpc_type_connection,
+                   _xpc_endpoint_copy_listener_port_4sim, _xpc_endpoint_create_mach_port_4sim,
+                   _xpc_connection_create_from_endpoint ]
 ...

@@ -187,7 +187,7 @@ static void draw_log_view(uint32_t *dst, int32_t w, int32_t h, int32_t stride_px
     int32_t lh = FONT8X16_H * scale + 3 * scale;
     int32_t pad = 10 * scale;
     int32_t top_safe = 24 * scale;
-    int32_t bot_safe = 16 * scale;
+    int32_t bot_safe = st->bottom_inset_px + 16 * scale;
 
     fill_rect(dst, w, h, stride_px, 0, 0, w, h, COL_BG);
 
@@ -264,39 +264,59 @@ void ui_draw_launcher(uint32_t *dst, int32_t w, int32_t h, int32_t stride_px,
     int32_t lh = FONT8X16_H * scale + 6 * scale;
     int32_t pad = 14 * scale;
     int32_t top_safe = 30 * scale;
-    int32_t bot_safe = 18 * scale;
+    int32_t bot_safe = st->bottom_inset_px + 18 * scale;
     int32_t inner_w = w - 2 * pad;
     int32_t cpad = 10 * scale;
     int32_t cinner = inner_w - 2 * cpad;
     char line[256];
+    bool running = sys && sys->loader_running;
+    bool show_picker = !st->launching && !st->stopping && !st->importing && !running;
+    int32_t sec_h = 34 * scale;
+    int32_t pri_h = 44 * scale;
+    int32_t gap = 10 * scale;
+    int32_t sec_y = h - bot_safe - sec_h;
+    int32_t pri_y = sec_y - gap - pri_h;
+    int32_t picker_y = pri_y - gap - pri_h;
+    int32_t limit = (show_picker ? picker_y : pri_y) - gap;
 
     fill_rect(dst, w, h, stride_px, 0, 0, w, h, COL_BG);
 
-    /* Title */
-    int32_t y = top_safe;
-    draw_text_n(dst, w, h, stride_px, pad, y, big, "ioswine",
-                (size_t)(inner_w / (FONT8X16_W * big)), COL_TEXT);
-    y += FONT8X16_H * big + 4 * scale;
-    draw_text_n(dst, w, h, stride_px, pad, y, scale, "iOS apps on Android",
-                (size_t)(inner_w / cw), COL_MUTED);
-    y += lh + 12 * scale;
-
     /* Status hero card */
-    bool running = sys && sys->loader_running;
+    const char *app_name = isws_app_name(st->selected_app);
+    const char *status_label = "Launcher";
     const char *state_txt;
     uint32_t state_col;
     if (st->stopping)       { state_txt = "Stopping";  state_col = COL_WARN; }
-    else if (st->launching) { state_txt = "Starting";  state_col = COL_WARN; }
     else if (running)       { state_txt = "Running";   state_col = COL_OK; }
-    else if (sys && sys->has_last_run && sys->last_crash[0])
-                            { state_txt = "Crashed";   state_col = COL_ERR; }
+    else if (st->launching) { state_txt = "Starting";  state_col = COL_WARN; }
+    else if (st->importing) { state_txt = "Importing"; state_col = COL_ACCENT; }
+    else if (sys && sys->has_last_run && sys->last_crash[0]) {
+        state_txt = "Crashed";
+        state_col = COL_ERR;
+        status_label = "Last run";
+    }
     else                    { state_txt = "Ready";     state_col = COL_ACCENT; }
 
+    int32_t title_h = FONT8X16_H * big + 4 * scale + lh + 12 * scale;
     int32_t hero_h = FONT8X16_H * big + lh * 2 + 2 * cpad;
-    card(dst, w, h, stride_px, pad, y, inner_w, hero_h, scale);
-    {
+    int32_t header_h = title_h + hero_h + gap;
+    bool compact = top_safe + header_h + 6 * lh + 2 * cpad > limit;
+    /* Six cells (title plus five counters) fit in three lines in landscape. */
+    int32_t columns = compact && cinner >= 68 * cw + gap ? 2 : 1;
+    int32_t storage_lh = compact ? 18 * scale : lh;
+    int32_t storage_pad = compact ? 4 * scale : cpad;
+    int32_t storage_h = 6 / columns * storage_lh + 2 * storage_pad;
+    int32_t y = top_safe;
+    if (y + header_h + storage_h <= limit) {
+        draw_text_n(dst, w, limit, stride_px, pad, y, big, "ioswine",
+                    (size_t)(inner_w / (FONT8X16_W * big)), COL_TEXT);
+        draw_text_n(dst, w, limit, stride_px, pad, y + FONT8X16_H * big + 4 * scale,
+                    scale, "iOS apps on Android", (size_t)(inner_w / cw), COL_MUTED);
+        y += title_h;
+        card(dst, w, h, stride_px, pad, y, inner_w, hero_h, scale);
         int32_t ty = y + cpad;
-        draw_text_n(dst, w, h, stride_px, pad + cpad, ty, scale, "Aidoku",
+        draw_text_n(dst, w, h, stride_px, pad + cpad, ty, scale,
+                    status_label,
                     (size_t)(cinner / cw), COL_MUTED);
         ty += lh;
         int32_t dot = 5 * scale;
@@ -316,30 +336,93 @@ void ui_draw_launcher(uint32_t *dst, int32_t w, int32_t h, int32_t stride_px,
         }
         draw_text_n(dst, w, h, stride_px, pad + cpad, ty, scale, line,
                     (size_t)(cinner / cw), COL_MUTED);
+        y += hero_h + gap;
+    } else {
+        /* Keep the counters above the buttons even on short windows. */
+        if (y + storage_h > limit) y = 0;
+        if (y + lh + storage_h <= limit) {
+            const char *status = st->status_msg && st->status_msg[0] ? st->status_msg : state_txt;
+            draw_text_n(dst, w, limit, stride_px, pad, y, scale, status,
+                        (size_t)(inner_w / cw), state_col);
+            y += lh;
+        }
     }
-    y += hero_h + 10 * scale;
 
     /* Bottom buttons */
-    int32_t sec_h = 34 * scale;
-    int32_t pri_h = 44 * scale;
-    int32_t gap = 10 * scale;
-    int32_t sec_y = h - bot_safe - sec_h;
-    int32_t pri_y = sec_y - gap - pri_h;
     int32_t half_w = (inner_w - gap) / 2;
-    bool busy = st->launching || running;
-    local.primary_is_stop = busy;
+    const char *primary_label;
+    uint32_t primary_color = COL_BTN_SEC;
+    if (st->stopping) {
+        primary_label = "Stopping...";
+    } else if (running) {
+        local.primary_action = UI_ACT_STOP;
+        primary_label = "Stop";
+        primary_color = COL_BTN_STOP;
+    } else if (st->launching) {
+        primary_label = "Starting...";
+    } else if (st->importing) {
+        snprintf(line, sizeof(line), "Import to %s Documents", app_name);
+        primary_label = line;
+    } else if (app_name) {
+        snprintf(line, sizeof(line), "Launch %s", app_name);
+        primary_label = line;
+        local.primary_action = UI_ACT_LAUNCH;
+        primary_color = COL_BTN_LAUNCH;
+    } else {
+        primary_label = "Select an app";
+    }
     local.btn_primary = (ui_rect_t){ pad, pri_y, inner_w, pri_h };
+    if (show_picker && app_name && sys && sys->probed && sys->root_available) {
+        local.btn_primary.w = half_w;
+        local.btn_import = (ui_rect_t){pad + half_w + gap, pri_y, half_w, pri_h};
+        draw_button(dst, w, h, stride_px, local.btn_import, scale,
+                    COL_BTN_SEC, 0, "Import file", COL_TEXT);
+    }
     local.btn_refresh = (ui_rect_t){ pad, sec_y, half_w, sec_h };
     local.btn_log     = (ui_rect_t){ pad + half_w + gap, sec_y, half_w, sec_h };
     draw_button(dst, w, h, stride_px, local.btn_primary, scale,
-                busy ? COL_BTN_STOP : COL_BTN_LAUNCH, 0,
-                busy ? (st->stopping ? "Stopping..." : "Stop") : "Launch", COL_TEXT);
+                primary_color, 0, primary_label, COL_TEXT);
     draw_button(dst, w, h, stride_px, local.btn_refresh, scale,
                 COL_BTN_SEC, 0, "Refresh", COL_TEXT);
     draw_button(dst, w, h, stride_px, local.btn_log, scale,
                 COL_BTN_SEC, 0, "Log", COL_TEXT);
 
-    int32_t limit = pri_y - 10 * scale;
+    if (show_picker) {
+        int32_t button_w = (inner_w - (ISWS_APP_COUNT - 1) * gap) / ISWS_APP_COUNT;
+        for (int i = 0; i < ISWS_APP_COUNT; i++) {
+            bool selected = (isws_app_t)i == st->selected_app;
+            local.btn_app[i] = (ui_rect_t){pad + i * (button_w + gap), picker_y, button_w, pri_h};
+            draw_button(dst, w, h, stride_px, local.btn_app[i], scale,
+                        selected ? COL_ACCENT : COL_BTN_SEC, 0, isws_app_name((isws_app_t)i),
+                        selected ? COL_BG : COL_TEXT);
+        }
+    }
+
+    /* Keep the selected guest's data above last-run diagnostics. A probe
+     * arriving for an earlier selection must never supply these three rows. */
+    if (y + storage_h <= limit) {
+        card(dst, w, h, stride_px, pad, y, inner_w, storage_h, scale);
+        snprintf(line, sizeof(line), "%s storage", app_name ? app_name : "App");
+        draw_text_n(dst, w, h, stride_px, pad + cpad, y + storage_pad, scale, line,
+                    (size_t)(cinner / cw), COL_TEXT);
+        bool current = app_name && sys && sys->storage_app == st->selected_app;
+        const struct { const char *label; int64_t kb; } rows[] = {
+            {"App bundle", current ? sys->bundle_kb : -1},
+            {"Persistent data", current ? sys->persistent_kb : -1},
+            {"Purgeable (Caches/tmp)", current ? sys->purgeable_kb : -1},
+            {"Shared runtime", sys ? sys->shared_runtime_kb : -1},
+            {"Device free (/data)", sys ? sys->data_avail_kb : -1},
+        };
+        int32_t cell_w = (cinner - (columns - 1) * gap) / columns;
+        for (int i = 0; i < 5; ++i) {
+            int32_t x = pad + cpad + (i + 1) % columns * (cell_w + gap);
+            int32_t ty = y + storage_pad + (i + 1) / columns * storage_lh;
+            char value[32];
+            isws_fmt_kb(rows[i].kb, value, sizeof(value));
+            kv_row(dst, w, h, stride_px, x, ty, cell_w, scale, rows[i].label, value, COL_TEXT);
+        }
+        y += storage_h + gap;
+    }
 
     /* Last run card */
     if (sys && (sys->has_last_run || st->have_session_stats) && !running) {
@@ -373,7 +456,7 @@ void ui_draw_launcher(uint32_t *dst, int32_t w, int32_t h, int32_t stride_px,
 
     /* Device card */
     {
-        int32_t ch_ = lh * 5 + 2 * cpad;
+        int32_t ch_ = lh * 3 + 2 * cpad;
         if (y + ch_ <= limit) {
             card(dst, w, h, stride_px, pad, y, inner_w, ch_, scale);
             int32_t ty = y + cpad;
@@ -388,13 +471,6 @@ void ui_draw_launcher(uint32_t *dst, int32_t w, int32_t h, int32_t stride_px,
             const char *se = (sys && sys->selinux[0]) ? sys->selinux : "unknown";
             kv_row(dst, w, h, stride_px, pad + cpad, ty, cinner, scale, "SELinux", se,
                    strcmp(se, "Enforcing") == 0 ? COL_OK : COL_WARN);
-            ty += lh;
-            char a1[24], a2[24];
-            isws_fmt_kb(sys ? sys->data_avail_kb : -1, a1, sizeof(a1));
-            kv_row(dst, w, h, stride_px, pad + cpad, ty, cinner, scale, "Free space", a1, COL_TEXT);
-            ty += lh;
-            isws_fmt_kb(sys ? sys->du_total_kb : -1, a2, sizeof(a2));
-            kv_row(dst, w, h, stride_px, pad + cpad, ty, cinner, scale, "ioswine uses", a2, COL_TEXT);
             y += ch_ + 10 * scale;
         }
     }
@@ -423,7 +499,6 @@ void ui_draw_launcher(uint32_t *dst, int32_t w, int32_t h, int32_t stride_px,
             bool ok = sys && sys->loader_info.exists && sys->dylib_info.exists;
             kv_row(dst, w, h, stride_px, pad + cpad, ty, cinner, scale, "Runtime",
                    ok ? "installed" : "missing", ok ? COL_OK : COL_WARN);
-            (void)line;
         }
     }
 
@@ -527,7 +602,11 @@ ui_action_t ui_hit_test_launcher(const ui_layout_t *layout, ui_view_t view,
         return UI_ACT_NONE;
     }
     if (pt_in_rect(layout->btn_primary, x, y)) {
-        return layout->primary_is_stop ? UI_ACT_STOP : UI_ACT_LAUNCH;
+        return layout->primary_action;
+    }
+    if (pt_in_rect(layout->btn_import, x, y)) return UI_ACT_IMPORT;
+    for (int i = 0; i < ISWS_APP_COUNT; i++) {
+        if (pt_in_rect(layout->btn_app[i], x, y)) return (ui_action_t)(UI_ACT_SELECT_FIRST + i);
     }
     if (pt_in_rect(layout->btn_refresh, x, y)) return UI_ACT_REFRESH;
     if (pt_in_rect(layout->btn_log, x, y))     return UI_ACT_VIEW_LOG;

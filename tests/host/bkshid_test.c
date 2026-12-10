@@ -1,7 +1,7 @@
-/* bkshid_test.c: host unit test for the BackBoard HID fake
+/* bkshid_test.c: host unit test for the task 018 lane B fake
  * (bkshid.c: in-process com.apple.backboard.hid-services.xpc).
  *
- * What it covers:
+ * What it covers (contract lane-a-bks-hid.md section 8):
  *   1. Connect handshake: success reply, CID echoed, CIDr true,
  *      "error" 0 (fakeboard connect shape); state connected.
  *   2. Unknown selector: benign success reply (CID echoed, CIDr
@@ -11,7 +11,7 @@
  *      selector counts and still replies success when the flag is
  *      clear (the reply must never depend on the diagnostic flag).
  *   4. Teardown kind ("invalidate") clears connected and txn_open.
- *   5. A second connect re-marks the connection and
+ *   5. A second connect (lane A O5) re-marks the connection and
  *      counts again without disturbing state.
  *   6. Malformed input: array root gets SVCHOST_ERR_BAD_MESSAGE;
  *      empty dict gets an empty-dict success reply.
@@ -29,9 +29,9 @@
  *  10. Fuzz the direct handler (1000 mutated/truncated inputs):
  *      no crash, return code always 0 or SVCHOST_ERR_*.
  *
- * The selector spellings in scenario 3 are heuristic inputs,
- * not facts: the real spellings come from the first device trace.
- * The test pins the fallback behaviour, not the
+ * The selector spellings in scenarios 3 are the heuristic inputs,
+ * not facts: the real spellings come from the first device trace
+ * (lane A O2/O3). The test pins the fallback behaviour, not the
  * spellings: any selector must get a benign success reply.
  *
  * Build (from the tree root; host-shim linux.h first on -I path):

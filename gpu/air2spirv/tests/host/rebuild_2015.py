@@ -3,6 +3,7 @@
 hex dump printed in zhuowei's writeup, and write it to the given path.
 
 Source: https://worthdoingbadly.com/metalbitcode/ (2018-08-25).
+The compiled HelloTriangle sample is covered by the adjacent HelloTriangle-LICENSE.txt.
 The article prints the first 0x1a0 bytes of the file (header, function
 list, metadata sections, start of the first bitcode module) and states
 the rest: file size 0x1532, first bitcode module at 0x182 size 0xaf0,

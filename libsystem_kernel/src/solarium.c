@@ -1,6 +1,5 @@
 /*
- * solarium.c: Liquid Glass (Solarium) decision model. See solarium.h
- * for the rule and its evidence.
+ * solarium.c: Liquid Glass (Solarium) decision model. See solarium.h for the rule.
  *
  * Freestanding: integer logic only, no libc calls, no file I/O.
  */

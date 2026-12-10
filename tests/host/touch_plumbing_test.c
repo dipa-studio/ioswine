@@ -1,6 +1,6 @@
 /*
- * touch_plumbing_test.c - Host unit tests for presenter-side
- * touch protocol + hidevent plumbing.
+ * touch_plumbing_test.c - Host unit tests for lane 08 (presenter-side
+ * touch protocol + hidevent plumbing).
  *
  * Plain cc + ASan/UBSan on Linux host. Covers:
  *   1. touch_input mapper: single tap, letterbox rule, CANCEL-all,
@@ -478,12 +478,12 @@ static void *mock_objc_msgSend(void *obj, void *sel, void *arg1, void *arg2) {
                 g_last_children[i] = *ev->children[i];
             }
         }
-        /* Route A wrapper: real UIKit forwards the retained
+        /* Route A wrapper (lane 01): real UIKit forwards the retained
          * event to _receiveHIDEventInternal: on the fetch thread and
          * the dispatcher then drains into sendEvent:. The mock runs
          * that chain synchronously so the test observes it end to
-         * end. Children carry NORMALIZED [0,1] coordinates;
-         * mock_receive_internal multiplies by the window size
+         * end. Children carry NORMALIZED [0,1] coordinates (lane 01
+         * fix); mock_receive_internal multiplies by the window size
          * (360x800 pt) before hit-testing. */
         mock_receive_internal(obj, ev);
         mock_drain_events(obj, &g_fake_env_obj);
@@ -589,8 +589,8 @@ static void mock_receive_internal(void *fetcher, void *event) {
         g_last_received = *ev;
         for (int i = 0; i < ev->n_children && i < MAX_MOCK_CHILDREN; i++) {
             g_last_children[i] = *ev->children[i];
-            /* Children carry NORMALIZED [0,1] coordinates:
-             * the tap point (107, 791) pt is (107/360, 791/800)
+            /* Children carry NORMALIZED [0,1] coordinates (lane 01
+             * fix): the tap point (107, 791) pt is (107/360, 791/800)
              * in normalized units. The old window-point comparison
              * (x near 107, y near 791) could never match again. */
             if (fabs(ev->children[i]->x - 107.0 / 360.0) < 0.003 &&
@@ -1202,7 +1202,7 @@ static void test_reader_stale_timestamp(void) {
     touch_test_drop_counts(&rf, &inv, &stale, &cancel);
     CHECK(stale == 1);
     /* The finger did not move to the stale position. Children carry
-     * NORMALIZED [0,1] coordinates: the DOWN at client
+     * NORMALIZED [0,1] coordinates (lane 01 fix): the DOWN at client
      * (540, 1200) in a 1080x2400 client is (0.5, 0.5). */
     CHECK_NEAR(g_last_children[0].x, 0.5, 1e-6);
     CHECK_NEAR(g_last_children[0].y, 0.5, 1e-6);
@@ -1318,6 +1318,83 @@ static void test_ring_full_and_invalid_counts(void) {
     CHECK(rf == 0);
 }
 
+static void test_touch_ring_move_first_eviction(void) {
+    /* 1. touch.c 256-entry guest ring: fill with DOWN(0) + DOWN(1) + 254
+     * alternating MOVEs (so coalescing doesn't collapse them), then push
+     * UP(0) and CANCEL(1). Both UP and CANCEL must succeed by evicting
+     * the oldest MOVEs, leaving zero stuck fingers after drain. */
+    setup_touch();
+    g_fake_touch_count = 1;
+    g_defer_dispatch = 1;
+
+    isws_touch_t d0 = { .action = ISWS_TOUCH_DOWN, .pointer_id = 0,
+                        .pointer_count = 1, .x = 200.0f, .y = 400.0f,
+                        .timestamp_ns = 1000 };
+    isws_touch_t d1 = { .action = ISWS_TOUCH_DOWN, .pointer_id = 1,
+                        .pointer_count = 2, .x = 600.0f, .y = 400.0f,
+                        .timestamp_ns = 1001 };
+    CHECK(touch_test_process_touch(&d0, 1080, 2400) == 0);
+    CHECK(touch_test_process_touch(&d1, 1080, 2400) == 0);
+    for (int i = 0; i < 254; i++) {
+        isws_touch_t mv = { .action = ISWS_TOUCH_MOVE,
+                            .pointer_id = (uint32_t)(i & 1),
+                            .pointer_count = 2,
+                            .x = 200.0f + (float)i, .y = 400.0f,
+                            .timestamp_ns = 1002 + i };
+        CHECK(touch_test_process_touch(&mv, 1080, 2400) == 0);
+    }
+    /* Ring is now at 256/256. UP(0) and CANCEL(1) must evict oldest MOVEs. */
+    isws_touch_t u0 = d0;
+    u0.action = ISWS_TOUCH_UP;
+    u0.pointer_count = 1;
+    u0.timestamp_ns = 2000;
+    isws_touch_t c1 = d1;
+    c1.action = ISWS_TOUCH_CANCEL;
+    c1.pointer_count = 0;
+    c1.timestamp_ns = 2001;
+    CHECK(touch_test_process_touch(&u0, 1080, 2400) == 0);
+    CHECK(touch_test_process_touch(&c1, 1080, 2400) == 0);
+
+    uint64_t rf = 0, inv = 0, stale = 0, cancel = 0;
+    touch_test_drop_counts(&rf, &inv, &stale, &cancel);
+    CHECK(rf == 2);
+
+    g_defer_dispatch = 0;
+    drain_deferred();
+    CHECK(touch_test_fingers_down() == 0);
+    CHECK(g_created_count == g_released_count);
+
+    /* 2. present.c receive queue: DOWN followed by 100 MOVEs + UP must
+     * never evict the DOWN or the UP. */
+    present_test_reset_rx();
+    uint8_t pay[ISWS_TOUCH_PAYLOAD_SIZE];
+    isws_encode_touch(pay, sizeof(pay), &d0);
+    feed_msg(ISWS_MSG_TOUCH, pay, sizeof(pay));
+    for (int i = 0; i < 100; i++) {
+        isws_touch_t mv = { .action = ISWS_TOUCH_MOVE, .pointer_id = 0,
+                            .pointer_count = 1, .x = 200.0f + (float)i,
+                            .y = 400.0f, .timestamp_ns = 2000 + i };
+        isws_encode_touch(pay, sizeof(pay), &mv);
+        feed_msg(ISWS_MSG_TOUCH, pay, sizeof(pay));
+    }
+    isws_encode_touch(pay, sizeof(pay), &u0);
+    feed_msg(ISWS_MSG_TOUCH, pay, sizeof(pay));
+
+    int got_down = 0, got_up = 0, got_move = 0, total = 0;
+    present_event_t ev;
+    while (present_poll_event(&ev) == 1) {
+        total++;
+        if (ev.u.touch.action == ISWS_TOUCH_DOWN) got_down++;
+        else if (ev.u.touch.action == ISWS_TOUCH_UP) got_up++;
+        else if (ev.u.touch.action == ISWS_TOUCH_MOVE) got_move++;
+    }
+    CHECK(total == PRESENT_EVENT_QUEUE_LEN);
+    CHECK(got_down == 1);
+    CHECK(got_up == 1);
+    CHECK(got_move == PRESENT_EVENT_QUEUE_LEN - 2);
+    present_test_reset_rx();
+}
+
 /* ------------------------------------------------------------------ */
 /* hidevent / touch.c finger-table agreement                          */
 /* ------------------------------------------------------------------ */
@@ -1363,7 +1440,7 @@ static void test_hidevent_touch_agreement(void) {
     check_tables_agree("move0");
     /* Child positions agree: hidevent child coords are IOFixed 16.16
      * (0.25 -> 16384), touch.c child coords are NORMALIZED [0,1]
-     * (the old code carried window points). */
+     * (lane 01 fix; the old code carried window points). */
     CHECK(isws_rd_u32le(out + 104 + 16) == 16384u);
     CHECK(isws_rd_u32le(out + 104 + 20) == 16384u);
     CHECK_NEAR(g_last_children[0].x, 0.25, 1e-6);
@@ -1512,7 +1589,7 @@ static void test_fuzz_hidevent(void) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Dest-rect agreement, device-log replay, pump-through */
+/* 020 lane 08: dest-rect agreement, device-log replay, pump-through */
 /* ------------------------------------------------------------------ */
 
 /* The frame blit and the touch mapper must agree on geometry by
@@ -1597,7 +1674,7 @@ static void test_dest_rect_touch_agreement(void) {
     CHECK_NEAR(cx, 1439.0, 1e-3);
     CHECK_NEAR(cy, 3199.0, 1e-3);
 
-    /* Integral bars (letterbox case): 1080x1920 on 1440x3200,
+    /* Integral bars (019 letterbox case): 1080x1920 on 1440x3200,
      * offset_y = 320 exactly. The bar/frame boundary is exact in
      * both the old and the new math; pin it so a regression shows. */
     CHECK(isws_compute_mapping(1440, 3200, 1080, 1920, 0, &m) == 0);
@@ -1609,15 +1686,16 @@ static void test_dest_rect_touch_agreement(void) {
 }
 
 
-/* Device-log coordinate replay: every pairable (x, y, nx, ny)
+/* Device-log coordinate replay (020): every pairable (x, y, nx, ny)
  * from touch-019-selftest.txt (61 pairs) and
  * touch-019-interactive.txt (24 pairs). The wire client pixels are
  * reconstructed from the hid-built milli-units for the 1440x3200
  * client (wire_x = nx * 1440 / 1000, wire_y = ny * 3200 / 1000);
  * touch_map_coords must reproduce the logged window point (x, y)
- * and the logged milli-units exactly: nx = x/360*1000 and ny = y/800*1000
- * within the rounding of the two log lines. All 85 pairs pass on the
- * original code; any future presenter change that shifts the mapping by
+ * and the logged milli-units exactly. This is the check the task
+ * asked for: nx = x/360*1000 and ny = y/800*1000 within the
+ * rounding of the two log lines. All 85 pairs pass on the 019
+ * code; any future presenter change that shifts the mapping by
  * more than half a milli-unit fails here. */
 static const struct { int x, y, nx, ny; } g_device_pairs[] = {
     { 77, 787, 213, 984 }, /* down id=0 */
@@ -1874,7 +1952,7 @@ static const device_tap_t g_device_taps_interactive[] = {
     { ISWS_TOUCH_UP, 0, 621, 288, 35212389825836LL },
 };
 
-/* Pump-through: presenter DOWN -> wire payload -> LSK
+/* Pump-through (020): presenter DOWN -> wire payload -> LSK
  * touch.c, replaying the exact device DOWN/UP taps. The Android
  * screen pixels are reconstructed from the hid-built milli-units
  * for the exact-fit device mapping (screen 1440x3200, client
@@ -1996,6 +2074,7 @@ int main(int argc, char **argv) {
     test_selftest_sendevent_count();
     test_move_log_sampling_and_detail();
     test_ring_full_and_invalid_counts();
+    test_touch_ring_move_first_eviction();
     test_hidevent_touch_agreement();
     test_dest_rect_touch_agreement();
     test_device_log_coordinates();

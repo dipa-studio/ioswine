@@ -4,17 +4,36 @@
 #include "loader/sys.h"
 
 int rt_log_enabled = 0;
+int rt_boot_timing;
 
-/* Memory operations using byte loops with asm barriers to prevent
-   the compiler from generating calls to library builtins. */
+void rt_boot_stage(const char *next) {
+    static const char *previous;
+    static uint64_t start_ns, previous_ns;
+    if (!rt_boot_timing) return;
 
-void *memcpy(void *d, const void *s, size_t n) {
+    struct linux_timespec ts;
+    long r = sys2(SYS_clock_gettime, CLOCK_MONOTONIC, &ts);
+    if (r < 0) {
+        ldprintf(2, "[boot-timing] clock=CLOCK_MONOTONIC error=%ld\n", r);
+        rt_boot_timing = 0;
+        return;
+    }
+    uint64_t now_ns = (uint64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+    if (!previous) start_ns = previous_ns = now_ns;
+    ldprintf(2, "[boot-timing] clock=CLOCK_MONOTONIC now_ns=%lu elapsed_ns=%lu "
+                "completed=%s duration_ns=%lu entering=%s\n",
+             now_ns, now_ns - start_ns, previous ? previous : "none", now_ns - previous_ns, next);
+    previous = next;
+    previous_ns = now_ns;
+}
+
+/* The loader builds with -ffreestanding -fno-builtin. Let the compiler
+   vectorize non-overlapping copies, particularly the TLS text pages. */
+void *memcpy(void *restrict d, const void *restrict s, size_t n) {
     unsigned char *dst = (unsigned char *)d;
     const unsigned char *src = (const unsigned char *)s;
-    for (size_t i = 0; i < n; i++) {
+    for (size_t i = 0; i < n; i++)
         dst[i] = src[i];
-        __asm__ volatile("" : : : "memory");
-    }
     return d;
 }
 

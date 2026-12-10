@@ -1,0 +1,9 @@
+--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-ios ]
+install-name: '/usr/lib/libSystem.B.dylib'
+exports:
+  - targets: [ arm64-ios ]
+    symbols: [ _socket, _connect, _close, _setsockopt, _getsockopt, _sendto, _recvfrom, _inet_pton,
+               _clock_gettime, _usleep, ___error, _strlen, _strcmp, _memcmp, _strtol, _printf, _fflush ]
+...

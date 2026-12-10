@@ -1,0 +1,9 @@
+--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-ios ]
+install-name: '/usr/lib/libSystem.B.dylib'
+exports:
+  - targets: [ arm64-ios ]
+    symbols: [ _printf, _fflush, _freopen, ___stderrp, __Unwind_Resume,
+               _bootstrap_port, _bootstrap_look_up, _mach_task_self_, _mach_port_deallocate ]
+...

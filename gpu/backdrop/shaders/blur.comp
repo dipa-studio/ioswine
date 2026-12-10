@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: MIT
+#version 450
+layout(local_size_x=8, local_size_y=8) in;
+layout(set=0, binding=0) uniform sampler2D src;
+layout(set=0, binding=1, rgba8) uniform writeonly image2D dst;
+layout(push_constant) uniform Gaussian {
+    ivec2 size; ivec2 axis;
+    vec2 taps[12]; // (bilinear distance, normalized sum of adjacent weights)
+    int count; float center; ivec2 origin;
+} p;
+void main() {
+    ivec2 id = p.origin + ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(id, p.size))) return;
+    vec2 at = vec2(id) + 0.5, inv = 1.0 / vec2(textureSize(src, 0));
+    vec2 last = vec2(p.size) - 0.5;
+    vec4 color = textureLod(src, at * inv, 0.0) * p.center;
+    for (int i = 0; i < p.count; ++i) {
+        vec2 off = p.axis * p.taps[i].x;
+        // Clamp to this record's work area, not the reusable slot capacity.
+        color += (textureLod(src, clamp(at - off, vec2(0.5), last) * inv, 0.0) +
+                  textureLod(src, clamp(at + off, vec2(0.5), last) * inv, 0.0)) * p.taps[i].y;
+    }
+    imageStore(dst, id, color);
+}

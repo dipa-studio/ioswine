@@ -1,6 +1,6 @@
 /*
  * turnip_test.c: host test for the vkshim -> turnip stub -> socket ->
- * gpu-helper -> real Vulkan round-trip.
+ * gpu-helper -> real Vulkan round-trip (task 013, Lane C).
  *
  * Starts the helper in host mode (Mesa llvmpipe via the system
  * libvulkan), loads the vkshim through turnip_get_proc_addr, asserts

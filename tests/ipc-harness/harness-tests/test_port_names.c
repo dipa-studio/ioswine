@@ -1,5 +1,6 @@
 /*
- * test_port_names.c - scenario 3: port name reuse / uniqueness.
+ * test_port_names.c - scenario 3: port name reuse / uniqueness
+ * (task 011, Wave 2, Harness-Tests lane).
  *
  * Verifies that destroying a port and allocating a new one yields a
  * different name (the generation bump, ipc.c:477, enforced on lookup

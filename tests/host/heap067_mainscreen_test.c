@@ -1,5 +1,5 @@
 /*
- * heap067_mainscreen_test.c - host test for the
+ * heap067_mainscreen_test.c - host test for the ioswine 067 lane 06
  * +[UIScreen mainScreen] hook in mainscreen.{c,h}.
  *
  * What it proves:
@@ -21,7 +21,9 @@
  *     screen object is in the array, the hook waits for the screen
  *     too;
  * (g) the install is idempotent and IOSWINE_NO_MAINSCREEN=1
- *     disables it.
+ *     disables it;
+ * (h, i) UIKit may publish a screen before the workspace handshake;
+ * (j) a queued scene alone does not bypass the empty-screen guard.
  *
  * The mock ObjC runtime below is deliberately small: one class
  * (UIScreen) with a class-method table, selector interning by name
@@ -97,8 +99,12 @@ static int g_scene_expected = 1;
 static int g_screen_count = 0;      /* screens array length */
 static int g_throws = 0;            /* mock mainScreen throws */
 static uint32_t g_slept_ms = 0;     /* total ms the hook slept */
+static uint32_t g_publish_screen_ms; /* publish without a scene at this poll */
 static const char *g_env_wait_ms = NULL;
 static const char *g_env_no_ms = NULL;
+static const char *g_env_boot_timing = NULL;
+static char g_log_buf[4096];
+static size_t g_log_len = 0;
 
 static void *mock_screen_obj = (void *)(uintptr_t)0x5c4e9a1;
 
@@ -128,18 +134,25 @@ static void mock_sleep_ms_fn(uint32_t ms) {
     nanosleep(&ts, NULL);
     state_lock();
     g_slept_ms += ms;
+    if (g_publish_screen_ms && g_slept_ms >= g_publish_screen_ms) g_screen_count = 1;
     state_unlock();
 }
 
 static const char *mock_getenv_fn(const char *name) {
     if (streq(name, "IOSWINE_MAINSCREEN_WAIT_MS")) return g_env_wait_ms;
     if (streq(name, "IOSWINE_NO_MAINSCREEN")) return g_env_no_ms;
+    if (streq(name, "IOSWINE_BOOT_TIMING")) return g_env_boot_timing;
     return NULL;
 }
 
 static void mock_log_fn(const char *msg, size_t len) {
-    (void)msg;
-    (void)len;
+    state_lock();
+    if (msg && g_log_len + len < sizeof(g_log_buf)) {
+        memcpy(g_log_buf + g_log_len, msg, len);
+        g_log_len += len;
+        g_log_buf[g_log_len] = '\0';
+    }
+    state_unlock();
 }
 
 /* ------------------------------------------------------------------ */
@@ -301,8 +314,12 @@ static void test_reset(void) {
     g_screen_count = 0;
     g_throws = 0;
     g_slept_ms = 0;
+    g_publish_screen_ms = 0;
     g_env_wait_ms = NULL;
     g_env_no_ms = NULL;
+    g_env_boot_timing = NULL;
+    g_log_len = 0;
+    g_log_buf[0] = '\0';
     state_unlock();
     mock_runtime_reset();
     mainscreen_test_configure(&g_ops);
@@ -461,6 +478,67 @@ int main(void) {
     CHECK_EQ_LL(mainscreen_install_hooks(), -1);
     CHECK(mainscreen_hooks_installed() == 0);
     CHECK(mainscreen_test_imp() == NULL);
+
+    /* (h) UIKit already has a screen. The workspace handshake cannot run
+     * on this thread until the call returns: no amount of sleep helps. */
+    test_reset();
+    g_env_wait_ms = "80";
+    g_screen_count = 1;
+    CHECK_EQ_LL(mainscreen_install_hooks(), 0);
+    CHECK(call_mainScreen() == mock_screen_obj);
+    CHECK_EQ_LL(g_throws, 0);
+    CHECK_EQ_LL(g_slept_ms, 0);
+
+    /* (i) Independent registration during the wait: observe the screen
+     * at the next poll, even if fakeboard remains NONE. */
+    test_reset();
+    g_env_wait_ms = "80";
+    g_publish_screen_ms = 20;
+    CHECK_EQ_LL(mainscreen_install_hooks(), 0);
+    CHECK(call_mainScreen() == mock_screen_obj);
+    CHECK_EQ_LL(g_throws, 0);
+    CHECK_EQ_LL(g_slept_ms, 20);
+
+    /* (j) A queued scene with no UIKit screen still gets its full grace. */
+    test_reset();
+    g_scene_state = MOCK_SCENE_CREATING;
+    CHECK_EQ_LL(mainscreen_install_hooks(), 0);
+    CHECK(call_mainScreen() == NULL);
+    CHECK_EQ_LL(g_throws, 1);
+    CHECK_EQ_LL(g_slept_ms, 500);
+    /* With IOSWINE_BOOT_TIMING unset, zero [boot-timing] output. */
+    CHECK(strstr(g_log_buf, "[boot-timing]") == NULL);
+
+    /* (k) Responsive short backoff + [boot-timing] mainscreen_wait:
+     * fast path emits zero [boot-timing], waiting path hits 5 ms
+     * (2 + 3 ms instead of 10 ms) and emits one-shot mainscreen_wait. */
+    test_reset();
+    g_env_boot_timing = "1";
+    g_screen_count = 1;
+    CHECK_EQ_LL(mainscreen_install_hooks(), 0);
+    CHECK(call_mainScreen() == mock_screen_obj);
+    CHECK_EQ_LL(g_slept_ms, 0);
+    CHECK(strstr(g_log_buf, "[boot-timing]") == NULL);
+
+    g_screen_count = 0;
+    g_env_wait_ms = "80";
+    g_publish_screen_ms = 5;
+    CHECK(call_mainScreen() == mock_screen_obj);
+    CHECK_EQ_LL(g_throws, 0);
+    CHECK_EQ_LL(g_slept_ms, 5);
+    CHECK(strstr(g_log_buf, "[boot-timing] clock=CLOCK_MONOTONIC tid=") != NULL);
+    CHECK(strstr(g_log_buf, "event=mainscreen_wait ") != NULL);
+    CHECK(strstr(g_log_buf, " wait_ms=5\n") != NULL);
+
+    /* Second waiting call does not duplicate the one-shot milestone. */
+    g_log_len = 0;
+    g_log_buf[0] = '\0';
+    g_screen_count = 0;
+    g_slept_ms = 0;
+    g_publish_screen_ms = 2;
+    CHECK(call_mainScreen() == mock_screen_obj);
+    CHECK_EQ_LL(g_slept_ms, 2);
+    CHECK(strstr(g_log_buf, "[boot-timing]") == NULL);
 
     printf("heap067_mainscreen_test: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures ? 1 : 0;

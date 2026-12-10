@@ -1,5 +1,6 @@
 /* POSIX named semaphores (in-process, futex-backed, Darwin ABI & errnos). */
 #include "linux.h"
+#include "lsk_klock.h"
 #include "errno.h"
 #include <stdint.h>
 #include <stddef.h>
@@ -37,6 +38,7 @@ static struct named_sem g_named_sems[MAX_NAMED_SEMS];
 static uint32_t g_sem_lock = 0;
 
 static inline void sem_lock(void) {
+    lsk_kenter();
     while (__atomic_exchange_n(&g_sem_lock, 1, __ATOMIC_ACQUIRE)) {
         sys4(SYS_futex, (long)&g_sem_lock, FUTEX_WAIT_PRIVATE, 1, 0);
     }
@@ -45,6 +47,7 @@ static inline void sem_lock(void) {
 static inline void sem_unlock(void) {
     __atomic_store_n(&g_sem_lock, 0, __ATOMIC_RELEASE);
     sys3(SYS_futex, (long)&g_sem_lock, FUTEX_WAKE_PRIVATE, 1);
+    lsk_kexit();
 }
 
 static int sem_streq(const char *a, const char *b) {

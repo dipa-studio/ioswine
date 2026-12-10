@@ -1,0 +1,8 @@
+--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-ios ]
+install-name: '/System/Library/Frameworks/Network.framework/Network'
+exports:
+  - targets: [ arm64-ios ]
+    symbols: [ _nw_protocol_options_access_handle, _nw_protocol_metadata_access_handle, _nw_protocol_options_copy ]
+...

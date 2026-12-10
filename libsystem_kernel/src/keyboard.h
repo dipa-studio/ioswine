@@ -1,7 +1,7 @@
 /*
  * keyboard.h - Android presenter IME to UIKit text input.
  *
- * Skeleton implementation. Activated only when
+ * Skeleton for ioswine 019 lane 06. Activated only when
  * IOSWINE_KEYBOARD=1. Delivers presenter text (ISWS_MSG_TEXT) and
  * hardware keys (ISWS_MSG_KEY) to the current first responder via
  * the UIKeyInput / UITextInput protocols, and asks the presenter to
@@ -19,7 +19,7 @@
 #include "protocol.h"
 #include "present.h"
 
-/* Text message kinds. */
+/* Text message kinds on the wire. */
 #define KB_TEXT_COMMIT  0u /* committed text: -[UIKeyInput insertText:] */
 #define KB_TEXT_MARKED  1u /* in-progress composition: -[UITextInput setMarkedText:selectedRange:] */
 #define KB_TEXT_UNMARK  2u /* end composition: -[UITextInput unmarkText] */
@@ -43,33 +43,54 @@
 #define KB_RETURN_SEND          3u
 #define KB_RETURN_DONE          4u
 
-/* Start the keyboard subsystem if IOSWINE_KEYBOARD=1; no-op otherwise.
- * Resolves ObjC/CF symbols and installs the UIResponder
- * becomeFirstResponder / resignFirstResponder tracking hooks. Safe
- * to call more than once. */
+/* IOSWINE_KEYBOARD=1 starts the presenter bridge and responder hooks.
+ * Independently, IOSWINE_KEYBOARD_OBSERVE=1 logs up to 32 main-thread native
+ * window/keyboard visibility and text-editing notifications (never text),
+ * including the native mode and current layout's window at focus/did-show.
+ * IOSWINE_KEYBOARD_LOCAL_TOUCH=1 enables the main-thread helpers below.
+ * All default off. Only the presenter bridge installs responder hooks. */
 void keyboard_init(void);
 
+/* Borrow the visible window of the existing automatic keyboard, or NULL.
+ * Use on UIKit's main thread inside an autorelease pool. Never creates a
+ * keyboard or window. The renderer still applies its normal filters. */
+void *keyboard_local_window(void);
+
+/* Direct UITouch injection, on the main thread. On Began (continuing_touch
+ * == NULL), return the keyboard window's hit view only if it belongs to the
+ * actual local keyboard in the app's scene. On continuation, keep the
+ * original UITouch.window and return NULL (the caller keeps its Began view).
+ * Update window and point together; on a miss or when disabled leave all
+ * three untouched. This does not send an event or insert any text. */
+void *keyboard_local_hit_test(void **window, double *x, double *y, void *continuing_touch);
+
 /* Handle one presenter event dispatched by the touch reader thread
- * (touch.c owns the socket pump and calls
+ * (see CONTRACT-NOTE.md: touch.c owns the socket pump and calls
  * this for PRESENT_EV_TEXT and PRESENT_EV_KEY). Returns 0 if the
  * event was consumed, 1 if it was ignored (no first responder,
  * unknown keycode), -1 on a bad argument. Never blocks. */
 int keyboard_handle_event(const present_event_t *ev);
 
-/* Deliver committed UTF-8 text to the current first responder.
+/* Deliver committed UTF-8 text to the current first responder,
+ * replacing its active marked text, if any.
  * Returns the number of Unicode scalar values delivered, 0 if there
  * is no text first responder (text dropped), -1 on invalid input
  * (NULL, empty, invalid UTF-8, embedded NUL). */
 int keyboard_commit_text(const char *utf8, size_t len);
 
-/* Set marked (composing) text. Falls back to keyboard_commit_text
- * when the responder implements UIKeyInput only. Returns scalars
- * set, 0 if no text responder, -1 on invalid input. */
+/* Set marked (composing) text with selectedRange {UTF-16 length, 0}.
+ * Falls back to keyboard_commit_text when the responder implements UIKeyInput
+ * only. Returns scalars set, 0 if no text responder, -1 on invalid input. */
 int keyboard_set_marked_text(const char *utf8, size_t len);
 
-/* End composition. No-op when nothing is marked. Returns 0, -1 on
- * missing symbols. */
+/* End composition (commits active marked text). No-op when nothing is
+ * marked. Returns 0, -1 on missing symbols. */
 int keyboard_unmark_text(void);
+
+/* Cancel active composition without committing it
+ * (-[UITextInput setMarkedText:nil selectedRange:{0, 0}]).
+ * No-op when nothing is marked. Returns 0, -1 on missing symbols. */
+int keyboard_cancel_marked_text(void);
 
 /* Delete up to count characters backwards. Stops early when the
  * responder reports hasText == false. Returns deletions performed,
@@ -108,6 +129,11 @@ uint64_t keyboard_dropped_count(void);
  * -1 if the input is not strict valid UTF-8 or contains U+0000.
  * Overlong forms, surrogates and values above U+10FFFF are invalid. */
 int keyboard_validate_utf8(const char *utf8, size_t len);
+
+/* Validate UTF-8 and return its UTF-16 code unit length (matching
+ * UIKit NSString.length / NSRange units: BMP scalars = 1, non-BMP
+ * surrogate pairs = 2), or -1 on invalid input. */
+int keyboard_utf16_length(const char *utf8, size_t len);
 
 #ifdef KEYBOARD_HOST_TEST
 typedef struct {

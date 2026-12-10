@@ -1,6 +1,6 @@
 /*
  * attributegraph.h - SwiftUI AttributeGraph update-cycle precondition
- * tracker.
+ * tracker (task 021, lane 03).
  *
  * What this is for: on iOS, SwiftUI's graph update is driven by the
  * display link. The display-link callback advances the host's time
@@ -12,11 +12,11 @@
  * display-link creation itself faults on a nil display, x8=0), so the
  * first animated SwiftUI transaction (a cell tap) flushes with no
  * display/time source and faults in AG::Graph::UpdateStack::update
- * with the same nil-deref signature (device measurement
- * 2026-11-17: pc=0x1b6cecb70, x8=0, x0=1, x9=0x20).
+ * with the same nil-dereference signature in the device trace (
+ * pc=0x1b6cecb70, x8=0, x0=1, x9=0x20).
  *
- * This module tracks that precondition:
- *   - the display-link driver (cadisplay/carender) calls
+ * This module is the cross-lane contract for that precondition:
+ *   - the display-link driver (lane 02, cadisplay/carender) calls
  *     ag_note_display_tick() once per display tick that advances
  *     host time. The call site is the display-link fire path, after
  *     the tick is accepted, NOT the snapshot pump tick (the pump is
@@ -29,11 +29,11 @@
  *     time source; -1 means no tick yet, the update would run in
  *     the degraded context that faulted on device.
  *
- * Production wiring: lsk_cadisplay_vsync_tick()
+ * Production wiring (021 integrator): lsk_cadisplay_vsync_tick()
  * in cadisplay.c calls ag_note_display_tick() once per acted
  * engine tick, so ag_update_cycle_ready() goes 1 after the first
  * display-link tick and the guard opens. The host test
- * (tests/host/attributegraph_test.c) pins this behavior.
+ * (tests/host/attributegraph_test.c) pins this contract.
  *
  * Freestanding C11, no libc, no malloc, no __thread. The state is
  * plain aligned words; aligned 32/64-bit loads and stores are

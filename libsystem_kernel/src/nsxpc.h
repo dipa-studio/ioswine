@@ -1,5 +1,5 @@
 /*
- * nsxpc.h: NSXPC wire protocol encoder/decoder for ioswine.
+ * nsxpc.h: NSXPC wire protocol encoder/decoder for ioswine (task 039).
  *
  * Encapsulates the bplist17 serialization format used by Foundation's
  * NSXPCConnection in iOS 26.6.2 (build 23G90).
@@ -56,8 +56,19 @@ typedef struct {
 /* Public functions.                                                  */
 /* ------------------------------------------------------------------ */
 
-/* Return 1 if msg is an NSXPC message (contains "root" data or       */
-/* sequence/proxynum), 0 otherwise.                                   */
+/* Foundation carries its bplist in "root". For an out-of-line request,
+ * also require its flags; never dereference a client memory entry here. */
+static inline int nsxpc_has_root(xw_reader *msg, int request) {
+    xw_value root;
+    if (xw_dict_find(msg, "root", &root) != XW_OK || root.type != XW_TYPE_DATA ||
+        root.len < NSXPC_MAGIC_LEN) return 0;
+    if (root.ptr) return !__builtin_memcmp(root.ptr, NSXPC_MAGIC, NSXPC_MAGIC_LEN);
+    xw_value flags;
+    return root.desc != XW_NO_DESC && (!request ||
+           (xw_dict_find(msg, "f", &flags) == XW_OK && flags.type == XW_TYPE_UINT64));
+}
+
+/* Also recognizes NSXPC control messages by sequence/proxynum. */
 int nsxpc_is_message(xw_reader *msg);
 
 /* Parse an incoming NSXPC request message into req.                  */

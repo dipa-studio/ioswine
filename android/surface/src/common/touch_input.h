@@ -7,7 +7,7 @@
  * active-pointer table and emits one isws_touch_t per contact change
  * through the caller-supplied emit callback.
  *
- * Rules implemented here:
+ * Input mapping rules:
  *   - Android pointer ids are mapped to stable slots 0..ISWS_MAX_POINTERS-1
  *     first come, first served. A DOWN with no free slot is dropped and
  *     counted, never aliased onto another contact (F4).
@@ -49,6 +49,9 @@
 /* Historical MOVE samples carried per event (oldest first). */
 #define TI_MAX_HISTORY    8u
 
+/* Canceled Android pointer IDs tracked until physical UP/CANCEL/DOWN. */
+#define TI_MAX_CANCELED   (ISWS_MAX_POINTERS * 2u)
+
 typedef struct {
     uint32_t android_id; /* AMotionEvent pointer id */
     float x;             /* screen px (window coordinates) */
@@ -63,6 +66,7 @@ typedef struct {
     int64_t timestamp_ns;   /* CLOCK_MONOTONIC */
     ti_pointer_t pointers[ISWS_MAX_POINTERS];
     uint32_t history_count; /* 0..TI_MAX_HISTORY */
+    int64_t hist_time_ns[TI_MAX_HISTORY]; /* same clock as timestamp_ns; 0 if unavailable */
     /* history[h][i] is the h-th historical sample of pointers[i],
      * oldest first. Only the first pointer_count entries are used. */
     float hist_x[TI_MAX_HISTORY][ISWS_MAX_POINTERS];
@@ -78,8 +82,9 @@ typedef struct {
     uint32_t dropped_no_slot;      /* DOWN with no free slot */
     uint32_t dropped_unknown_up;   /* UP for a pointer with no slot */
     uint32_t dropped_dup_move;     /* identical MOVE suppressed */
-    uint32_t ignored_actions;      /* hover, button, scroll, unknown */
-    uint32_t cancel_all_sent;      /* CANCEL messages from cancel-all */
+    uint32_t ignored_actions;       /* hover, button, scroll, unknown */
+    uint32_t cancel_all_sent;       /* CANCEL messages from cancel-all */
+    uint32_t dropped_canceled_move; /* MOVE suppressed after geometry CANCEL */
 } ti_stats_t;
 
 typedef struct {
@@ -89,6 +94,14 @@ typedef struct {
     uint8_t slot_active[ISWS_MAX_POINTERS];
     float slot_last_x[ISWS_MAX_POINTERS]; /* last emitted client px */
     float slot_last_y[ISWS_MAX_POINTERS];
+    uint32_t canceled_android_id[TI_MAX_CANCELED];
+    uint8_t canceled_active[TI_MAX_CANCELED];
+    uint32_t canceled_next;
+    /* Contacts whose DOWN landed in a letterbox bar, with the side of the
+     * frame they would enter from (TI_EDGE_*): an edge swipe that slides
+     * in starts at that frame edge, where an iPhone's edge-pan begins. */
+    uint32_t bar_android_id[ISWS_MAX_POINTERS];
+    uint8_t bar_edge[ISWS_MAX_POINTERS];
     ti_stats_t stats;
 } ti_mapper_t;
 
@@ -98,9 +111,11 @@ void ti_mapper_init(ti_mapper_t *m);
 
 /* Install a new mapping. If contacts are active and the mapping geometry
  * changed, CANCEL is emitted for every active contact first (the client
- * coordinates of a contact do not survive a resize/rotation), then the
- * table is cleared and the new mapping installed. A mapping that is
- * identical to the current one is a no-op. */
+ * coordinates of a contact do not survive a resize/rotation), their Android
+ * pointer IDs are marked canceled so subsequent MOVEs are suppressed until
+ * physical UP/CANCEL (preventing a ghost DOWN at the rotated position), and
+ * the active table is cleared before installing the new mapping. A mapping
+ * that is identical to the current one is a no-op. */
 void ti_mapper_set_map(ti_mapper_t *m, const isws_info_t *map,
                        ti_emit_fn emit, void *emit_ctx);
 

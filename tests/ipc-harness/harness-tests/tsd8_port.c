@@ -1,6 +1,7 @@
 /*
  * tsd8_port.c - host port of the mach.c TSD[8] special-reply-port
- * logic. See tsd8_port.h for details and the aarch64 limitation.
+ * logic (task 011, Wave 2, Harness-Tests lane). See tsd8_port.h
+ * for the contract and the aarch64 limitation.
  *
  * No em dashes are used in this file.
  */

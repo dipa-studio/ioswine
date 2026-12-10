@@ -1,10 +1,63 @@
 #include "errno.h"
+#include "gap_log.h"
 #include <stdint.h>
 #include <stddef.h>
 
 extern int32_t *iosw_ref_errno;
+extern const char *lsk_getenv(const char *name);
+
+/* IOSWINE_ERRNO_LOG=1 (or =all): one deduplicated gap line per (errno,
+ * libsystem_kernel site) that set a failure errno, e.g.
+ *   [gap] kind=errno name=EACCES detail=lsk+0x1a2b4 caller=0x18f0e1234
+ * "lsk+" is the offset from this image's Mach-O header (llvm-symbolizer
+ * --obj=build/libsystem_kernel.dylib), caller the guest return address of
+ * the first hit. Count lines follow at 256, 512, ... and at exit. "1" skips
+ * the retry/poll errnos (EINTR, EAGAIN, EINPROGRESS, ETIMEDOUT). Compare a
+ * root and a non-root run of one app with tools/nonroot_diff.py. */
+extern const char __dso_handle;
+static int g_errno_log; /* 0 off, 1 failures, 2 all */
+
+void lsk_errno_log_init(void) {
+    const char *v = lsk_getenv("IOSWINE_ERRNO_LOG");
+    if (!v) return;
+    if (v[0] == '1' && !v[1]) g_errno_log = 1;
+    else if (v[0] == 'a' && v[1] == 'l' && v[2] == 'l' && !v[3]) g_errno_log = 2;
+}
+
+static const char *errno_name(int e) {
+    static const char names[][16] = {
+        "0", "EPERM", "ENOENT", "ESRCH", "EINTR", "EIO", "ENXIO", "E2BIG", "ENOEXEC", "EBADF",
+        "ECHILD", "EDEADLK", "ENOMEM", "EACCES", "EFAULT", "ENOTBLK", "EBUSY", "EEXIST", "EXDEV", "ENODEV",
+        "ENOTDIR", "EISDIR", "EINVAL", "ENFILE", "EMFILE", "ENOTTY", "ETXTBSY", "EFBIG", "ENOSPC", "ESPIPE",
+        "EROFS", "EMLINK", "EPIPE", "EDOM", "ERANGE", "EAGAIN", "EINPROGRESS", "EALREADY", "ENOTSOCK", "EDESTADDRREQ",
+        "EMSGSIZE", "EPROTOTYPE", "ENOPROTOOPT", "EPROTONOSUPPORT", "ESOCKTNOSUPPORT", "ENOTSUP", "EPFNOSUPPORT", "EAFNOSUPPORT", "EADDRINUSE", "EADDRNOTAVAIL",
+        "ENETDOWN", "ENETUNREACH", "ENETRESET", "ECONNABORTED", "ECONNRESET", "ENOBUFS", "EISCONN", "ENOTCONN", "ESHUTDOWN", "ETOOMANYREFS",
+        "ETIMEDOUT", "ECONNREFUSED", "ELOOP", "ENAMETOOLONG", "EHOSTDOWN", "EHOSTUNREACH", "ENOTEMPTY", "EPROCLIM", "EUSERS", "EDQUOT",
+        "ESTALE", "EREMOTE", "EBADRPC", "ERPCMISMATCH", "EPROGUNAVAIL", "EPROGMISMATCH", "EPROCUNAVAIL", "ENOLCK", "ENOSYS", "EFTYPE",
+        "EAUTH", "ENEEDAUTH", "EPWROFF", "EDEVERR", "EOVERFLOW", "EBADEXEC", "EBADARCH", "ESHLIBVERS", "EBADMACHO", "ECANCELED",
+        "EIDRM", "ENOMSG", "EILSEQ", "ENOATTR", "EBADMSG", "EMULTIHOP", "ENODATA", "ENOLINK", "ENOSR", "ENOSTR",
+        "EPROTO", "ETIME", "EOPNOTSUPP", "ENOPOLICY", "ENOTRECOVERABLE", "EOWNERDEAD", "EQFULL",
+    };
+    return e > 0 && e < (int)(sizeof(names) / sizeof(names[0])) ? names[e] : NULL;
+}
+
+__attribute__((noinline)) static void errno_log(int err, uint64_t site, uint64_t caller) {
+    if (g_errno_log == 1 && (err == 4 || err == 35 || err == 36 || err == 60)) return;
+    char name[24], detail[32];
+    const char *n = errno_name(err);
+    if (!n) n = iosw_gap_num(name, sizeof(name), "E#", (uint64_t)(uint32_t)err, 0);
+#if __has_feature(ptrauth_intrinsics)
+    site = (uint64_t)(uintptr_t)__builtin_ptrauth_strip((void *)(uintptr_t)site, 0);
+#endif
+    uint64_t base = (uint64_t)(uintptr_t)&__dso_handle;
+    iosw_gap_num(detail, sizeof(detail), "lsk+", site - base, 1);
+    iosw_gap("errno", n, detail, caller);
+}
 
 void set_errno(int err) {
+    if (__builtin_expect(g_errno_log != 0, 0) && err)
+        errno_log(err, (uint64_t)(uintptr_t)__builtin_return_address(0),
+                  (uint64_t)(uintptr_t)__builtin_return_address(1));
     uint64_t tsd = 0;
     __asm__ volatile("mrs %0, tpidr_el0" : "=r"(tsd));
     if (tsd) {

@@ -1,7 +1,8 @@
 #!/bin/sh
-# build.sh - build and run the ipc.c host harness smoke test.
+# build.sh - build and run the ipc.c host harness smoke test
+# (task 011, Wave 1, Lane C).
 #
-# Compiles ../ipc.c (unmodified) together
+# Compiles ../ipc.c (the patch lane's file, unmodified) together
 # with the harness (this directory) using plain cc, runs the smoke
 # test, then repeats the whole thing under ASan+UBSan. Exits
 # non-zero if any step fails.
@@ -9,7 +10,8 @@
 # Layout:
 #   harness/          this directory (linux.h shim, stub headers,
 #                      stubs.c, hook.{c,h}, harness_smoke.c)
-#   ../ipc.c ../ipc.h the files under test
+#   ../ipc.c ../ipc.h the files under test (do NOT edit them here;
+#                      the patch lane owns them in Wave 2)
 #   build/            plain build artifacts (created as needed)
 #   build-asan/       sanitizer build artifacts (created as needed)
 #
@@ -21,7 +23,7 @@
 #   ipc.c is built with -Wall -Wextra but WITHOUT -Werror: it has
 #     one pre-existing -Wunused-function warning
 #     (ipc_port_get_name_for_recv is static and currently unused).
-#     See README.md. The harness's own
+#     The patch lane owns that; see README.md. The harness's own
 #     files are built with -Werror.
 #
 # No em dashes are used in this file.

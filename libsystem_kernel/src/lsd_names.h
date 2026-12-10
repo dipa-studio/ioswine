@@ -1,6 +1,6 @@
 /*
  * lsd_names.h: the ONE wire-string table for the fake LaunchServices
- * daemon.
+ * daemon (task 009, S4 lane).
  *
  * Every service name, request key, reply key, record key and record
  * value the lsd service sends or reads lives here and nowhere else,
@@ -9,7 +9,7 @@
  * #defines.
  *
  * Tag on each entry: [src: ...] means the string (or the value) was
- * read from that public source.
+ * read from that public source or from a local ioswine document.
  * [guess] means inference, not verified; the string is our best
  * prediction of the wire form and must be checked against the first
  * device trace. Where a name is a
@@ -93,9 +93,10 @@
 /* Reply keys (all [guess] placeholders, see the file header).         */
 /* ------------------------------------------------------------------ */
 
-/* The svchost handler key: every reply carries "error"
+/* The svchost handler contract key: every reply carries "error"
  * (0 on success). Same spelling as DAEMON_KEY_ERROR in
- * daemon_names.h; duplicated here to keep this header self-contained. */
+ * daemon_names.h; duplicated here because that header does not
+ * compile until all five *_names.h files exist. */
 #define LSD_KEY_ERROR "error"
 /* List replies (allApplications, plug-ins) carry the array here. */
 #define LSD_KEY_RECORDS "records"
@@ -131,7 +132,7 @@
 /* ------------------------------------------------------------------ */
 /* Minimal bundle record: the running app (Aidoku 0.9-4).              */
 /* Values marked [src] are sourced; the rest are [guess] or read from */
-/* the app's own Info.plist at startup in a later revision.           */
+/* the app's own Info.plist at startup in a later revision. */
 /* ------------------------------------------------------------------ */
 
 /* [src: https://raw.githubusercontent.com/Aidoku/Aidoku/altstore/apps.json] */
@@ -153,9 +154,8 @@
  * [src: https://www.research.macpaw.com/articles/installed-applications-on-ios/];
  * their use as wire keys is [guess].
  *
- * Reply budget trim (2026-11-12, measured): the full record
- * does NOT fit in 1000 bytes of body, so only the keys below
- * are sent. Dropped: CFBundleName,
+ * Reply budget trim (2026-11-12, measured): the complete record does not fit in 1000 bytes of
+ * body, so only the keys below are sent. Dropped: CFBundleName,
  * CFBundleExecutable, MinimumOSVersion, applicationType,
  * isPlaceholder, LSApplicationHasRegistered,
  * LSApplicationReadyToBeFrontableKey, UIDeviceFamily. A dropped key
@@ -178,7 +178,7 @@
 /* URL construction. The bundle URL is "file://" + bundle container
  * root + "/Aidoku.app/"; the container URLs are "file://" + root +
  * "/". The container roots come from container.h at reply time, so
- * the two containers keep whatever UUIDs container.c assigns (they
+ * the two containers keep whatever UUIDs that lane assigns (they
  * must differ). */
 #define LSD_URL_FILE_PREFIX "file://"
 #define LSD_URL_SLASH "/"
@@ -186,3 +186,28 @@
 
 /* Verbatim trace prefix (bsxpc_log_dict) for incoming messages. */
 #define LSD_TRACE_PREFIX "[lsd]"
+
+/* 082: WebKit helper extension records (opt-in, IOSWINE_WEBKIT_HELPER=1).
+ * The bundle ids and extension point ids are measured strings of the
+ * pinned 23G90 cache (WebKit ProcessLauncher and BrowserEngineKit
+ * __cstring); which point belongs to which helper and the record keys
+ * below are [guess] like the rest of this placeholder protocol. The
+ * NSXPC selector is the measured redacted lookup that
+ * +[LSApplicationExtensionRecord(Redaction) redactedAppexRecordWithUUID:
+ * node:bundleIdentifier:platform:error:] (0x18171495c) sends to
+ * com.apple.lsd.mapdb. */
+#define LSD_WEBKIT_HELPER_ENV "IOSWINE_WEBKIT_HELPER"
+#define LSD_WK_WEBCONTENT_ID "com.apple.WebKit.WebContent"
+#define LSD_WK_NETWORKING_ID "com.apple.WebKit.Networking"
+#define LSD_WK_GPU_ID "com.apple.WebKit.GPU"
+#define LSD_WK_POINT_CONTENT "com.apple.web-browser-engine.content"
+#define LSD_WK_POINT_NETWORKING "com.apple.web-browser-engine.networking"
+#define LSD_WK_POINT_RENDERING "com.apple.web-browser-engine.rendering"
+#define LSD_WK_XPCSERVICES_DIR "/System/Library/Frameworks/WebKit.framework/XPCServices/"
+#define LSD_NSXPC_SEL_REDACTED_APPEX \
+    "getRedactedAppexRecordForSystemAppexWithUUID:node:bundleIdentifier:platform:completionHandler:"
+#define LSD_REC_IS_APPEX "isApplicationExtension"          /* [guess] */
+#define LSD_REC_EXTENSION_POINT "extensionPointIdentifier" /* [guess] */
+#define LSD_REC_EXECUTABLE "CFBundleExecutable"
+#define LSD_REC_PACKAGE_TYPE "CFBundlePackageType"
+#define LSD_REC_PACKAGE_TYPE_XPC "XPC!"

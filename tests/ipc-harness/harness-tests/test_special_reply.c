@@ -1,5 +1,6 @@
 /*
- * test_special_reply.c - scenario 4: special reply port (TSD[8]).
+ * test_special_reply.c - scenario 4: special reply port (M8, TSD[8])
+ * (task 011, Wave 2, Harness-Tests lane).
  *
  * Gets the special reply port, destroys it, and verifies the next
  * get returns a fresh valid port. This is the M8 case: mach.c's
@@ -7,7 +8,7 @@
  * returns it without re-validating the receive right
  * (mach.c:80-96), and lsk_mach_port_destroy clears TSD[2] only
  * (mach.c:376-389), so against the BASE logic the second get
- * returns the stale (destroyed) name. The fix addresses both
+ * returns the stale (destroyed) name. Patch item 6 fixes both
  * halves. The TSD[8] logic runs here through tsd8_port.{c,h}, a
  * host port of those two mach.c functions (the real code uses
  * `mrs tpidr_el0` and cannot run on the x86_64 host); see that

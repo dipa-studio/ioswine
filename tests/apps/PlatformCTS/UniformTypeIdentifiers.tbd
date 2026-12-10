@@ -1,0 +1,9 @@
+--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-ios ]
+install-name: '/System/Library/Frameworks/UniformTypeIdentifiers.framework/UniformTypeIdentifiers'
+exports:
+  - targets: [ arm64-ios ]
+    objc-classes: [ UTType ]
+    symbols: [ _UTTypeData ]
+...

@@ -22,9 +22,9 @@
  *   7. Insane INFO scales are ignored (too small and too large).
  *   8. Landscape INFO (rotation 90, 3200x1440 window): the frame
  *      follows the window (aspect-fit scale from INFO).
- *   9. Stale scale source (020): UIScreen scale 3.0 with INFO
- *      1440x3200: the frame is 1440x3200, and the INFO log names
- *      the bounds and the INFO screen size.
+ *   9. A real UIScreen scale (3.0) wins over a fractional INFO
+ *      scale; no session reset.
+ *  10. UIScreen fallback 1.0: INFO scale rounds to a whole scale.
  */
 #define SNAPSHOT_HOST_TEST 1
 
@@ -577,28 +577,36 @@ int main(void) {
     snapshot_test_tick();
     CHECK(g_present_w == 90 && g_present_h == 200);
 
-    /* 8. Landscape INFO (rotation 90, 3200x1440 window): aspect-fit
-     * scale from INFO, frame follows the window. */
+    /* 8. Landscape INFO (rotation 90, 3200x1440 window): the aspect-fit
+     * scale 1.8 rounds to a whole scale; the presenter fits the frame. */
     reset_all();
     build_fixture(1.0);
     set_info(3200, 1440, 360, 800, 1.8f, 90);
     snapshot_test_tick();
-    CHECK(g_present_w == 648 && g_present_h == 1440);
-    CHECK(g_present_stride == 648 * 4);
+    CHECK(g_present_w == 720 && g_present_h == 1600);
+    CHECK(g_present_stride == 720 * 4);
 
-    /* 9. Stale scale source (020): UIScreen scale 3.0, the value
-     * MobileGestalt used to report before it was aligned to the BKS
-     * fake, with INFO 1440x3200. The frame is 1440x3200, not
-     * 1080x2400: INFO wins, and the log names the bounds and the
-     * INFO screen size so the next device run shows which link
-     * supplied the scale. */
+    /* 9. A real UIScreen scale wins over INFO (review-input
+     * BUG-GEOM-FRAC-SCALE): zeus' letterboxed 1440x2826 window would
+     * give a fractional 3.53 frame scale for UIKit's @3 layers and
+     * reset the presenter session mid-boot. */
     reset_all();
     build_fixture(3.0);
-    set_info(1440, 3200, 360, 800, 4.0f, 0);
+    set_info(1440, 2826, 360, 800, 3.5325f, 0);
     snapshot_test_tick();
     CHECK(g_present_calls == 1);
+    CHECK(g_present_w == 1080 && g_present_h == 2400);
+    CHECK(strstr(g_log_buf, "presenter INFO") == NULL);
+    snapshot_test_tick();
+    CHECK(g_shutdown_calls == 0);
+
+    /* 10. UIScreen fallback 1.0 with a fractional INFO scale: whole. */
+    reset_all();
+    build_fixture(1.0);
+    set_info(1440, 2826, 360, 800, 3.5325f, 0);
+    snapshot_test_tick();
     CHECK(g_present_w == 1440 && g_present_h == 3200);
-    CHECK(strstr(g_log_buf, "[snapshot] scale from presenter INFO: 4000/1000 bounds=360x800 info=1440x3200 (UIScreen gave 3000/1000)") != NULL);
+    CHECK(strstr(g_log_buf, "[snapshot] scale from presenter INFO: 4000/1000 bounds=360x800 info=1440x2826 (UIScreen gave 1000/1000)") != NULL);
 
     snapshot_test_reset();
     printf("snapshot_geometry_test: %d checks, %d failures\n", g_checks, g_failures);

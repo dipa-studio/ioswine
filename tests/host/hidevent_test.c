@@ -1,5 +1,5 @@
 /*
- * hidevent_test.c - host test for hidevent.c.
+ * hidevent_test.c - host test for hidevent.c (ioswine task 010, lane B).
  *
  * Build (plain, from this directory):
  *   cc -std=c11 -Wall -Wextra -O1 -g \
@@ -17,7 +17,7 @@
  *   ./hidevent_test 100000     (fuzz iterations from argv[1])
  *
  * Golden vectors are byte-exact: every expected word is a literal
- * taken from captured HID event traces. The word
+ * recorded independently of the encoder. The word
  * layout is documented in the comment above the HID_PARENT macro.
  * IOFixed values used below were computed by hand from the IEEE-754
  * float values (double multiply by 65536, add 0.5, truncate):
@@ -73,13 +73,13 @@ static long g_failures = 0;
  *   w20 majorRadius  w21 minorRadius  w22 accuracy
  *   w23 generationCount  w24 willUpdateMask  w25 didUpdateMask
  *
- * Parent:
+ * Parent (Hand collection):
  *   size = total flat length, options 0x90003 (Absolute | Collection
  *   | range | displayIntegrated), transducerType 3, identity 0,
  *   eventMask == childEventMask == OR of children's masks,
  *   pressure 0, orientation Quality, radii 3.0 (0x30000),
  *   quality/density/irregularity 0.
- * Child down/move:
+ * Child down/move (Finger):
  *   size 104, options 0xB0001 (Absolute | range | touch |
  *   displayIntegrated), depth 1, transducerType 2, identity 2,
  *   mask 0x3 (down) or 0x4 (move), childEventMask 0, pressure 1.0

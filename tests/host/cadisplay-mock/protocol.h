@@ -61,7 +61,7 @@ extern "C" {
 #define ISWS_MSG_HELLO      1u
 #define ISWS_MSG_PRESENT    2u
 #define ISWS_MSG_GOODBYE    3u
-#define ISWS_MSG_KEYBOARD   4u /* client asks server to show/hide the soft keyboard */
+#define ISWS_MSG_KEYBOARD   4u /* client asks server to show/hide the soft keyboard (019 lane 06) */
 /* Server -> client */
 #define ISWS_MSG_READY      0x81u
 #define ISWS_MSG_FRAME_DONE 0x82u
@@ -70,7 +70,7 @@ extern "C" {
 #define ISWS_MSG_INFO       0x85u /* RESIZE / ROTATION / mapping update */
 #define ISWS_MSG_FOCUS      0x86u
 #define ISWS_MSG_ERROR      0x87u
-#define ISWS_MSG_TEXT       0x88u /* committed / marked text, or delete */
+#define ISWS_MSG_TEXT       0x88u /* committed / marked text, or delete (019 lane 06) */
 
 /* ------------------------------------------------------------------ */
 /* Payload structs (host-side API)                                     */
@@ -128,7 +128,7 @@ typedef struct {
 } isws_touch_t;
 
 /* Key codes: the v1 back key plus the hardware keys the keyboard
- * skeleton consumes. Values are Android AKEYCODE
+ * skeleton consumes (019 lane 06). Values are Android AKEYCODE
  * numbers, so the presenter forwards them unchanged. Printable
  * keys normally arrive as ISWS_MSG_TEXT, not as KEY events: the
  * Android IME delivers them through commitText, and only hardware
@@ -151,7 +151,7 @@ typedef struct {
     int64_t  timestamp_ns;
 } isws_key_t;
 
-/* Text input (ISWS_MSG_TEXT, server -> client).
+/* Text input (ISWS_MSG_TEXT, server -> client, 019 lane 06).
  * Wire payload: u32 kind, u32 count, then utf8_len = payload - 8
  * bytes of UTF-8 text (no NUL terminator). kind 0 = commit
  * (insertText:), 1 = marked composition (setMarkedText:), 2 =
@@ -173,8 +173,8 @@ typedef struct {
     size_t utf8_len;        /* payload bytes after the 8-byte fixed part */
 } isws_text_t;
 
-/* Keyboard visibility request (ISWS_MSG_KEYBOARD, client -> server).
- * The client sends it when a text field becomes or
+/* Keyboard visibility request (ISWS_MSG_KEYBOARD, client -> server,
+ * 019 lane 06). The client sends it when a text field becomes or
  * resigns first responder. traits is the KB_TRAIT_* bitfield (see
  * keyboard.h): bit 0 secure, bit 1 no autocorrect, bits 8..15
  * keyboard type, bits 16..23 return key type. frame_h_pts is the

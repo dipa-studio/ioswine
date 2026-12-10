@@ -7,25 +7,26 @@
  * can be corrected after the first device trace without touching any
  * logic. No wire-string literal appears in mg.c.
  *
- * Every obfuscated key below was verified against the formula
+ * The question-to-key formula for the observed cache is
  * (base64(md5("MGCopyAnswer" + question)) minus trailing "=="):
  * 49 of 49 known question/key pairs reproduce exactly.
- * Two keys were computed with the same formula: MetalCapability
- * and BluetoothAddress. The one key the formula does NOT reproduce
- * is the marketing-name anomaly Z/dqyWS6OZTRy10UcmUAhw, which is
- * copied verbatim (its plaintext question is unknown).
+ * Two keys the doc left uncomputed were computed with the same
+ * formula before shipping: MetalCapability and BluetoothAddress.
+ * The one key the formula does NOT reproduce is the marketing-name
+ * anomaly Z/dqyWS6OZTRy10UcmUAhw, which is copied verbatim as the
+ * doc directs (its plaintext question is unknown).
  *
- * [src] tags point at the DeepWiki MobileGestalt plist page.
+ * [src] marks observed keys or values from the DeepWiki MobileGestalt plist page.
  * [guess] marks values no public source pins for iPhone17,3.
  *
  * No em dashes are used in this file.
  */
 #pragma once
 
-/* Mach service name. */
+/* Mach service name [src: the MobileGestalt cache observations]. */
 #define MG_SERVICE_NAME "com.apple.mobilegestalt.xpc"
 
-/* Cache file location. The group
+/* Cache file location [src: the MobileGestalt cache observations]. The group
  * id is the directory name under Shared/SystemGroup on a real
  * device; container_group() maps it. */
 #define MG_CACHE_GROUP_ID "systemgroup.com.apple.mobilegestaltcache"
@@ -34,14 +35,14 @@
 /* Verbatim-trace prefix for bsxpc_log_dict. */
 #define MG_TRACE_PREFIX "[mg]"
 
-/* Top-level cache keys. */
+/* Top-level cache keys [src: the MobileGestalt cache observations]. */
 #define MG_KEY_CACHE_DATA "CacheData"
 #define MG_KEY_CACHE_EXTRA "CacheExtra"
 #define MG_KEY_CACHE_UUID "CacheUUID"
 #define MG_KEY_CACHE_VERSION "CacheVersion"
 
 /* CacheVersion must equal the running build or the cache is treated
- * as stale. */
+ * as stale [src: the MobileGestalt cache observations]. */
 #define MG_CACHE_VERSION "23G90"
 
 /* CacheUUID: the fixed value the bypass-device library reuses across
@@ -52,8 +53,9 @@
 /* Request and reply keys. The plain-dict request shape
  * {"question": "<question>"} is the only shape buildable without a
  * device trace and is probably wrong for the real NSXPC helper
- * [guess]. The reply key "answer" is likewise [guess]. The "error"
- * key follows the svchost handler interface (svchost.h). */
+ * [guess]. The reply key "answer" is
+ * likewise [guess: section 5.3]. The "error" key follows the
+ * svchost handler contract (svchost.h). */
 #define MG_REQ_KEY_QUESTION "question"
 #define MG_REPLY_KEY_ANSWER "answer"
 #define MG_REPLY_KEY_ERROR "error"
@@ -61,8 +63,8 @@
 /* ------------------------------------------------------------------ */
 /* Launch-time questions: question string, obfuscated CacheExtra key, */
 /* and string value where the answer is a string. Values are for      */
-/* iPhone17,3 / iOS 26.6.2 build 23G90, with main-screen answers      */
-/* matching the BKS fake (1080x2400 @ 3.0), not the iPhone panel.     */
+/* iPhone17,3 / iOS 26.6.2 build 23G90, with main-screen answers matching the BKS fake */
+/* (1080x2400 @ 3.0), not the iPhone panel [src: section 4.2].        */
 /* ------------------------------------------------------------------ */
 
 #define MG_Q_DEVICE_CLASS "DeviceClass"
@@ -106,7 +108,8 @@
 #define MG_Q_INTERNAL_BUILD "InternalBuild"
 #define MG_K_INTERNAL_BUILD "LBJfwOEzExRxzlAnSuI7eg"
 
-/* Same question as InternalBuild; key computed with the formula. */
+/* Same question as InternalBuild [src: the MobileGestalt cache observations];
+ * key computed with the section 2.3 formula. */
 #define MG_Q_APPLE_INTERNAL_INSTALL "AppleInternalInstallCapability"
 #define MG_K_APPLE_INTERNAL_INSTALL "9ZQAcDmoSgmTrmVL06N7hA"
 
@@ -204,8 +207,8 @@
 #define MG_V_DEVICE_COLOR "#e1e4e3"
 
 /* Main-screen answers match the BKS fake (1080x2400 @ 3.0), not the
- * iPhone panel (1179x2556 @ 3.0). Pitch 391 is the Xiaomi 12 Pro
- * panel density [guess]; class 8 is
+ * iPhone panel (1179x2556 @ 3.0) [src: the MobileGestalt cache observations].
+ * Pitch 391 is the Xiaomi 12 Pro panel density [guess]; class 8 is
  * the most recent iPhone data point (iPhone 6) [guess]. */
 #define MG_Q_MAIN_SCREEN_WIDTH "main-screen-width"
 #define MG_K_MAIN_SCREEN_WIDTH "g7YQ1Djxh4YiKlEeaoGhzg"
@@ -231,12 +234,12 @@
 #define MG_Q_MAIN_SCREEN_CANVAS_SIZES "MainScreenCanvasSizes"
 #define MG_K_MAIN_SCREEN_CANVAS_SIZES "ybGkijAwLTwevankfVzsDQ"
 
-/* Artwork sub-dict key. */
+/* Artwork sub-dict key [src: the MobileGestalt cache observations]. */
 #define MG_K_ARTWORK_TRAITS "oPeik/9e8lQWMszEjbPzng"
 #define MG_Q_ARTWORK_TRAITS "ArtworkTraits"
 
 /* ------------------------------------------------------------------ */
-/* Cache-only duplicate keys: Apple stores the same                  */
+/* Cache-only duplicate keys (section 2.4): Apple stores the same     */
 /* value under several obfuscated keys. These keys have no known      */
 /* plaintext question; they are filled in the cache file only.        */
 /* [src: DeepWiki MobileGestalt plist page].                           */
@@ -274,20 +277,24 @@
  * caches; its question is unknown [src: DeepWiki]. */
 #define MG_K_ZERO_52 "91LyMcx4z1w3SGVeqteMnA"
 
-/* GPU buffer-compression sub-dict key. */
+/* GPU buffer-compression sub-dict key [src: the MobileGestalt cache observations]. */
 #define MG_K_GPU_COMPRESSION "AoKnINTLPoKML3ctoP0AZg"
 
 /* ------------------------------------------------------------------ */
 /* Artwork sub-dict keys (human-readable, inside CacheExtra under    */
-/* MG_K_ARTWORK_TRAITS).                                              */
+/* MG_K_ARTWORK_TRAITS) [src: the MobileGestalt cache observations].          */
 /* ------------------------------------------------------------------ */
 
 #define MG_ART_DEVICE_IDIOM "ArtworkDeviceIdiom"
 #define MG_V_ART_DEVICE_IDIOM "phone"
 #define MG_ART_DEVICE_SUBTYPE "ArtworkDeviceSubType"
-/* [guess] 2778 is the iPhone13,4 value; iPhone17,3 is unpublished. */
-#define MG_V_ART_DEVICE_SUBTYPE 2778
+/* The subtype is the panel height in pixels: 2556 for the 393x852 pt
+ * @3 iPhone 14 Pro / 15 / 16 class (iPhone17,3). 2778 was the
+ * 428x926 pt iPhone13,4 value. */
+#define MG_V_ART_DEVICE_SUBTYPE 2556
 #define MG_ART_DEVICE_SCALE_FACTOR "ArtworkDeviceScaleFactor"
+/* Artwork class, not UIScreen.scale: App Store IPAs thinned for
+ * iPhone17,3 carry @3x renditions only, also under the @4 preset. */
 #define MG_V_ART_DEVICE_SCALE_FACTOR 3
 #define MG_ART_DISPLAY_GAMUT "ArtworkDisplayGamut"
 #define MG_V_ART_DISPLAY_GAMUT "P3"
@@ -325,9 +332,10 @@
     "universal-pARGB10101010-buffer-compression"
 
 /* ------------------------------------------------------------------ */
-/* Protected questions: denied, never fabricated. The                 */
-/* BluetoothAddress, UniqueChipID and MobileEquipmentIdentifier keys  */
-/* were computed with the formula.                                    */
+/* Protected questions: denied, never fabricated [src:               */
+/* the MobileGestalt cache observations]. The BluetoothAddress,      */
+/* UniqueChipID and MobileEquipmentIdentifier keys were computed     */
+/* with the section 2.3 formula.                                     */
 /* ------------------------------------------------------------------ */
 
 #define MG_Q_UNIQUE_DEVICE_ID "UniqueDeviceID"
@@ -348,9 +356,9 @@
 #define MG_K_MOBILE_EQUIPMENT_ID "xOEH0P1H/1jmYe2t54+5cQ"
 
 /* ------------------------------------------------------------------ */
-/* Dynamic questions: no static answer; the helper returns NULL.     */
-/* Keys computed with the formula; the cache file must not contain   */
-/* them.                                                              */
+/* Dynamic questions: no static answer; the helper returns NULL      */
+/* [src: the MobileGestalt cache observations]. Keys computed with the        */
+/* section 2.3 formula; the cache file must not contain them.        */
 /* ------------------------------------------------------------------ */
 
 #define MG_Q_BATTERY_CURRENT_CAPACITY "BatteryCurrentCapacity"

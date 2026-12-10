@@ -1,5 +1,5 @@
 /*
- * csops_names.h: wire-string table for csops.
+ * csops_names.h: the ONE wire-string table for the csops lane.
  *
  * Same pattern as fakeboard_names.h and daemon_names.h: every string
  * that is a wire value in the code signature / entitlements domain
@@ -9,7 +9,7 @@
  * plist grammar tokens, the entitlement keys and the bplist magic
  * are all defined here.
  *
- * XML element and entity names follow the Apple plist grammar.
+ * Entitlement keys and the Apple plist XML element and entity names.
  *
  * No em dashes are used in this file.
  */

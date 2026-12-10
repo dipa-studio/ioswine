@@ -59,18 +59,26 @@ static int bc_read_vbr(bc_reader_t *r, uint32_t width, uint64_t *out)
         return BC_ERR_BAD_VBR;
     for (;;) {
         uint64_t chunk;
+        uint64_t payload;
+        int more;
         int rc = bc_read_bits(r, width, &chunk);
         if (rc != BC_OK)
             return rc;
-        if (shift + width - 1 > 64)
+        if (shift >= 64)
             return BC_ERR_BAD_VBR;
-        if ((chunk & (1ULL << (width - 1))) != 0) {
-            value |= (chunk & ((1ULL << (width - 1)) - 1)) << shift;
-            shift += width - 1;
-        } else {
-            value |= chunk << shift;
-            break;
+        more = (chunk & (1ULL << (width - 1))) != 0;
+        payload = chunk & ((1ULL << (width - 1)) - 1);
+        /* Final chunk may straddle bit 64 (e.g. width=6 at shift=60 holds
+         * the top 4 bits of a 64-bit value); reject only if bits >= 64 are
+         * non-zero or a continuation chunk follows past 64 bits. */
+        if (shift + (width - 1) > 64) {
+            if (more || (payload >> (64 - shift)) != 0)
+                return BC_ERR_BAD_VBR;
         }
+        value |= payload << shift;
+        if (!more)
+            break;
+        shift += width - 1;
     }
     *out = value;
     return BC_OK;
@@ -138,8 +146,13 @@ static int bc_decode_abbrev(bc_reader_t *r, bc_abbrev_t *ab)
                 rc = bc_read_vbr(r, 5, &width);
                 if (rc != BC_OK)
                     return rc;
-                if (width < 1 || width > 32)
-                    return BC_ERR_BAD_OP;
+                if (enc == BC_OP_FIXED) {
+                    if (width > 32)
+                        return BC_ERR_BAD_OP;
+                } else {
+                    if (width < 2 || width > 32)
+                        return BC_ERR_BAD_OP;
+                }
                 op->value = width;
             } else {
                 op->value = 0;
@@ -221,9 +234,12 @@ static int bc_seed_abbrevs(bc_reader_t *r, uint32_t block_id)
 
 static int bc_add_op(bc_event_t *ev, uint64_t value)
 {
-    if (ev->op_count >= BC_MAX_OPERANDS)
-        return BC_ERR_TOO_MANY_OPS;
-    ev->ops[ev->op_count++] = value;
+    ev->total_ops++;
+    if (ev->op_count < BC_MAX_OPERANDS) {
+        ev->ops[ev->op_count++] = value;
+    } else {
+        ev->ops_truncated = 1;
+    }
     return BC_OK;
 }
 
@@ -283,6 +299,8 @@ static int bc_decode_abbrev_record(bc_reader_t *r, uint32_t abbrev_id,
                 return rc;
             if (first)
                 return BC_ERR_BAD_OP; /* code cannot be an array */
+            if (count > (uint64_t)r->size * 8u)
+                return BC_ERR_TRUNCATED;
             rc = bc_add_op(ev, count);
             if (rc != BC_OK)
                 return rc;
@@ -362,8 +380,9 @@ static int bc_decode_unabbrev_record(bc_reader_t *r, bc_event_t *ev)
     rc = bc_read_vbr(r, 6, &numops);
     if (rc != BC_OK)
         return rc;
-    if (numops > BC_MAX_OPERANDS)
-        return BC_ERR_TOO_MANY_OPS;
+    /* Cap absurd corrupt counts so a fuzzed stream cannot spin. */
+    if (numops > (uint64_t)r->size * 8u)
+        return BC_ERR_TRUNCATED;
     ev->code = (uint32_t)code;
     ev->abbrev_id = 0;
     for (i = 0; i < numops; i++) {
@@ -569,6 +588,21 @@ int bc_next(bc_reader_t *r, bc_event_t *ev)
             r->bi_target = (uint32_t)ev->ops[0];
         return BC_OK;
     }
+}
+
+char bc_char6_decode(uint32_t v)
+{
+    if (v < 26u)
+        return (char)('a' + v);
+    if (v < 52u)
+        return (char)('A' + (v - 26u));
+    if (v < 62u)
+        return (char)('0' + (v - 52u));
+    if (v == 62u)
+        return '.';
+    if (v == 63u)
+        return '_';
+    return '?';
 }
 
 const char *bc_error_string(int err)

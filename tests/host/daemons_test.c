@@ -1,4 +1,5 @@
-/* daemons_test.c: host test for daemons (combined simulator skeleton).
+/* daemons_test.c: host test for the task 009 INFRA lane (combined
+ * simulator skeleton).
  *
  * What it covers:
  *   1. bplist round-trip: a nested dict with every supported type.
@@ -25,17 +26,19 @@
  * port in a small static table and builds a reply {"error": 0}
  * with msgh_id 0x20000000 in the same buffer. Any other msgh_id
  * returns MACH_SEND_INVALID_DEST. daemons_init() is then called
- * for real (against the test stubs for the service inits)
+ * for real (against the test stubs for the wave-2 service inits)
  * and the ping service is driven directly with hand-built Mach
  * messages (header + XPC body from xw_builder). Every reply is
  * parsed with xw_reader and the fields are checked.
  *
  * Test-side wire keys: the ping service's keys ("ping", "payload",
- * "pong", "error") are defined here as TEST_* defines. The service .c files themselves never carry literals.
+ * "pong", "error") are defined here as TEST_* defines. They move
+ * to daemon_names.h / the service *_names.h tables when the wave-2
+ * lanes land; the service .c files themselves never carry literals.
  * The "error" key value is DAEMON_KEY_ERROR ("error", see
  * daemon_names.h).
  *
- * Build: The target linux.h
+ * Build (run from ~/workspace/ioswine/daemons). The target linux.h
  * is aarch64-only, so the build needs the host shim first on the
  * -I path (tests/host/host-shim/linux.h); it translates the
  * aarch64 syscall numbers the target code uses to host libc calls.
@@ -198,13 +201,13 @@ int ipc_msg(void *msg, uint64_t option, uint32_t send_size,
 }
 
 /* ------------------------------------------------------------------ */
-/* TEST STUBS for the service inits.                                  */
+/* TEST STUBS for the wave-2 service inits.                           */
 /*                                                                     */
 /* These are NOT the real services. Each stub records that it was     */
-/* called (in call order) and returns KERN_SUCCESS, so the test        */
-/* can prove daemons_init() wires the services in expected order.     */
-/*                                                                     */
-/*                                                                     */
+/* called (in call order) and returns KERN_SUCCESS, so the skeleton   */
+/* can prove daemons_init() wires the services in the service contract     */
+/* order. The wave-2 service lanes replace these stubs with the real  */
+/* <svc>.c files at integration; the stubs must be deleted then.      */
 /* ------------------------------------------------------------------ */
 
 static int g_stub_calls = 0;
@@ -216,6 +219,36 @@ static int g_stub_cfprefsd_order = 0;
 static int g_stub_notifyd_order = 0;
 static int g_stub_mg_order = 0;
 static int g_stub_lsd_order = 0;
+static int g_stub_dnssd_order = 0;
+static int g_stub_trust_order = 0;
+static int g_stub_audiosession_order = 0;
+
+int dnssd_init(void) {
+    g_stub_dnssd_order = ++g_stub_calls;
+    return KERN_SUCCESS;
+}
+
+int trust_bridge_init(void) {
+    g_stub_trust_order = ++g_stub_calls;
+    return KERN_SUCCESS;
+}
+
+int audio_remoteio_init(void) {
+    return KERN_SUCCESS;
+}
+
+int secitem_init(void) {
+    return KERN_SUCCESS;
+}
+
+int containermanager_init(void) {
+    return KERN_SUCCESS;
+}
+
+int audiosession_init(void) {
+    g_stub_audiosession_order = ++g_stub_calls;
+    return KERN_SUCCESS;
+}
 
 int cfprefsd_init(void) {
     g_stub_calls++;
@@ -1044,11 +1077,14 @@ static void scen_5_daemons_init(void) {
     CHECK(g_stub_notifyd_calls == 1);
     CHECK(g_stub_mg_calls == 1);
     CHECK(g_stub_lsd_calls == 1);
-    /* Call order: cfprefsd, notifyd, mg, lsd. */
+    /* Call order is fixed by the service contract: cfprefsd, notifyd, mg, lsd. */
     CHECK(g_stub_cfprefsd_order == 1);
     CHECK(g_stub_notifyd_order == 2);
     CHECK(g_stub_mg_order == 3);
     CHECK(g_stub_lsd_order == 4);
+    CHECK(g_stub_dnssd_order == 5);
+    CHECK(g_stub_trust_order == 6);
+    CHECK(g_stub_audiosession_order == 7);
     g_ping_port = svchost_lookup_port(SVCHOST_PING_SERVICE);
     CHECK(g_ping_port != MACH_PORT_NULL);
     CHECK(svchost_lookup_port("no.such.service") == MACH_PORT_NULL);
@@ -1060,6 +1096,9 @@ static void scen_5_daemons_init(void) {
     CHECK(g_stub_notifyd_calls == 2);
     CHECK(g_stub_mg_calls == 2);
     CHECK(g_stub_lsd_calls == 2);
+    CHECK(g_stub_dnssd_order == 12);
+    CHECK(g_stub_trust_order == 13);
+    CHECK(g_stub_audiosession_order == 14);
     CHECK(svchost_lookup_port(SVCHOST_PING_SERVICE) == g_ping_port);
     SCEN_END(5);
 }
@@ -1098,8 +1137,18 @@ static void scen_6_ping(void) {
     CHECK_RC(xw_as_string(&v, &s, &slen));
     CHECK(s != NULL && strcmp(s, "hello") == 0);
     /* Bootstrap-style shape: {"type": 7, "handle": 0, "message": "ping"}.
-     * Note: ping handler (svchost.c) checks slen == 5 (length includes
-     * the NUL), so the shape answers {"error": 0, "pong": true}. */
+     * NOTE: this used to answer {"error": 1}, not 0 (see below).
+     * ping handler (svchost.c, task 003) accepts the shape only when
+     * the "message" string arrives with length 4, but xw_as_string
+     * returns the length INCLUDING the NUL, so "ping" arrives with
+     * length 5 and the check never matches. That is a defect in the
+     * task-003 file, not in this lane's code (this lane must not
+     * modify the tree copies), so the test records the actual
+     * behaviour here and the finding goes to the coordinator.
+     * FIXED 2026-11-12 by the verifier: the deliverable's
+     * src/svchost.c copy now checks slen == 5 (length includes the
+     * NUL), so the shape answers {"error": 0, "pong": true} (the
+     * tree keeps the original). */
     {
         xw_builder b;
         int r = xw_builder_init(&b, body, sizeof(body));
@@ -1216,6 +1265,16 @@ static void scen_7_fuzz_ipc(void) {
             continue;
         }
         if (ret == 1 && reply_size > 0) {
+            /* A mutation can route the ping to the NSXPC-only endpoint. Its
+             * short response must release exactly the supplied reply right. */
+            mach_msg_header_t header, request;
+            memcpy(&request, scratch, sizeof(request));
+            memcpy(&header, reply, sizeof(header));
+            if (request.msgh_remote_port == svchost_lookup_port("com.apple.audio.AudioSession") &&
+                reply_size == sizeof(header) && header.msgh_size == reply_size &&
+                header.msgh_id == MACH_NOTIFY_SEND_ONCE && request.msgh_local_port &&
+                header.msgh_bits == MACH_MSG_TYPE_MOVE_SEND_ONCE &&
+                header.msgh_remote_port == request.msgh_local_port && !header.msgh_local_port) continue;
             if (reply_size < (uint32_t)sizeof(mach_msg_header_t) + 40) {
                 if (violations < 5) {
                     printf("\n  fuzz iter %d: short reply %u\n",
@@ -1300,14 +1359,153 @@ static void scen_8_fuzz_bplist(void) {
 /* main.                                                               */
 /* ------------------------------------------------------------------ */
 
+/* Minimal bplist17 reply with nil selector, void block type and empty
+ * arguments. The dispatcher must preserve the encoder's bytes exactly. */
+static const uint8_t void_reply[] = "bplist17\xa0\x1f\0\0\0\0\0\0\0"
+    "\xe0\x74v@?\0\xa0\x1f\0\0\0\0\0\0\0";
+
+static int build_void_reply(xw_reader *msg, xw_builder *out, void *ctx) {
+    (void)msg; (void)ctx;
+    int rc = xw_dict_begin(out);
+    if (!rc) rc = xw_dict_add_data(out, "root", void_reply, sizeof(void_reply) - 1);
+    if (!rc) rc = xw_dict_end(out);
+    return rc;
+}
+
+static int build_port_reply(xw_reader *msg, xw_builder *out, void *ctx) {
+    (void)msg; (void)ctx;
+    int rc = xw_dict_begin(out);
+    if (!rc) rc = xw_dict_add_mach_send(out, "endpoint", 1, MACH_MSG_TYPE_COPY_SEND);
+    if (!rc) rc = xw_dict_add_uint64(out, "id", 1);
+    if (!rc) rc = xw_dict_end(out);
+    return rc;
+}
+
+static void check_nsxpc_replies(void) {
+    /* A bplist17 invocation with one reply-block argument. No service is
+     * allowed to fabricate the signature or arguments of its reply block. */
+    static const uint8_t root[] = "bplist17\xa0\x27\0\0\0\0\0\0\0"
+        "\x74go:\0\x76v@:@?\0\xa0\x27\0\0\0\0\0\0\0\xe0";
+    uint8_t body[256], reply[256];
+    xw_builder b;
+    CHECK_RC(xw_builder_init(&b, body, sizeof(body)));
+    CHECK_RC(xw_dict_begin(&b));
+    CHECK_RC(xw_dict_add_data(&b, "root", root, sizeof(root) - 1));
+    CHECK_RC(xw_dict_add_uint64(&b, "f", 1));
+    /* Also exercise a handler that answers with a successful raw dict. */
+    CHECK_RC(xw_dict_add_bool(&b, "ping", 1));
+    CHECK_RC(xw_dict_end(&b));
+    mach_port_t ports[] = {svchost_lookup_port("com.apple.extensionkitservice"), g_ping_port, 0x9999};
+    for (unsigned i = 0; i < sizeof(ports) / sizeof(ports[0]); i++) {
+        uint32_t size = 0;
+        CHECK(ports[i] != MACH_PORT_NULL);
+        CHECK(deliver(ports[i], SIM_PING_PORT, body, xw_builder_len(&b), reply, sizeof(reply), &size) == 1);
+        mach_msg_header_t h;
+        memcpy(&h, reply, sizeof(h));
+        CHECK(size == sizeof(h) && h.msgh_size == size && h.msgh_id == MACH_NOTIFY_SEND_ONCE);
+        CHECK(h.msgh_remote_port == SIM_PING_PORT && !h.msgh_local_port);
+        CHECK(deliver(ports[i], MACH_PORT_NULL, body, xw_builder_len(&b), reply, sizeof(reply), &size) == 1);
+        CHECK(size == 0);
+    }
+    mach_port_t service = MACH_PORT_NULL;
+    CHECK_RC(svchost_register("test.nsxpc", build_void_reply, NULL, &service));
+    uint32_t size = 0;
+    CHECK(deliver(service, SIM_PING_PORT, body, xw_builder_len(&b), reply, sizeof(reply), &size) == 1);
+    xw_reader rd;
+    xw_envelope env;
+    xw_value value;
+    CHECK_RC(parse_reply(reply, size, &env, &rd));
+    CHECK_RC(xw_dict_find(&rd, "root", &value));
+    CHECK(value.type == XW_TYPE_DATA && value.len == sizeof(void_reply) - 1 &&
+          value.ptr && !memcmp(value.ptr, void_reply, value.len));
+
+    /* Invocation metadata with no usable root. A raw handler may even
+     * succeed (ping); its untyped dictionary cannot complete this block. */
+    CHECK_RC(xw_builder_init(&b, body, sizeof(body)));
+    CHECK_RC(xw_dict_begin(&b));
+    CHECK_RC(xw_dict_add_uint64(&b, "sequence", 9));
+    CHECK_RC(xw_dict_add_uint64(&b, "proxynum", 1));
+    CHECK_RC(xw_dict_add_string(&b, "replysig", "v@?"));
+    CHECK_RC(xw_dict_add_bool(&b, "ping", 1));
+    CHECK_RC(xw_dict_end(&b));
+    CHECK(deliver(g_ping_port, SIM_PING_PORT, body, xw_builder_len(&b), reply, sizeof(reply), &size) == 1);
+    mach_msg_header_t header;
+    memcpy(&header, reply, sizeof(header));
+    CHECK(size == sizeof(header) && header.msgh_id == MACH_NOTIFY_SEND_ONCE &&
+          header.msgh_remote_port == SIM_PING_PORT);
+
+    CHECK_RC(svchost_register("com.apple.audio.AudioSession", build_void_reply, NULL, &service));
+    CHECK(deliver(service, SIM_PING_PORT, body, 6, reply, sizeof(reply), &size) == 1);
+    memcpy(&header, reply, sizeof(header));
+    CHECK(size == sizeof(header) && header.msgh_id == MACH_NOTIFY_SEND_ONCE);
+
+    /* BoardServices BSNSXPCTransport: the NSXPC message travels as a nested
+     * dictionary ("BSNSXPCMessage") of a BSXPC message, and the raw reply
+     * dictionary goes to NSXPCDecoder. An {"error": 1} reply made YouTube
+     * throw "encoded data has been corrupted, there is no payload". */
+    mach_port_t extkit = svchost_lookup_port("com.apple.extensionkitservice");
+    CHECK(extkit != MACH_PORT_NULL);
+    CHECK_RC(xw_builder_init(&b, body, sizeof(body)));
+    CHECK_RC(xw_dict_begin(&b));
+    CHECK_RC(xw_dict_add_uint64(&b, "bsxpc_CID", 3));
+    CHECK_RC(xw_dict_add_dict_begin(&b, "BSNSXPCMessage"));
+    CHECK_RC(xw_dict_add_data(&b, "root", root, sizeof(root) - 1));
+    CHECK_RC(xw_dict_add_uint64(&b, "f", 1));
+    CHECK_RC(xw_dict_end(&b));
+    CHECK_RC(xw_dict_end(&b));
+    uint32_t nested_len = xw_builder_len(&b);
+    CHECK(deliver(extkit, SIM_PING_PORT, body, nested_len, reply, sizeof(reply), &size) == 1);
+    memcpy(&header, reply, sizeof(header));
+    CHECK(size == sizeof(header) && header.msgh_id == MACH_NOTIFY_SEND_ONCE &&
+          header.msgh_remote_port == SIM_PING_PORT && !header.msgh_local_port);
+    /* The ping handler succeeds with a raw dict: still no Foundation root. */
+    CHECK(deliver(g_ping_port, SIM_PING_PORT, body, nested_len, reply, sizeof(reply), &size) == 1);
+    memcpy(&header, reply, sizeof(header));
+    CHECK(size == sizeof(header) && header.msgh_id == MACH_NOTIFY_SEND_ONCE);
+    /* One-way BSNSXPC notifications get no reply at all. */
+    CHECK(deliver(extkit, MACH_PORT_NULL, body, nested_len, reply, sizeof(reply), &size) == 1);
+    CHECK(size == 0);
+    /* A handler that encodes a reply root passes it through unchanged. */
+    CHECK_RC(svchost_register("test.bsnsxpc", build_void_reply, NULL, &service));
+    CHECK(deliver(service, SIM_PING_PORT, body, nested_len, reply, sizeof(reply), &size) == 1);
+    CHECK_RC(parse_reply(reply, size, &env, &rd));
+    CHECK_RC(xw_dict_find(&rd, "root", &value));
+    CHECK(value.type == XW_TYPE_DATA && value.len == sizeof(void_reply) - 1);
+    /* Plain BSXPC control messages (handshake, batches) keep the raw
+     * {"error": 1} reply, which BoardServices decodes as an empty reply. */
+    CHECK_RC(xw_builder_init(&b, body, sizeof(body)));
+    CHECK_RC(xw_dict_begin(&b));
+    CHECK_RC(xw_dict_add_dict_begin(&b, "bsxpc"));
+    CHECK_RC(xw_dict_add_string(&b, "name", "Discovery"));
+    CHECK_RC(xw_dict_end(&b));
+    CHECK_RC(xw_dict_end(&b));
+    CHECK(deliver(extkit, SIM_PING_PORT, body, xw_builder_len(&b), reply, sizeof(reply), &size) == 1);
+    int64_t error_code_plain = 0;
+    CHECK_RC(reply_error_code(reply, size, &error_code_plain));
+    CHECK(error_code_plain == SVCHOST_ERR_UNKNOWN_MESSAGE);
+
+    CHECK_RC(svchost_register("test.port", build_port_reply, NULL, &service));
+    uint32_t len;
+    CHECK_RC(build_ping_body(body, sizeof(body), NULL, &len));
+    /* Body fits in 56 bytes; the extra 16 descriptor bytes do not. */
+    CHECK(deliver(service, SIM_PING_PORT, body, len, reply, sizeof(header) + 56, &size) == 1);
+    int64_t error;
+    CHECK_RC(reply_error_code(reply, size, &error));
+    CHECK(error == SVCHOST_ERR_NO_MEMORY);
+}
+
+#include "nsxpc_mg_fixture.h"
+
 int main(void) {
-    printf("daemons_test: host test\n");
+    printf("daemons_test: task 009 INFRA lane host test\n");
     scen_1_bplist_roundtrip();
     scen_2_bplist_scalars();
     scen_3_bplist_malformed();
     scen_4_bplist_limits();
     scen_5_daemons_init();
     scen_6_ping();
+    check_nsxpc_replies();
+    check_native_mg_codec();
     scen_7_fuzz_ipc();
     scen_8_fuzz_bplist();
     printf("TOTAL: %d checks, %d failures\n", g_checks, g_failures);

@@ -1,5 +1,6 @@
 /*
- * test_too_large.c - scenario 5: MACH_RCV_TOO_LARGE / MACH_RCV_LARGE.
+ * test_too_large.c - scenario 5: MACH_RCV_TOO_LARGE / MACH_RCV_LARGE
+ * (task 011, Wave 2, Harness-Tests lane).
  *
  * Documents the current (BASE) receive semantics when the buffer is
  * too small for the queued message plus its trailer:
@@ -12,7 +13,7 @@
  * Both are expected to PASS against the BASE ipc.c; the test pins
  * the behavior down. Whether XNU consumes the message under
  * MACH_RCV_LARGE (partial copy) instead of preserving it is not
- * verified here; if the implementation
+ * verified here and is not in the patch list; if the patch lane
  * changes it, this test must be updated to match.
  *
  * The trailer is 8 bytes for a plain receive (ipc_get_trailer_size

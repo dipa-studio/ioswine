@@ -1,0 +1,11 @@
+--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-ios, arm64e-ios ]
+install-name: '/usr/lib/libSystem.B.dylib'
+exports:
+  - targets: [ arm64-ios, arm64e-ios ]
+    symbols: [ _calloc, _free, _realloc, _memcpy, _memset, _memcmp, _strlen, _strcmp, _getenv,
+               _write, _socket, _connect, _setsockopt, _read, _sendto, _close, ___error,
+               _os_unfair_lock_lock, _os_unfair_lock_unlock, _pthread_main_np,
+               __dispatch_main_q, _dispatch_async_f ]
+...

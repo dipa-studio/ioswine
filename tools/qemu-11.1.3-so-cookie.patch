@@ -1,0 +1,56 @@
+linux-user: return a 64-bit SO_COOKIE from the host socket
+
+The AArch64 PC runner routes unrecognized SOL_SOCKET options through
+do_getsockopt's int_case. It passes a four-byte buffer to the host even
+when the guest requests eight. Linux rejects that length for SO_COOKIE
+with EINVAL; necp_open then closes its otherwise valid NETLINK_ROUTE fd.
+Forward the guest length (bounded by the local buffer) and use the same
+kernel socket identity for all aliases. Leave the guest shim unchanged.
+
+Apply alongside the PAC and DONTFORK changes in the QEMU 11.1.3 tree:
+  patch -p1 < /path/to/ioswine/tools/qemu-11.1.3-so-cookie.patch
+  ninja -C b qemu-aarch64
+
+diff --git a/linux-user/generic/sockbits.h b/linux-user/generic/sockbits.h
+--- a/linux-user/generic/sockbits.h
++++ b/linux-user/generic/sockbits.h
+@@ -58,6 +58,7 @@
+
+ #define TARGET_SO_PROTOCOL             38
+ #define TARGET_SO_DOMAIN               39
++#define TARGET_SO_COOKIE               57
+
+ #define TARGET_SO_TIMESTAMP_NEW        63
+ #define TARGET_SO_TIMESTAMPNS_NEW      64
+diff --git a/linux-user/syscall.c b/linux-user/syscall.c
+--- a/linux-user/syscall.c
++++ b/linux-user/syscall.c
+@@ -2630,6 +2630,28 @@
+         /* These don't just return a single integer */
+         case TARGET_SO_PEERNAME:
+             goto unimplemented;
++#if defined(SO_COOKIE) && defined(TARGET_SO_COOKIE)
++        case TARGET_SO_COOKIE: {
++            uint64_t cookie;
++
++            if (get_user_u32(len, optlen)) {
++                return -TARGET_EFAULT;
++            }
++            if (len < 0) {
++                return -TARGET_EINVAL;
++            }
++            lv = MIN((socklen_t)len, sizeof(cookie));
++            ret = get_errno(getsockopt(sockfd, level, SO_COOKIE, &cookie, &lv));
++            if (ret < 0) {
++                return ret;
++            }
++            if (put_user_u64(cookie, optval_addr) ||
++                put_user_u32(lv, optlen)) {
++                return -TARGET_EFAULT;
++            }
++            break;
++        }
++#endif
+         case TARGET_SO_RCVTIMEO:
+         case TARGET_SO_RCVTIMEO_NEW: {
+             struct timeval tv;

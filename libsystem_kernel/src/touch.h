@@ -26,14 +26,14 @@ int touch_map_coords(const isws_touch_t *t, uint32_t client_w, uint32_t client_h
                      double *win_x_out, double *win_y_out);
 
 /* Build an IOHIDEvent digitizer event and dispatch to UIKit.
- * Called on the main dispatch queue via dispatch_async_f. */
+ * Called on the main run loop, in presenter FIFO order. */
 void touch_inject(void *ctx);
 
 /* Handle one event dequeued from the presenter (TOUCH / FOCUS / INFO /
  * KEY). This is the reader-side dispatch, factored out of the reader
  * thread so host tests can drive it without a socket. TOUCH events are
- * checked for staleness per pointer and enqueued for the main queue;
- * FOCUS lost cancels every active finger; INFO and KEY are no-ops here.
+ * checked for staleness per pointer and enqueued for the main run loop;
+ * FOCUS lost cancels every active finger; TEXT/KEY go to the keyboard.
  * Returns 0 when accepted (or a no-op), -1 when dropped. */
 int touch_handle_present_event(const present_event_t *ev);
 
@@ -57,6 +57,7 @@ typedef struct {
      * returns 0 on success. Used to convert mach_absolute_time to seconds
      * for UITouch timestamps on the direct path. */
     int (*timebase_fn)(uint32_t *numer, uint32_t *denom);
+    int64_t (*present_now_ns)(void); /* presenter's CLOCK_MONOTONIC, independent of Mach */
 } touch_test_ops_t;
 
 void touch_test_configure(const touch_test_ops_t *ops);
@@ -73,7 +74,7 @@ uint64_t touch_test_sendevent_count(void);
 void touch_test_drop_counts(uint64_t *ring_full, uint64_t *invalid,
                             uint64_t *stale, uint64_t *cancel_all);
 
-/* Keyboard routing: calls to the host-test
+/* Keyboard routing (019 lane 06 integration): calls to the host-test
  * keyboard stubs, last event kind delivered, hide requests issued on
  * focus loss, and the last TEXT bytes received. */
 int touch_test_kb_init_calls(void);

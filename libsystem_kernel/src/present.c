@@ -48,6 +48,47 @@ const char *lsk_getenv(const char *name) {
 }
 #endif
 
+/* Active-presenter lifecycle notifications for haptics.c (076).
+ * Strong symbols in libsystem_kernel.dylib (__APPLE__); weak on Linux ELF
+ * host tests that compile present.c without haptics.c. */
+#if defined(__APPLE__)
+extern void fakeboard_note_visibility(uint32_t started);
+extern void fakeboard_flush_visibility(void);
+extern void haptics_on_presenter_ready(uint32_t ready_flags);
+extern void haptics_on_presenter_disconnected(void);
+extern void haptics_tick(void);
+#else
+__attribute__((weak)) void fakeboard_note_visibility(uint32_t started) { (void)started; }
+__attribute__((weak)) void fakeboard_flush_visibility(void) {}
+__attribute__((weak)) extern void haptics_on_presenter_ready(uint32_t ready_flags);
+__attribute__((weak)) extern void haptics_on_presenter_disconnected(void);
+__attribute__((weak)) extern void haptics_tick(void);
+#endif
+
+static void notify_haptics_ready(uint32_t ready_flags) {
+#if defined(__APPLE__)
+    haptics_on_presenter_ready(ready_flags);
+#else
+    if (haptics_on_presenter_ready) haptics_on_presenter_ready(ready_flags);
+#endif
+}
+
+static void notify_haptics_disconnected(void) {
+#if defined(__APPLE__)
+    haptics_on_presenter_disconnected();
+#else
+    if (haptics_on_presenter_disconnected) haptics_on_presenter_disconnected();
+#endif
+}
+
+static void notify_haptics_tick(void) {
+#if defined(__APPLE__)
+    haptics_tick();
+#else
+    if (haptics_tick) haptics_tick();
+#endif
+}
+
 /* ------------------------------------------------------------------ */
 /* Local constants (not in linux.h)                                     */
 /* ------------------------------------------------------------------ */
@@ -71,6 +112,8 @@ const char *lsk_getenv(const char *name) {
 #define SHUT_RDWR 2
 #define CLOCK_MONOTONIC 1
 #define POLLIN 0x0001
+#define PW_O_NONBLOCK 0x00000800
+#define PW_O_CLOEXEC  0x00080000
 
 /* Kernel error numbers used here (same on arm64 and x86_64). */
 #define LINUX_EINTR 4
@@ -153,9 +196,32 @@ static pw_cmsghdr_t *pw_cmsg_nxthdr(const pw_msghdr_t *mh,
 /* State                                                                */
 /* ------------------------------------------------------------------ */
 
+/* Non-lossy reply queue depth for guest document picker and Safari bridge
+ * (never share the lossy touch queue so a touch flood cannot drop a result). */
+#define PRESENT_DOCPICKER_QUEUE_LEN 8u
+#define PRESENT_SAFARI_QUEUE_LEN    8u
+#define PRESENT_AUTH_QUEUE_LEN      4u
+
+/* 082 result mailboxes, indexed by present_bridge_kind_t. */
+typedef enum {
+    PRESENT_BRIDGE_FILE_EXPORT = 0,
+    PRESENT_BRIDGE_SHARE,
+    PRESENT_BRIDGE_PHOTO_PICK,
+    PRESENT_BRIDGE_MEDIA_SAVE,
+    PRESENT_BRIDGE_KINDS
+} present_bridge_kind_t;
+
+typedef struct {
+    present_bridge_result_t slot[PRESENT_BRIDGE_QUEUE_LEN];
+    uint32_t head;
+    uint32_t len;
+} present_bridge_queue_t;
+
 typedef struct {
     int sock;               /* -1 when no socket is open */
     int mfd;                /* -1 when no memfd is open */
+    int wake_r;             /* -1 or nonblocking pipe read end for event wakeup */
+    int wake_w;             /* -1 or nonblocking pipe write end for event wakeup */
     uint8_t *mem;           /* NULL when unmapped */
     uint64_t mem_size;
     uint32_t width;
@@ -165,6 +231,9 @@ typedef struct {
     int connected;          /* READY received, session live */
     int dead;               /* fatal error after init; socket closed */
     int ready;              /* READY received for this session */
+    uint32_t peer_ready_flags; /* READY.flags advertised by server (076) */
+    uint64_t session_gen;   /* nonzero while connected; monotonic across reconnects */
+    int visibility_subscribed; /* only after SUBSCRIBE_VISIBILITY was sent */
     int64_t last_vsync_ns;  /* -1 until the first FRAME_DONE */
     uint64_t last_frame_id; /* (uint64_t)-1 until the first FRAME_DONE */
     uint64_t vsync_gen;     /* increments on every FRAME_DONE */
@@ -174,7 +243,20 @@ typedef struct {
     uint32_t q_len;         /* events currently queued */
     uint64_t dropped;       /* events dropped because the queue was full */
     uint64_t touch_invalid; /* TOUCH payloads dropped as invalid (F1) */
+    isws_docpicker_reply_t dp_queue[PRESENT_DOCPICKER_QUEUE_LEN];
+    uint32_t dp_head;
+    uint32_t dp_len;
+    isws_safari_closed_t safari_queue[PRESENT_SAFARI_QUEUE_LEN];
+    uint32_t safari_head;
+    uint32_t safari_len;
+    isws_auth_done_t auth_queue[PRESENT_AUTH_QUEUE_LEN];
+    uint32_t auth_head;
+    uint32_t auth_len;
+    present_bridge_queue_t bridge[PRESENT_BRIDGE_KINDS];
 } present_state_t;
+
+static uint64_t g_session_gen_counter;
+static uint64_t g_info_revision;
 
 /* The contract promises -1 / (uint64_t)-1 for the vsync state
  * before any FRAME_DONE arrives, so the never-initialised state
@@ -184,9 +266,15 @@ typedef struct {
 static present_state_t g_s = {
     .sock = -1,
     .mfd = -1,
+    .wake_r = -1,
+    .wake_w = -1,
     .last_vsync_ns = -1,
     .last_frame_id = (uint64_t)-1
 };
+
+/* Guest lifetime, protected by g_lock. Losing or replacing a socket says
+ * nothing about Activity visibility; the next subscription reconciles it. */
+static isws_visibility_t g_visibility;
 
 /* Spinlock protecting g_s and g_rx when a background touch reader
  * thread shares the presenter socket with ioswine_present_frame().
@@ -212,6 +300,80 @@ static uint32_t g_rx_len;       /* payload length once the header parsed */
 static uint16_t g_rx_type;      /* message type once the header parsed */
 static int g_rx_have_header;    /* header parsed for the current message */
 static uint8_t g_rx_tmp[RX_CHUNK_SIZE];
+
+/* Owned UTF-8 ring for queued ISWS_MSG_TEXT payloads so decoded events
+ * never borrow g_rx across subsequent receives or queue shifts. One
+ * extra slot beyond PRESENT_EVENT_QUEUE_LEN keeps the most recently
+ * polled event's bytes intact even if a full burst arrives immediately. */
+#define PRESENT_TEXT_SLOT_MAX  4096u
+#define PRESENT_TEXT_RING_LEN  (PRESENT_EVENT_QUEUE_LEN + 1u)
+static uint8_t g_text_ring[PRESENT_TEXT_RING_LEN][PRESENT_TEXT_SLOT_MAX];
+static uint32_t g_text_next;
+
+/* ------------------------------------------------------------------ */
+/* 082 bridge mailboxes                                                 */
+/* ------------------------------------------------------------------ */
+
+static const uint32_t g_bridge_flags[PRESENT_BRIDGE_KINDS] = {
+    ISWS_READY_FLAG_FILE_EXPORT,
+    ISWS_READY_FLAG_SHARE,
+    ISWS_READY_FLAG_PHOTO_PICK,
+    ISWS_READY_FLAG_MEDIA_SAVE
+};
+
+static const uint16_t g_bridge_open_types[PRESENT_BRIDGE_KINDS] = {
+    ISWS_MSG_FILE_EXPORT_OPEN,
+    ISWS_MSG_SHARE_OPEN,
+    ISWS_MSG_PHOTO_PICK_OPEN,
+    ISWS_MSG_MEDIA_SAVE
+};
+
+/* Caller holds g_lock (or runs during single-threaded init). */
+static void bridge_reset(void) {
+    uint32_t k;
+    for (k = 0; k < PRESENT_BRIDGE_KINDS; k++) {
+        g_s.bridge[k].head = 0;
+        g_s.bridge[k].len = 0;
+    }
+}
+
+/* Mailbox index for a server -> client 082 result type, or -1. */
+static int bridge_result_kind(uint16_t type) {
+    switch (type) {
+        case ISWS_MSG_FILE_EXPORT_RESULT: return PRESENT_BRIDGE_FILE_EXPORT;
+        case ISWS_MSG_SHARE_RESULT:       return PRESENT_BRIDGE_SHARE;
+        case ISWS_MSG_PHOTO_PICK_RESULT:  return PRESENT_BRIDGE_PHOTO_PICK;
+        case ISWS_MSG_MEDIA_SAVE_RESULT:  return PRESENT_BRIDGE_MEDIA_SAVE;
+        default:                          return -1;
+    }
+}
+
+/* Every 082 body starts with a little-endian u64 request_id != 0. */
+static int bridge_body_ok(uint16_t type, const uint8_t *body, size_t len) {
+    uint32_t lo, hi;
+    if (!body || !isws_bridge_payload_bounds(type, &lo, &hi)) return 0;
+    if (len < lo || len > hi || len < 8u) return 0;
+    return isws_rd_u64le(body) != 0u;
+}
+
+/* Caller holds g_lock. Returns 0, or -1 on a protocol error. */
+static int bridge_dispatch(int kind, uint16_t type, const uint8_t *payload, uint32_t len) {
+    present_bridge_queue_t *q = &g_s.bridge[kind];
+    present_bridge_result_t *r;
+    if (!bridge_body_ok(type, payload, len)) return -1;
+    /* Never requested on this session: drop it, keep the session. */
+    if ((g_s.peer_ready_flags & g_bridge_flags[kind]) == 0u || g_s.session_gen == 0u) return 0;
+    if (q->len >= PRESENT_BRIDGE_QUEUE_LEN) {
+        q->head = (q->head + 1u) % PRESENT_BRIDGE_QUEUE_LEN;
+        q->len--;
+    }
+    r = &q->slot[(q->head + q->len) % PRESENT_BRIDGE_QUEUE_LEN];
+    r->session_gen = g_s.session_gen;
+    r->len = len;
+    memcpy(r->body, payload, len);
+    q->len++;
+    return 0;
+}
 
 /* ------------------------------------------------------------------ */
 /* Small helpers                                                        */
@@ -256,6 +418,8 @@ static void teardown(void) {
         sys2(SYS_shutdown, g_s.sock, SHUT_RDWR);
     }
     close_fd(&g_s.sock);
+    close_fd(&g_s.wake_w);
+    close_fd(&g_s.wake_r);
     if (g_s.mem != NULL) {
         sys_munmap(g_s.mem, (size_t)g_s.mem_size);
         g_s.mem = NULL;
@@ -269,6 +433,9 @@ static void teardown(void) {
     __atomic_store_n(&g_s.connected, 0, __ATOMIC_RELEASE);
     g_s.dead = 0;
     g_s.ready = 0;
+    g_s.peer_ready_flags = 0;
+    g_s.session_gen = 0;
+    g_s.visibility_subscribed = 0;
     g_s.last_vsync_ns = -1;
     g_s.last_frame_id = (uint64_t)-1;
     g_s.vsync_gen = 0;
@@ -276,10 +443,18 @@ static void teardown(void) {
     g_s.q_head = 0;
     g_s.q_len = 0;
     g_s.dropped = 0;
+    g_s.dp_head = 0;
+    g_s.dp_len = 0;
+    g_s.safari_head = 0;
+    g_s.safari_len = 0;
+    g_s.auth_head = 0;
+    g_s.auth_len = 0;
+    bridge_reset();
     g_rx_fill = 0;
     g_rx_len = 0;
     g_rx_type = 0;
     g_rx_have_header = 0;
+    g_text_next = 0;
 }
 
 /* Mark the session dead after a fatal error: close the socket so
@@ -291,7 +466,9 @@ static int mark_dead(void) {
         sys2(SYS_shutdown, g_s.sock, SHUT_RDWR);
     }
     close_fd(&g_s.sock);
+    close_fd(&g_s.wake_w);
     __atomic_store_n(&g_s.connected, 0, __ATOMIC_RELEASE);
+    g_s.session_gen = 0;
     g_s.dead = 1;
     return -1;
 }
@@ -304,7 +481,7 @@ static int live(void) {
 /* Event queue                                                          */
 /* ------------------------------------------------------------------ */
 
-/* [present] geometry log: on the
+/* [present] geometry log (019 lane 10 contract, extended 020): on the
  * first INFO, and whenever the mapping changes, log the whole chain
  * so a black bar or wrong scale can be diagnosed from the device log
  * alone:
@@ -400,22 +577,24 @@ static void present_log_geometry(const isws_info_t *in) {
 static void queue_push(const present_event_t *ev) {
     uint32_t idx;
     if (g_s.q_len >= PRESENT_EVENT_QUEUE_LEN) {
-        /* Full: when the incoming event is a state transition (DOWN /
-         * UP / CANCEL, or a non-touch event), prefer dropping the
-         * oldest MOVE to make room for it. A MOVE is lossy by design
-         * (the next MOVE supersedes it), while DOWN / UP / CANCEL are
-         * state transitions: dropping a DOWN strands the finger, and
-         * dropping an UP strands it down. When the incoming event is
-         * itself a MOVE, drop the oldest event as before (FIFO): a
-         * MOVE flood must not evict the INFO or the DOWN that precede
-         * it, which is what test_many_touches pins. Only when no MOVE
-         * is queued do we drop the oldest event. */
-        int incoming_is_transition =
-            (ev->kind != PRESENT_EV_TOUCH ||
-             ev->u.touch.action != ISWS_TOUCH_MOVE);
+        /* Full: evict the oldest MOVE first so state transitions
+         * (DOWN / UP / CANCEL, KEY / TEXT / FOCUS) are never lost to
+         * a MOVE flood. If an incoming MOVE hits a queue whose head is
+         * a redundant INFO (g_s.last_info is already updated), keep
+         * FIFO eviction of that INFO (pinned by test_many_touches).
+         * If zero MOVEs remain in the queue, drop an incoming MOVE
+         * rather than evicting a state transition; for a transition,
+         * fall back to evicting the oldest entry so the newest UP or
+         * CANCEL still lands. */
+        int incoming_is_move =
+            (ev->kind == PRESENT_EV_TOUCH &&
+             ev->u.touch.action == ISWS_TOUCH_MOVE);
         uint32_t drop_off = g_s.q_len;
         uint32_t off;
-        if (incoming_is_transition) {
+        if (incoming_is_move &&
+            g_s.queue[g_s.q_head].kind == PRESENT_EV_INFO) {
+            drop_off = 0;
+        } else {
             for (off = 0; off < g_s.q_len; off++) {
                 uint32_t at = (g_s.q_head + off) % PRESENT_EVENT_QUEUE_LEN;
                 if (g_s.queue[at].kind == PRESENT_EV_TOUCH &&
@@ -426,14 +605,23 @@ static void queue_push(const present_event_t *ev) {
             }
         }
         if (drop_off < g_s.q_len) {
-            /* Remove the MOVE at drop_off, shifting later events one
-             * slot toward the head to keep the queue ordered. */
-            for (off = drop_off; off + 1 < g_s.q_len; off++) {
-                uint32_t dst = (g_s.q_head + off) % PRESENT_EVENT_QUEUE_LEN;
-                uint32_t src = (g_s.q_head + off + 1) % PRESENT_EVENT_QUEUE_LEN;
-                g_s.queue[dst] = g_s.queue[src];
+            /* Remove the chosen slot, shifting later events one slot
+             * toward the head to keep the queue ordered. */
+            if (drop_off == 0) {
+                g_s.q_head = (g_s.q_head + 1) % PRESENT_EVENT_QUEUE_LEN;
+            } else {
+                for (off = drop_off; off + 1 < g_s.q_len; off++) {
+                    uint32_t dst = (g_s.q_head + off) % PRESENT_EVENT_QUEUE_LEN;
+                    uint32_t src = (g_s.q_head + off + 1) % PRESENT_EVENT_QUEUE_LEN;
+                    g_s.queue[dst] = g_s.queue[src];
+                }
             }
             g_s.q_len--;
+        } else if (incoming_is_move) {
+            /* Zero MOVEs left in the queue: drop the incoming MOVE so
+             * queued DOWN/UP/CANCEL/KEY/TEXT/FOCUS transitions stay intact. */
+            g_s.dropped++;
+            return;
         } else {
             g_s.q_head = (g_s.q_head + 1) % PRESENT_EVENT_QUEUE_LEN;
             g_s.q_len--;
@@ -443,6 +631,10 @@ static void queue_push(const present_event_t *ev) {
     idx = (g_s.q_head + g_s.q_len) % PRESENT_EVENT_QUEUE_LEN;
     g_s.queue[idx] = *ev;
     g_s.q_len++;
+    if (g_s.q_len == 1 && g_s.wake_w >= 0) {
+        uint8_t b = 1;
+        (void)sys3(SYS_write, g_s.wake_w, (long)&b, 1);
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -461,6 +653,7 @@ static int dispatch(uint16_t type, const uint8_t *payload, uint32_t len) {
             if (r.version != ISWS_VERSION) return -1;
             if (r.max_in_flight == 0 ||
                 r.max_in_flight > ISWS_MAX_IN_FLIGHT) return -1;
+            g_s.peer_ready_flags = r.flags;
             g_s.ready = 1;
             return 0;
         }
@@ -505,6 +698,16 @@ static int dispatch(uint16_t type, const uint8_t *payload, uint32_t len) {
         case ISWS_MSG_TEXT: {
             isws_text_t t;
             if (isws_decode_text(payload, len, &t) != 0) return -1;
+            if (t.utf8_len > PRESENT_TEXT_SLOT_MAX) {
+                g_s.dropped++;
+                return 0;
+            }
+            if (t.utf8_len > 0) {
+                uint32_t slot = g_text_next;
+                g_text_next = (g_text_next + 1u) % PRESENT_TEXT_RING_LEN;
+                memcpy(g_text_ring[slot], t.utf8, t.utf8_len);
+                t.utf8 = g_text_ring[slot];
+            }
             ev.kind = PRESENT_EV_TEXT;
             ev.u.text = t;
             queue_push(&ev);
@@ -514,6 +717,7 @@ static int dispatch(uint16_t type, const uint8_t *payload, uint32_t len) {
             isws_info_t in;
             if (isws_decode_info(payload, len, &in) != 0) return -1;
             g_s.last_info = in;
+            ++g_info_revision;
             present_log_geometry(&in);
             ev.kind = PRESENT_EV_INFO;
             ev.u.info = in;
@@ -528,6 +732,59 @@ static int dispatch(uint16_t type, const uint8_t *payload, uint32_t len) {
             queue_push(&ev);
             return 0;
         }
+        case ISWS_MSG_VISIBILITY: {
+            isws_visibility_t snapshot;
+            if (!g_s.visibility_subscribed || isws_decode_visibility(payload, len, &snapshot) != 0)
+                return -1;
+            int changed = isws_apply_visibility(&g_visibility, &snapshot);
+            if (changed > 0) fakeboard_note_visibility(g_visibility.state);
+            return changed < 0 ? -1 : 0;
+        }
+        case ISWS_MSG_DOCPICKER_REPLY: {
+            isws_docpicker_reply_t r;
+            uint32_t idx;
+            if (isws_decode_docpicker_reply(payload, len, &r) != 0) return -1;
+            if (g_s.dp_len >= PRESENT_DOCPICKER_QUEUE_LEN) {
+                g_s.dp_head = (g_s.dp_head + 1u) % PRESENT_DOCPICKER_QUEUE_LEN;
+                g_s.dp_len--;
+            }
+            idx = (g_s.dp_head + g_s.dp_len) % PRESENT_DOCPICKER_QUEUE_LEN;
+            g_s.dp_queue[idx] = r;
+            g_s.dp_len++;
+            return 0;
+        }
+        case ISWS_MSG_SAFARI_CLOSED: {
+            isws_safari_closed_t c;
+            uint32_t idx;
+            if (isws_decode_safari_closed(payload, len, &c) != 0) return -1;
+            if (g_s.safari_len >= PRESENT_SAFARI_QUEUE_LEN) {
+                g_s.safari_head = (g_s.safari_head + 1u) % PRESENT_SAFARI_QUEUE_LEN;
+                g_s.safari_len--;
+            }
+            idx = (g_s.safari_head + g_s.safari_len) % PRESENT_SAFARI_QUEUE_LEN;
+            g_s.safari_queue[idx] = c;
+            g_s.safari_len++;
+            return 0;
+        }
+        case ISWS_MSG_AUTH_DONE: {
+            isws_auth_done_t d;
+            uint32_t idx;
+            if (isws_decode_auth_done(payload, len, &d) != 0) return -1;
+            if ((g_s.peer_ready_flags & ISWS_READY_FLAG_AUTH_TAB) == 0u) return 0;
+            if (g_s.auth_len >= PRESENT_AUTH_QUEUE_LEN) {
+                g_s.auth_head = (g_s.auth_head + 1u) % PRESENT_AUTH_QUEUE_LEN;
+                g_s.auth_len--;
+            }
+            idx = (g_s.auth_head + g_s.auth_len) % PRESENT_AUTH_QUEUE_LEN;
+            g_s.auth_queue[idx] = d;
+            g_s.auth_len++;
+            return 0;
+        }
+        case ISWS_MSG_FILE_EXPORT_RESULT:
+        case ISWS_MSG_SHARE_RESULT:
+        case ISWS_MSG_PHOTO_PICK_RESULT:
+        case ISWS_MSG_MEDIA_SAVE_RESULT:
+            return bridge_dispatch(bridge_result_kind(type), type, payload, len);
         case ISWS_MSG_ERROR: {
             uint32_t code;
             const uint8_t *msg;
@@ -570,6 +827,12 @@ static int rx_feed(const uint8_t *data, size_t len) {
             if (isws_decode_header(g_rx, ISWS_HEADER_SIZE, &type, &flags,
                                    &plen) != 0)
                 return -1;
+            if (type == ISWS_MSG_VISIBILITY && flags != 0) return -1;
+            if (type == ISWS_MSG_DOCPICKER_REPLY && flags != 0) return -1;
+            if (type == ISWS_MSG_SAFARI_CLOSED && flags != 0) return -1;
+            if (type == ISWS_MSG_AUTH_DONE && flags != 0) return -1;
+            if (bridge_result_kind(type) >= 0 && flags != 0) return -1;
+            if (!isws_payload_len_ok(type, plen)) return -1;
             g_rx_type = type;
             g_rx_len = plen;
             g_rx_have_header = 1;
@@ -603,10 +866,18 @@ void present_test_reset_rx(void) {
     g_rx_len = 0;
     g_rx_type = 0;
     g_rx_have_header = 0;
+    g_text_next = 0;
     g_s.q_head = 0;
     g_s.q_len = 0;
     g_s.dropped = 0;
     g_s.touch_invalid = 0;
+    g_s.dp_head = 0;
+    g_s.dp_len = 0;
+    g_s.safari_head = 0;
+    g_s.safari_len = 0;
+    g_s.auth_head = 0;
+    g_s.auth_len = 0;
+    bridge_reset();
 }
 
 /* Host-test hook: override the abstract socket name used by
@@ -889,7 +1160,8 @@ int present_init_timeout(uint32_t width, uint32_t height, int ready_timeout_ms) 
         sys1(SYS_close, sock);
         return -1;
     }
-    memset(mem, 0, (size_t)mem_size);
+    /* A newly created, extended memfd is already zero-filled. Leave its
+     * pages untouched: GPU-only clients use HELLO solely for input/INFO. */
 
     /* HELLO + memfd in one sendmsg with SCM_RIGHTS. */
     hn = isws_encode_hello(hbuf, sizeof(hbuf), &hello);
@@ -944,9 +1216,16 @@ int present_init_timeout(uint32_t width, uint32_t height, int ready_timeout_ms) 
 
     /* Commit the state (connected stays 0 until READY arrives so any
      * background reader waits), then wait for READY. */
+    int wake_fds[2] = {-1, -1};
+    if (sys2(SYS_pipe2, (long)wake_fds, PW_O_NONBLOCK | PW_O_CLOEXEC) != 0) {
+        wake_fds[0] = -1;
+        wake_fds[1] = -1;
+    }
     lock_acquire();
     g_s.sock = sock;
     g_s.mfd = mfd;
+    g_s.wake_r = wake_fds[0];
+    g_s.wake_w = wake_fds[1];
     g_s.mem = mem;
     g_s.mem_size = mem_size;
     g_s.width = width;
@@ -956,6 +1235,7 @@ int present_init_timeout(uint32_t width, uint32_t height, int ready_timeout_ms) 
     __atomic_store_n(&g_s.connected, 0, __ATOMIC_RELEASE);
     g_s.dead = 0;
     g_s.ready = 0;
+    g_s.peer_ready_flags = 0;
     g_s.last_vsync_ns = -1;
     g_s.last_frame_id = (uint64_t)-1;
     g_s.vsync_gen = 0;
@@ -963,10 +1243,18 @@ int present_init_timeout(uint32_t width, uint32_t height, int ready_timeout_ms) 
     g_s.q_head = 0;
     g_s.q_len = 0;
     g_s.dropped = 0;
+    g_s.dp_head = 0;
+    g_s.dp_len = 0;
+    g_s.safari_head = 0;
+    g_s.safari_len = 0;
+    g_s.auth_head = 0;
+    g_s.auth_len = 0;
+    bridge_reset();
     g_rx_fill = 0;
     g_rx_len = 0;
     g_rx_type = 0;
     g_rx_have_header = 0;
+    g_text_next = 0;
     lock_release();
 
     {
@@ -980,9 +1268,23 @@ int present_init_timeout(uint32_t width, uint32_t height, int ready_timeout_ms) 
             return -1;
         }
     }
-    lock_acquire();
-    __atomic_store_n(&g_s.connected, 1, __ATOMIC_RELEASE);
-    lock_release();
+    {
+        uint32_t peer_flags;
+        lock_acquire();
+        peer_flags = g_s.peer_ready_flags;
+        if (peer_flags & ISWS_READY_FLAG_VISIBILITY) {
+            if (send_msg(ISWS_MSG_SUBSCRIBE_VISIBILITY, NULL, 0) != 0) {
+                teardown();
+                lock_release();
+                return -1;
+            }
+            g_s.visibility_subscribed = 1;
+        }
+        g_s.session_gen = ++g_session_gen_counter;
+        __atomic_store_n(&g_s.connected, 1, __ATOMIC_RELEASE);
+        lock_release();
+        notify_haptics_ready(peer_flags);
+    }
     return 0;
 }
 
@@ -995,14 +1297,309 @@ int present_send_keyboard_request(uint32_t show, uint32_t traits,
     isws_keyboard_req_t r;
     uint8_t pb[ISWS_KEYBOARD_PAYLOAD_SIZE];
     size_t n;
-    if (!present_connected()) return -1;
+    int rc;
     r.show = show ? 1u : 0u;
     r.traits = traits;
     r.frame_h_pts = frame_h_pts;
     r.reserved = 0;
     n = isws_encode_keyboard_req(pb, sizeof(pb), &r);
     if (n != ISWS_KEYBOARD_PAYLOAD_SIZE) return -1;
-    return send_msg(ISWS_MSG_KEYBOARD, pb, (uint32_t)n);
+    lock_acquire();
+    if (!live()) {
+        lock_release();
+        return -1;
+    }
+    rc = send_msg(ISWS_MSG_KEYBOARD, pb, (uint32_t)n);
+    if (rc != 0) mark_dead();
+    lock_release();
+    if (rc != 0) notify_haptics_disconnected();
+    return rc;
+}
+
+int present_send_status_bar(uint32_t style, uint32_t flags) {
+    isws_status_bar_t m;
+    uint8_t pb[ISWS_STATUS_BAR_PAYLOAD_SIZE];
+    int rc;
+    m.style = style;
+    m.flags = flags;
+    if (isws_encode_status_bar(pb, sizeof(pb), &m) != ISWS_STATUS_BAR_PAYLOAD_SIZE) return -1;
+    lock_acquire();
+    if (!live()) {
+        lock_release();
+        return -1;
+    }
+    if ((g_s.peer_ready_flags & ISWS_READY_FLAG_STATUS_BAR) == 0u) {
+        lock_release();
+        return -2;
+    }
+    rc = send_msg(ISWS_MSG_STATUS_BAR, pb, (uint32_t)sizeof(pb));
+    if (rc != 0) mark_dead();
+    lock_release();
+    if (rc != 0) notify_haptics_disconnected();
+    return rc;
+}
+
+int present_peer_supports_haptics(void) {
+    int r;
+    lock_acquire();
+    r = (live() && (g_s.peer_ready_flags & ISWS_READY_FLAG_HAPTICS) != 0u) ? 1 : 0;
+    lock_release();
+    return r;
+}
+
+uint32_t present_peer_haptic_caps(void) {
+    uint32_t caps = 0u;
+    lock_acquire();
+    if (live() && (g_s.peer_ready_flags & ISWS_READY_FLAG_HAPTICS) != 0u) {
+        caps = g_s.peer_ready_flags & ISWS_READY_HAPTIC_CAPS_MASK;
+    }
+    lock_release();
+    return caps;
+}
+
+int present_send_haptic(const uint8_t *payload, size_t len) {
+    isws_haptic_t check;
+    int rc;
+    if (!payload || len != ISWS_HAPTIC_PAYLOAD_SIZE) return -1;
+    if (isws_decode_haptic(payload, len, &check) != 0) return -1;
+    lock_acquire();
+    if (!live()) {
+        lock_release();
+        return -1;
+    }
+    if ((g_s.peer_ready_flags & ISWS_READY_FLAG_HAPTICS) == 0u) {
+        lock_release();
+        return -2;
+    }
+    rc = send_msg(ISWS_MSG_HAPTIC, payload, (uint32_t)len);
+    if (rc != 0) mark_dead();
+    lock_release();
+    if (rc != 0) notify_haptics_disconnected();
+    return rc;
+}
+
+int present_peer_supports_docpicker(void) {
+    int r;
+    lock_acquire();
+    r = (live() && (g_s.peer_ready_flags & ISWS_READY_FLAG_DOCPICKER) != 0u) ? 1 : 0;
+    lock_release();
+    return r;
+}
+
+uint64_t present_session_gen(void) {
+    uint64_t gen;
+    lock_acquire();
+    gen = live() ? g_s.session_gen : 0u;
+    lock_release();
+    return gen;
+}
+
+int present_send_docpicker_req(const isws_docpicker_req_t *req) {
+    uint8_t pb[ISWS_DOCPICKER_REQ_MAX_SIZE];
+    size_t n;
+    int rc;
+    if (!req) return -1;
+    n = isws_encode_docpicker_req(pb, sizeof(pb), req);
+    if (n == 0) return -1;
+    lock_acquire();
+    if (!live()) {
+        lock_release();
+        return -1;
+    }
+    if ((g_s.peer_ready_flags & ISWS_READY_FLAG_DOCPICKER) == 0u) {
+        lock_release();
+        return -2;
+    }
+    rc = send_msg(ISWS_MSG_DOCPICKER_REQ, pb, (uint32_t)n);
+    if (rc != 0) mark_dead();
+    lock_release();
+    if (rc != 0) notify_haptics_disconnected();
+    return rc;
+}
+
+int present_poll_docpicker_reply(isws_docpicker_reply_t *out) {
+    if (!out) return 0;
+    lock_acquire();
+    if (g_s.dp_len == 0) {
+        lock_release();
+        return 0;
+    }
+    *out = g_s.dp_queue[g_s.dp_head];
+    g_s.dp_head = (g_s.dp_head + 1u) % PRESENT_DOCPICKER_QUEUE_LEN;
+    g_s.dp_len--;
+    lock_release();
+    return 1;
+}
+
+int present_peer_supports_safari(void) {
+    int r;
+    lock_acquire();
+    r = (live() && (g_s.peer_ready_flags & ISWS_READY_FLAG_SAFARI) != 0u) ? 1 : 0;
+    lock_release();
+    return r;
+}
+
+int present_send_safari_open(const isws_safari_open_t *req) {
+    uint8_t pb[ISWS_SAFARI_OPEN_MAX_SIZE];
+    size_t n;
+    int rc;
+    if (!req) return -1;
+    n = isws_encode_safari_open(pb, sizeof(pb), req);
+    if (n == 0) return -1;
+    lock_acquire();
+    if (!live()) {
+        lock_release();
+        return -1;
+    }
+    if ((g_s.peer_ready_flags & ISWS_READY_FLAG_SAFARI) == 0u) {
+        lock_release();
+        return -2;
+    }
+    rc = send_msg(ISWS_MSG_SAFARI_OPEN, pb, (uint32_t)n);
+    if (rc != 0) mark_dead();
+    lock_release();
+    if (rc != 0) notify_haptics_disconnected();
+    return rc;
+}
+
+int present_poll_safari_closed(isws_safari_closed_t *out) {
+    if (!out) return 0;
+    lock_acquire();
+    if (g_s.safari_len == 0) {
+        lock_release();
+        return 0;
+    }
+    *out = g_s.safari_queue[g_s.safari_head];
+    g_s.safari_head = (g_s.safari_head + 1u) % PRESENT_SAFARI_QUEUE_LEN;
+    g_s.safari_len--;
+    lock_release();
+    return 1;
+}
+
+int present_peer_supports_auth(void) {
+    int r;
+    lock_acquire();
+    r = (live() && (g_s.peer_ready_flags & ISWS_READY_FLAG_AUTH_TAB) != 0u) ? 1 : 0;
+    lock_release();
+    return r;
+}
+
+int present_send_auth_open(const isws_auth_open_t *req) {
+    static uint8_t pb[ISWS_AUTH_OPEN_MAX_SIZE];
+    size_t n;
+    int rc;
+    if (!req) return -1;
+    lock_acquire();
+    n = isws_encode_auth_open(pb, sizeof(pb), req);
+    if (n == 0) {
+        lock_release();
+        return -1;
+    }
+    if (!live()) {
+        lock_release();
+        return -1;
+    }
+    if ((g_s.peer_ready_flags & ISWS_READY_FLAG_AUTH_TAB) == 0u) {
+        lock_release();
+        return -2;
+    }
+    rc = send_msg(ISWS_MSG_AUTH_OPEN, pb, (uint32_t)n);
+    if (rc != 0) mark_dead();
+    lock_release();
+    if (rc != 0) notify_haptics_disconnected();
+    return rc;
+}
+
+int present_poll_auth_done(isws_auth_done_t *out) {
+    if (!out) return 0;
+    lock_acquire();
+    if (g_s.auth_len == 0) {
+        lock_release();
+        return 0;
+    }
+    *out = g_s.auth_queue[g_s.auth_head];
+    g_s.auth_head = (g_s.auth_head + 1u) % PRESENT_AUTH_QUEUE_LEN;
+    g_s.auth_len--;
+    lock_release();
+    return 1;
+}
+
+uint32_t present_peer_ready_flags(void) {
+    uint32_t flags;
+    lock_acquire();
+    flags = live() ? g_s.peer_ready_flags : 0u;
+    lock_release();
+    return flags;
+}
+
+static int bridge_peer_supports(present_bridge_kind_t kind) {
+    return (present_peer_ready_flags() & g_bridge_flags[kind]) != 0u ? 1 : 0;
+}
+
+int present_peer_supports_file_export(void) { return bridge_peer_supports(PRESENT_BRIDGE_FILE_EXPORT); }
+int present_peer_supports_share(void) { return bridge_peer_supports(PRESENT_BRIDGE_SHARE); }
+int present_peer_supports_photo_pick(void) { return bridge_peer_supports(PRESENT_BRIDGE_PHOTO_PICK); }
+int present_peer_supports_media_save(void) { return bridge_peer_supports(PRESENT_BRIDGE_MEDIA_SAVE); }
+
+static int bridge_send(present_bridge_kind_t kind, const uint8_t *body, size_t len) {
+    uint16_t type = g_bridge_open_types[kind];
+    int rc;
+    if (!bridge_body_ok(type, body, len)) return -1;
+    lock_acquire();
+    if (!live()) {
+        lock_release();
+        return -1;
+    }
+    if ((g_s.peer_ready_flags & g_bridge_flags[kind]) == 0u) {
+        lock_release();
+        return -2;
+    }
+    rc = send_msg(type, body, (uint32_t)len);
+    if (rc != 0) mark_dead();
+    lock_release();
+    if (rc != 0) notify_haptics_disconnected();
+    return rc;
+}
+
+int present_send_file_export_open(const uint8_t *body, size_t len) {
+    return bridge_send(PRESENT_BRIDGE_FILE_EXPORT, body, len);
+}
+int present_send_share_open(const uint8_t *body, size_t len) {
+    return bridge_send(PRESENT_BRIDGE_SHARE, body, len);
+}
+int present_send_photo_pick_open(const uint8_t *body, size_t len) {
+    return bridge_send(PRESENT_BRIDGE_PHOTO_PICK, body, len);
+}
+int present_send_media_save(const uint8_t *body, size_t len) {
+    return bridge_send(PRESENT_BRIDGE_MEDIA_SAVE, body, len);
+}
+
+static int bridge_poll(present_bridge_kind_t kind, present_bridge_result_t *out) {
+    present_bridge_queue_t *q = &g_s.bridge[kind];
+    if (!out) return 0;
+    lock_acquire();
+    if (q->len == 0) {
+        lock_release();
+        return 0;
+    }
+    *out = q->slot[q->head];
+    q->head = (q->head + 1u) % PRESENT_BRIDGE_QUEUE_LEN;
+    q->len--;
+    lock_release();
+    return 1;
+}
+
+int present_poll_file_export_result(present_bridge_result_t *out) {
+    return bridge_poll(PRESENT_BRIDGE_FILE_EXPORT, out);
+}
+int present_poll_share_result(present_bridge_result_t *out) {
+    return bridge_poll(PRESENT_BRIDGE_SHARE, out);
+}
+int present_poll_photo_pick_result(present_bridge_result_t *out) {
+    return bridge_poll(PRESENT_BRIDGE_PHOTO_PICK, out);
+}
+int present_poll_media_save_result(present_bridge_result_t *out) {
+    return bridge_poll(PRESENT_BRIDGE_MEDIA_SAVE, out);
 }
 
 void present_shutdown(void) {
@@ -1013,6 +1610,7 @@ void present_shutdown(void) {
     }
     teardown();
     lock_release();
+    notify_haptics_disconnected();
 }
 
 int present_connected(void) {
@@ -1094,9 +1692,11 @@ int present_present(int index, const isws_rect_t *damage,
          * socket. The memfd stays mapped until present_shutdown(). */
         mark_dead();
         lock_release();
+        notify_haptics_disconnected();
         return -1;
     }
     lock_release();
+    notify_haptics_tick();
     return 0;
 }
 
@@ -1189,6 +1789,7 @@ int present_wait_vsync(int64_t *vsync_ns_out, int timeout_ms) {
         if (rr < 0) {
             mark_dead();
             lock_release();
+            notify_haptics_disconnected();
             return -1;
         }
         if (g_s.vsync_gen != gen) {
@@ -1240,36 +1841,60 @@ int present_pump(void) {
         if (r < 0) {
             mark_dead();
             lock_release();
+            notify_haptics_disconnected();
             return -1;
         }
         if (r == 1) break; /* no more data available */
     }
     lock_release();
+    fakeboard_flush_visibility();
+    notify_haptics_tick();
     return 0;
 }
 
 int present_wait_readable(int timeout_ms) {
-    int sock;
-    pw_pollfd_t pfd;
+    int sock, wake_r;
+    uint32_t queued;
+    pw_pollfd_t pfds[2];
     pw_timespec_t ts;
     pw_timespec_t *tsp = NULL;
     long r;
 
     lock_acquire();
     sock = live() ? g_s.sock : -1;
+    wake_r = g_s.wake_r;
+    queued = g_s.q_len;
+    if (queued > 0 && wake_r >= 0) {
+        uint8_t drain[32];
+        while (sys3(SYS_read, wake_r, (long)drain, (long)sizeof(drain)) > 0) {}
+    }
     lock_release();
     if (sock < 0) return -1;
+    if (queued > 0) return 0;
 
     if (timeout_ms >= 0) {
         ts.tv_sec = (int64_t)timeout_ms / 1000LL;
         ts.tv_nsec = ((int64_t)timeout_ms % 1000LL) * 1000000LL;
         tsp = &ts;
     }
-    pfd.fd = sock;
-    pfd.events = POLLIN;
-    pfd.revents = 0;
-    r = sys5(SYS_ppoll, &pfd, 1, tsp, 0, 0);
-    if (r > 0) return 1;
+    pfds[0].fd = sock;
+    pfds[0].events = POLLIN;
+    pfds[0].revents = 0;
+    pfds[1].fd = wake_r;
+    pfds[1].events = POLLIN;
+    pfds[1].revents = 0;
+    r = sys5(SYS_ppoll, pfds, wake_r >= 0 ? 2 : 1, tsp, 0, 0);
+    if (r > 0) {
+        if (wake_r >= 0 && (pfds[1].revents & POLLIN)) {
+            uint8_t drain[32];
+            lock_acquire();
+            if (g_s.wake_r == wake_r) {
+                while (sys3(SYS_read, wake_r, (long)drain, (long)sizeof(drain)) > 0) {}
+            }
+            lock_release();
+        }
+        return (pfds[0].revents != 0) ? 1 : 0;
+    }
     if (r == 0 || r == -LINUX_EINTR) return 0;
     return -1;
 }
@@ -1277,6 +1902,7 @@ int present_wait_readable(int timeout_ms) {
 int present_poll_event(present_event_t *out) {
     present_event_t ev;
     if (out == NULL) return 0;
+    fakeboard_flush_visibility();
     lock_acquire();
     if (g_s.q_len == 0) {
         lock_release();
@@ -1314,4 +1940,19 @@ isws_info_t present_last_info(void) {
     info = g_s.last_info;
     lock_release();
     return info;
+}
+
+uint64_t present_info_revision(void) {
+    lock_acquire();
+    uint64_t revision = g_info_revision;
+    lock_release();
+    return revision;
+}
+
+int present_get_visibility(isws_visibility_t *out) {
+    if (!out) return 0;
+    lock_acquire();
+    *out = g_visibility;
+    lock_release();
+    return out->revision != 0;
 }

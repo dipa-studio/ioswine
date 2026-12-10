@@ -1,0 +1,527 @@
+{
+  "_doc": [
+    "Scenarios and thresholds for tools/real-gate.py. NO SCREEN INPUT (swarm-phone-protocol rule 00): launch/stop via the",
+    "Surface automation API (main tools/surface-ui.py), passive steps, and guest-injected input only.",
+    "Steps:",
+    "  [\"wait\", S]  [\"until\", S] (sleep until S s after the guest is running)  [\"shot\", NAME]",
+    "  [\"inject\", \"tap\", FX, FY, LABEL]  [\"inject\", \"swipe\", FX1, FY1, FX2, FY2, MS, LABEL]  [\"inject\", \"back\", LABEL]",
+    "  [\"inject\", \"text\", \"lowercase\", LABEL]  [\"inject\", \"key\", \"enter\", LABEL]",
+    "     coordinates are fractions (0..1) of the guest window, converted to iOS points from STATUS points=WxH and sent",
+    "     through main surface-ui.py inject() (Surface INPUT broadcast, presenter touch path); back = left-edge swipe.",
+    "     text/key have no broadcast yet: skipped, and every check needing their LABEL (label/labels/needs) is PENDING.",
+    "  [\"repeat\", N, [steps]]  (shot names inside get -K, K = 1..N; labels stay)",
+    "  [\"if_color\", SHOT, [FX0,FY0,FX1,FY1], [R,G,B], TOL, MIN_FRAC, [steps]]",
+    "Account apps (account: true) are read-only: no injected typing/keys, no taps in the bottom 6 %, only vertical swipes and back.",
+    "Thresholds: 'thresholds' global; per-app 'thresholds' override; --set app.key=value overrides both.",
+    "verified=false: coordinates estimated from older screenshots; check the first run's shots and fix them here.",
+    "Doomscroll sessions (suite 'doom', north star: smooth doomscrolling): [\"doomscroll\", SECONDS, {params}] = continuous",
+    "  injected scrolling (flings 110-190 ms over 30-45 % of the height, slow drags, back-flings, reading pauses) with a",
+    "  screenshot 2 s after every 4th gesture. Frame intervals come from IWC1 scanout latches (CLOCK_MONOTONIC, aligned",
+    "  through the probe's mono=) or [ca-prof] out=new, only inside each gesture's window [t0, min(end+pad, next t0)].",
+    "  params: pattern feed|pager, reverse (finger moves down: chat history), see DOOM_DEFAULTS in real-gate.py.",
+    "  enabled=false entries are listed as NOT_RUN with their reason (app not installed / no feed without typing)."
+  ],
+  "thresholds": {
+    "content_min_detail": 0.05,
+    "content_max_dominant": 0.93,
+    "content_min_entropy": 1.5,
+    "first_frame_max_s": 15,
+    "scroll_fps_p50": 30,
+    "zero_fps_s": 1.0,
+    "declines_per_s": 1.0,
+    "anim_fps_p50": 45,
+    "anim_pad_s": 1.0,
+    "scroll_pad_s": 1.0,
+    "colorful_min": 0.06,
+    "thumbs_within_s": 20,
+    "changed_min": 0.003,
+    "diff_min": 0.02,
+    "change_within_s": 60,
+    "dark_blob_max": 0.05,
+    "alive_s": 60,
+    "doom_fps_p50": 55,
+    "doom_p95_ms": 33,
+    "doom_pad_s": 2.0,
+    "doom_tile_min": 0.02,
+    "doom_late_tiles_max": 0.1,
+    "doom_shot_after_s": 2.0,
+    "doom_spinner_s": 5
+  },
+  "order": [
+    "reddit",
+    "youtube",
+    "duckduckgo",
+    "telegram",
+    "discord",
+    "messenger",
+    "speedtest",
+    "chatgpt",
+    "claude",
+    "aidoku"
+  ],
+  "apps": {
+    "reddit": {
+      "bundle": "RedditApp",
+      "account": true,
+      "verified": false,
+      "steps": [
+        ["wait", 10],
+        ["shot", "feed"],
+        [
+          "repeat",
+          5,
+          [["inject", "swipe", 0.5, 0.72, 0.5, 0.3, 300, "scroll"], ["wait", 0.5]]
+        ],
+        ["wait", 1],
+        ["shot", "scrolled"]
+      ],
+      "checks": [
+        ["launched"],
+        ["first_frame"],
+        ["feed_visible", "content", {"shot": "feed"}],
+        ["scroll_fps", "fps", {"label": "scroll", "min_p50": "scroll_fps_p50"}],
+        ["scroll_not_frozen", "zero_fps", {"label": "scroll"}],
+        ["declines", "declines", {"label": "scroll"}],
+        ["scrolled_moved", "differs", {"a": "feed", "b": "scrolled", "needs": ["scroll"]}],
+        ["no_crash"],
+        ["helpers_ok"]
+      ]
+    },
+    "youtube": {
+      "bundle": "YouTube",
+      "account": true,
+      "verified": false,
+      "steps": [
+        ["until", 4],
+        ["shot", "t04"],
+        ["until", 8],
+        ["shot", "t08"],
+        ["until", 12],
+        ["shot", "t12"],
+        ["until", 16],
+        ["shot", "t16"],
+        ["until", 20],
+        ["shot", "t20"]
+      ],
+      "checks": [
+        ["launched"],
+        ["first_frame"],
+        ["thumbnails_within", "colorful_within", {"prefix": "t", "within": "thumbs_within_s"}],
+        ["no_crash"],
+        ["helpers_ok"]
+      ]
+    },
+    "duckduckgo": {
+      "bundle": "DuckDuckGo",
+      "account": false,
+      "verified": false,
+      "_note": "opens on the new-tab page with the address bar focused and the keyboard up (092.4a shots); '<' (0.106,0.113) leaves it, then the '...' browsing menu is the right-most toolbar button",
+      "steps": [
+        ["wait", 8],
+        ["shot", "home"],
+        ["inject", "tap", 0.106, 0.113, "dismiss"],
+        ["wait", 2],
+        ["shot", "results"],
+        ["inject", "tap", 0.92, 0.965, "menu-open"],
+        ["wait", 1.5],
+        ["shot", "menu"],
+        ["inject", "tap", 0.5, 0.3, "menu-close"],
+        ["wait", 1.5],
+        ["shot", "closed"],
+        ["inject", "tap", 0.92, 0.965, "menu-open"],
+        ["wait", 1.5],
+        ["shot", "menu2"],
+        ["inject", "tap", 0.5, 0.3, "menu-close"],
+        ["wait", 1.5],
+        ["shot", "closed2"]
+      ],
+      "checks": [
+        ["launched"],
+        ["first_frame"],
+        ["home_visible", "content", {"shot": "home"}],
+        ["page_visible", "content", {"shot": "results", "needs": ["dismiss"]}],
+        ["menu_opened", "differs", {"a": "results", "b": "menu", "needs": ["menu-open"]}],
+        ["menu_no_dark_blob", "dark_blob", {"before": "results", "after": "menu", "needs": ["menu-open"], "requires": ["menu_opened"]}],
+        ["menu_fps", "anim_fps", {"labels": ["menu-open", "menu-close"], "min_p50": "anim_fps_p50"}],
+        ["no_crash"],
+        ["helpers_ok"]
+      ],
+      "thresholds": {"anim_fps_p50": 30}
+    },
+    "telegram": {
+      "bundle": "Telegram",
+      "account": true,
+      "verified": false,
+      "steps": [
+        ["wait", 10],
+        ["shot", "list"],
+        ["inject", "tap", 0.5, 0.19, "open-chat"],
+        ["wait", 3],
+        ["shot", "chat"],
+        [
+          "repeat",
+          4,
+          [["inject", "swipe", 0.5, 0.35, 0.5, 0.75, 300, "scroll"], ["wait", 0.5]]
+        ],
+        ["wait", 1],
+        ["shot", "chat-scrolled"],
+        ["inject", "back", "back"],
+        ["wait", 2],
+        ["shot", "list-after"]
+      ],
+      "checks": [
+        ["launched"],
+        ["first_frame"],
+        ["list_visible", "content", {"shot": "list"}],
+        ["chat_opened", "differs", {"a": "list", "b": "chat", "needs": ["open-chat"]}],
+        ["chat_visible", "content", {"shot": "chat", "needs": ["open-chat"], "requires": ["chat_opened"]}],
+        ["scroll_fps", "fps", {"label": "scroll", "min_p50": "scroll_fps_p50"}],
+        ["scroll_not_frozen", "zero_fps", {"label": "scroll"}],
+        ["no_crash"],
+        ["helpers_ok"]
+      ]
+    },
+    "discord": {
+      "bundle": "Discord",
+      "account": false,
+      "verified": false,
+      "_note": "logged-out home: WELCOME TO DISCORD with Register / Log In at the bottom",
+      "steps": [
+        ["wait", 10],
+        ["shot", "welcome"],
+        ["inject", "tap", 0.5, 0.913, "login"],
+        ["wait", 10],
+        ["shot", "login"],
+        ["wait", 5],
+        ["shot", "login-15"]
+      ],
+      "checks": [
+        ["launched"],
+        ["first_frame"],
+        ["welcome_visible", "content", {"shot": "welcome"}],
+        ["login_opened", "differs", {"a": "welcome", "b": "login-15", "needs": ["login"]}],
+        ["captcha_webview_nonblank", "content", {"shot": "login-15", "needs": ["login"], "requires": ["login_opened"]}],
+        [
+          "webkit_active",
+          "log_has",
+          {"pattern": "\\[webkit\\]|WebKitHelper", "after_label": "login", "info": true, "needs": ["login"]}
+        ],
+        ["no_crash"],
+        ["helpers_ok"]
+      ]
+    },
+    "messenger": {
+      "bundle": "Messenger",
+      "account": true,
+      "verified": false,
+      "steps": [["wait", 10], ["shot", "chats"], ["until", 30], ["shot", "t30"], ["until", 61], ["shot", "t60"]],
+      "checks": [
+        ["launched"],
+        ["first_frame"],
+        ["chats_visible", "content", {"shot": "chats"}],
+        ["still_visible_60s", "content", {"shot": "t60"}],
+        ["alive_60s", "alive_for", {"seconds": "alive_s"}],
+        ["no_crash"],
+        ["helpers_ok"]
+      ]
+    },
+    "speedtest": {
+      "bundle": "SpeedTest",
+      "account": false,
+      "verified": false,
+      "_note": "the privacy consent shows on every launch (light-blue buttons): Reject All, then GO",
+      "steps": [
+        ["wait", 10],
+        ["shot", "start"],
+        [
+          "if_color",
+          "start",
+          [0.1, 0.75, 0.9, 0.95],
+          [79, 195, 247],
+          60,
+          0.05,
+          [["inject", "tap", 0.5, 0.83, "reject"], ["wait", 4], ["shot", "after-consent"]]
+        ],
+        ["shot", "pre-go"],
+        ["inject", "tap", 0.5, 0.39, "go"],
+        ["wait", 8],
+        ["shot", "go08"],
+        ["wait", 8],
+        ["shot", "go16"],
+        ["wait", 8],
+        ["shot", "go24"],
+        ["wait", 8],
+        ["shot", "go32"],
+        ["wait", 8],
+        ["shot", "go40"],
+        ["wait", 8],
+        ["shot", "go48"]
+      ],
+      "checks": [
+        ["launched"],
+        ["first_frame"],
+        ["start_visible", "content", {"shot": "start"}],
+        [
+          "numbers_change",
+          "changes",
+          {"before": "pre-go", "prefix": "go", "within": "change_within_s", "needs": ["go"]}
+        ],
+        ["no_crash"],
+        ["helpers_ok"]
+      ],
+      "thresholds": {"content_min_entropy": 0.5}
+    },
+    "chatgpt": {
+      "bundle": "ChatGPT",
+      "account": true,
+      "verified": false,
+      "steps": [
+        ["wait", 12],
+        ["shot", "main"],
+        ["inject", "tap", 0.07, 0.095, "sidebar"],
+        ["wait", 3],
+        ["shot", "list"],
+        ["inject", "tap", 0.93, 0.5, "sidebar-close"],
+        ["wait", 2],
+        ["shot", "closed"]
+      ],
+      "checks": [
+        ["launched"],
+        ["first_frame"],
+        ["main_visible", "content", {"shot": "main"}],
+        ["list_opened", "differs", {"a": "main", "b": "list", "needs": ["sidebar"]}],
+        ["conversation_list_visible", "content", {"shot": "list", "needs": ["sidebar"], "requires": ["list_opened"]}],
+        ["no_commit_failed", "log_absent", {"pattern": "\\[ioswine-metal\\] commit-failed"}],
+        ["no_crash"],
+        ["helpers_ok"]
+      ]
+    },
+    "claude": {
+      "bundle": "Claude",
+      "account": true,
+      "verified": false,
+      "steps": [
+        ["wait", 12],
+        ["shot", "main"],
+        ["inject", "tap", 0.07, 0.095, "sidebar"],
+        ["wait", 3],
+        ["shot", "list"],
+        ["inject", "tap", 0.93, 0.5, "sidebar-close"],
+        ["wait", 2],
+        ["shot", "closed"]
+      ],
+      "checks": [
+        ["launched"],
+        ["first_frame"],
+        ["main_visible", "content", {"shot": "main"}],
+        ["list_opened", "differs", {"a": "main", "b": "list", "needs": ["sidebar"]}],
+        ["conversation_list_visible", "content", {"shot": "list", "needs": ["sidebar"], "requires": ["list_opened"]}],
+        ["no_commit_failed", "log_absent", {"pattern": "\\[ioswine-metal\\] commit-failed"}],
+        ["no_crash"],
+        ["helpers_ok"]
+      ]
+    },
+    "aidoku": {
+      "bundle": "Aidoku",
+      "account": false,
+      "verified": false,
+      "_note": "Browse tab and '+': guest 393x852 pt with a 59 pt status-bar safe area, nav-bar buttons at ~81 pt (y 0.095), tab bar at ~795 pt (y 0.935)",
+      "steps": [
+        ["wait", 8],
+        ["shot", "start"],
+        ["inject", "tap", 0.3, 0.935, "browse"],
+        ["wait", 2],
+        ["shot", "browse"],
+        [
+          "repeat",
+          3,
+          [
+            ["inject", "tap", 0.922, 0.095, "open"],
+            ["wait", 1.5],
+            ["shot", "sheet"],
+            ["inject", "swipe", 0.5, 0.15, 0.5, 0.85, 250, "close"],
+            ["wait", 1.5],
+            ["shot", "closed"]
+          ]
+        ]
+      ],
+      "checks": [
+        ["launched"],
+        ["first_frame"],
+        ["start_visible", "content", {"shot": "start"}],
+        ["sheet_opened", "differs", {"a": "browse", "b": "sheet-1", "needs": ["browse", "open"]}],
+        ["sheet_closed", "differs", {"a": "sheet-3", "b": "closed-3", "needs": ["close"]}],
+        ["sheet_anim_fps", "anim_fps", {"labels": ["open", "close"], "min_p50": "anim_fps_p50"}],
+        ["no_crash"],
+        ["helpers_ok"]
+      ]
+    },
+    "reddit-doom": {
+      "bundle": "RedditApp",
+      "account": true,
+      "verified": false,
+      "steps": [
+        ["wait", 8],
+        ["shot", "start"],
+        ["doomscroll", 120, {"pattern": "feed"}],
+        ["shot", "end"]
+      ],
+      "checks": [
+        ["launched"],
+        ["first_frame"],
+        ["feed_visible", "content", {"shot": "start"}],
+        ["doom_duration", "doom_duration", {"needs": ["doom"]}],
+        ["doom_fps", "doom_fps", {"needs": ["doom"]}],
+        ["doom_p95", "doom_p95", {"needs": ["doom"]}],
+        ["doom_main_pct", "doom_main", {"needs": ["doom"]}],
+        ["doom_images", "doom_images", {"needs": ["doom"]}],
+        ["doom_no_stuck_spinner", "doom_spinner", {"needs": ["doom"]}],
+        ["no_crash"],
+        ["helpers_ok"]
+      ]
+    },
+    "youtube-doom": {
+      "bundle": "YouTube",
+      "account": true,
+      "verified": false,
+      "steps": [
+        ["wait", 10],
+        ["shot", "start"],
+        ["doomscroll", 120, {"pattern": "feed"}],
+        ["shot", "end"]
+      ],
+      "checks": [
+        ["launched"],
+        ["first_frame"],
+        ["feed_visible", "content", {"shot": "start"}],
+        ["doom_duration", "doom_duration", {"needs": ["doom"]}],
+        ["doom_fps", "doom_fps", {"needs": ["doom"]}],
+        ["doom_p95", "doom_p95", {"needs": ["doom"]}],
+        ["doom_main_pct", "doom_main", {"needs": ["doom"]}],
+        ["doom_images", "doom_images", {"needs": ["doom"]}],
+        ["doom_no_stuck_spinner", "doom_spinner", {"needs": ["doom"]}],
+        ["no_crash"],
+        ["helpers_ok"]
+      ]
+    },
+    "youtube-shorts-doom": {
+      "bundle": "YouTube",
+      "account": true,
+      "verified": false,
+      "_note": "Shorts tab is the 2nd tab-bar item; vertical pager swipes, 2.5-5 s per short",
+      "steps": [
+        ["wait", 10],
+        ["inject", "tap", 0.3, 0.965, "tab-shorts"],
+        ["wait", 4],
+        ["shot", "start"],
+        ["doomscroll", 120, {"pattern": "pager", "watch": [2.5, 5.0], "shot_every": 3}],
+        ["shot", "end"]
+      ],
+      "checks": [
+        ["launched"],
+        ["first_frame"],
+        ["shorts_visible", "content", {"shot": "start", "needs": ["tab-shorts"]}],
+        ["doom_duration", "doom_duration", {"needs": ["doom"]}],
+        ["doom_fps", "doom_fps", {"needs": ["doom"]}],
+        ["doom_p95", "doom_p95", {"needs": ["doom"]}],
+        ["doom_main_pct", "doom_main", {"needs": ["doom"]}],
+        ["doom_images", "doom_images", {"needs": ["doom"]}],
+        ["doom_no_stuck_spinner", "doom_spinner", {"needs": ["doom"]}],
+        ["no_crash"],
+        ["helpers_ok"]
+      ],
+      "thresholds": {"doom_late_tiles_max": 0.2}
+    },
+    "telegram-doom": {
+      "bundle": "Telegram",
+      "account": true,
+      "verified": false,
+      "_note": "opens the official 'Telegram' channel row (5th row, y 0.52 on 092.4a; the list reorders on new messages); scrolls up through history (finger moves down), never near the send bar",
+      "steps": [
+        ["wait", 10],
+        ["inject", "tap", 0.5, 0.52, "open-chat"],
+        ["wait", 3],
+        ["shot", "start"],
+        ["doomscroll", 120, {"pattern": "feed", "reverse": true, "back_pct": 0}],
+        ["shot", "end"]
+      ],
+      "checks": [
+        ["launched"],
+        ["first_frame"],
+        ["chat_visible", "content", {"shot": "start", "needs": ["open-chat"]}],
+        ["doom_duration", "doom_duration", {"needs": ["doom"]}],
+        ["doom_fps", "doom_fps", {"needs": ["doom"]}],
+        ["doom_p95", "doom_p95", {"needs": ["doom"]}],
+        ["doom_main_pct", "doom_main", {"needs": ["doom"]}],
+        ["doom_images", "doom_images", {"needs": ["doom"]}],
+        ["doom_no_stuck_spinner", "doom_spinner", {"needs": ["doom"]}],
+        ["no_crash"],
+        ["helpers_ok"]
+      ]
+    },
+    "duckduckgo-doom": {
+      "bundle": "DuckDuckGo",
+      "account": false,
+      "enabled": false,
+      "disabled_reason": "DuckDuckGo has no news feed without typing a search; text injection does not exist yet",
+      "steps": [
+        ["wait", 8],
+        ["shot", "start"],
+        ["doomscroll", 120, {"pattern": "feed"}]
+      ],
+      "checks": [
+        ["launched"],
+        ["first_frame"],
+        ["doom_duration", "doom_duration", {"needs": ["doom"]}],
+        ["doom_fps", "doom_fps", {"needs": ["doom"]}],
+        ["doom_p95", "doom_p95", {"needs": ["doom"]}],
+        ["doom_main_pct", "doom_main", {"needs": ["doom"]}],
+        ["doom_images", "doom_images", {"needs": ["doom"]}],
+        ["doom_no_stuck_spinner", "doom_spinner", {"needs": ["doom"]}],
+        ["no_crash"],
+        ["helpers_ok"]
+      ]
+    },
+    "instagram-doom": {
+      "bundle": "Instagram",
+      "account": true,
+      "enabled": false,
+      "verified": false,
+      "disabled_reason": "Instagram is not installed on zeus yet (set enabled=true once its bundle is staged)",
+      "steps": [
+        ["wait", 10],
+        ["shot", "start"],
+        ["doomscroll", 120, {"pattern": "feed"}],
+        ["shot", "end"]
+      ],
+      "checks": [
+        ["launched"],
+        ["first_frame"],
+        ["feed_visible", "content", {"shot": "start"}],
+        ["doom_duration", "doom_duration", {"needs": ["doom"]}],
+        ["doom_fps", "doom_fps", {"needs": ["doom"]}],
+        ["doom_p95", "doom_p95", {"needs": ["doom"]}],
+        ["doom_main_pct", "doom_main", {"needs": ["doom"]}],
+        ["doom_images", "doom_images", {"needs": ["doom"]}],
+        ["doom_no_stuck_spinner", "doom_spinner", {"needs": ["doom"]}],
+        ["no_crash"],
+        ["helpers_ok"]
+      ]
+    }
+  },
+  "suites": {
+    "gate": [
+      "reddit",
+      "youtube",
+      "duckduckgo",
+      "telegram",
+      "discord",
+      "messenger",
+      "speedtest",
+      "chatgpt",
+      "claude",
+      "aidoku"
+    ],
+    "doom": ["reddit-doom", "youtube-doom", "youtube-shorts-doom", "telegram-doom", "duckduckgo-doom", "instagram-doom"]
+  }
+}

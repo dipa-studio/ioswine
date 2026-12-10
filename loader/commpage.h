@@ -1,4 +1,4 @@
-/* Darwin commpage at 0xfffffc000 (ARCHITECTURE.md §2, §12). */
+/* Darwin commpage at 0xfffffc000 (ARCHITECTURE.md §2, §12). Interface orchestrator-owned; impl task 005. */
 #pragma once
 #include <stdint.h>
 #define COMMPAGE_BASE 0xfffffc000ull

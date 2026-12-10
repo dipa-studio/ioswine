@@ -1,5 +1,5 @@
 /*
- * heap067_objc_test.c - Host test for ObjC runtime helpers.
+ * heap067_objc_test.c - Host test for ioswine task 067 lane 04-objc.
  *
  * Drives the real libsystem_kernel/src/touch.c (TOUCH_HOST_TEST=1)
  * through touch_test_process_touch with a minimal fake ObjC runtime
@@ -29,7 +29,7 @@
  * FAILS on base, PASSES with the fix.
  *
  * The TUIKBGraphSerialization cache lifetime bug (the device crash
- * chain) lives inside Apple's TextInputUI, so
+ * chain in FINDINGS.md part A) lives inside Apple's TextInputUI, so
  * it has no host test here; the failing-then-passing test covers the
  * patchable hole in this tree, which has the same failure shape
  * (a borrowed pointer freed while a caller still holds it).
@@ -46,10 +46,10 @@
  *
  * Build (mirrors the touch_test line in tools/host_tests.sh):
  *   cc -std=gnu11 -O1 -g -w -DPRESENT_TEST -DTOUCH_HOST_TEST=1 \
- *     -iquote libsystem_kernel/src \
- *     tests/host/heap067_objc_test.c libsystem_kernel/src/touch.c \
- *     libsystem_kernel/src/present.c \
- *     libsystem_kernel/src/protocol.c -lpthread
+ *     -iquote <base>/libsystem_kernel/src \
+ *     tests/heap067_objc_test.c <base>/libsystem_kernel/src/touch.c \
+ *     <base>/libsystem_kernel/src/present.c \
+ *     <base>/libsystem_kernel/src/protocol.c -lpthread
  * and the same with -fsanitize=address,undefined
  * -fno-sanitize-recover=all.
  */
@@ -109,7 +109,7 @@ typedef struct fake_obj {
     void *touches[8];   /* kev: touches currently in its set */
     int ntouches;
     double d0, d1;
-    long l0;
+    long phase;
     int i0;
 } fake_obj_t;
 
@@ -390,6 +390,7 @@ static int fake_responds(fake_obj_t *o, const char *t) {
     case K_HID:
         return 0;
     case K_TOUCH:
+        if (strcmp(t, "phase") == 0) return 1;
         if (strcmp(t, "setWindow:") == 0) return 1;
         if (strcmp(t, "setView:") == 0) return 1;
         if (strcmp(t, "setPhase:") == 0) return 1;
@@ -481,15 +482,13 @@ static void *fake_objc_msgSend(void *obj, void *sel, void *a1, void *a2,
          * test 3 measures only the CFRetain leak, not the property. */
         if (strcmp(sname, "setWindow:") == 0) { o->slot0 = a1; return NULL; }
         if (strcmp(sname, "setView:") == 0) { o->slot1 = a1; return NULL; }
+        if (strcmp(sname, "phase") == 0) return (void *)(uintptr_t)o->phase;
         if (strcmp(sname, "setPhase:") == 0) {
-            o->l0 = (long)(uintptr_t)a1;
+            o->phase = (long)(uintptr_t)a1;
             return NULL;
         }
         if (strcmp(sname, "setTimestamp:") == 0) { o->d0 = f1; return NULL; }
-        if (strcmp(sname, "setTapCount:") == 0) {
-            o->l0 = (long)(uintptr_t)a1;
-            return NULL;
-        }
+        if (strcmp(sname, "setTapCount:") == 0) return NULL;
         if (strcmp(sname, "_setLocationInWindow:resetPrevious:") == 0) {
             o->d0 = f1;
             o->d1 = f2;
@@ -910,14 +909,14 @@ static void test_touch_alloc_balance(void) {
     touch1 = (fake_obj_t *)g_last_touch;
     touch1_id = g_last_touch_id;
     CHECK(touch1 != NULL);
-    /* alloc +1, DOWN retain +1, _addTouch: set +1 = 3. */
-    CHECK(touch1 != NULL && touch1->refcount == 3);
+    /* One owner in the pointer slot and one in the shared event. */
+    CHECK(touch1 != NULL && touch1->refcount == 2);
     CHECK(!is_freed_id(touch1_id));
 
     CHECK(drive(ISWS_TOUCH_MOVE, 0, 545.0f, 1205.0f) == 0);
     CHECK(g_sendevent_calls == 2);
     CHECK(g_last_touch == touch1);   /* same touch reused across phases */
-    CHECK(touch1->refcount == 3);    /* clear + add balance on MOVE */
+    CHECK(touch1->refcount == 2);    /* clear + add balance on MOVE */
 
     CHECK(drive(ISWS_TOUCH_UP, 0, 545.0f, 1205.0f) == 0);
     CHECK(g_sendevent_calls == 3);
@@ -933,7 +932,7 @@ static void test_touch_alloc_balance(void) {
     CHECK(touch2 != NULL && touch2 != touch1);
     CHECK(is_freed_id(touch1_id));
     CHECK(!is_freed_id(g_last_touch_id));
-    CHECK(touch2->refcount == 3);
+    CHECK(touch2->refcount == 2);
 
     CHECK(g_overrelease == 0);
     teardown_free_all();
@@ -978,10 +977,35 @@ static void test_hid_cfretain_balance(void) {
     teardown_free_all();
 }
 
+static void test_uikit_finished_touch(long phase, int with_move, uint32_t wire_end) {
+    setup_route(1);
+    CHECK(drive(ISWS_TOUCH_DOWN, 0, 540, 1200) == 0);
+    CHECK(g_sendevent_calls == 1);
+    int touch_id = g_last_touch_id;
+
+    /* Model UIKit finishing the in-flight touch and clearing its shared
+     * event during a presentation change, before the physical finger lifts. */
+    ((fake_obj_t *)g_last_touch)->phase = phase;
+    fake_kev_clear(&g_kev);
+    if (with_move) CHECK(drive(ISWS_TOUCH_MOVE, 0, 545, 1205) == 0);
+    CHECK(drive(wire_end, 0, 545, 1205) == 0);
+    CHECK(g_sendevent_calls == 1);
+    CHECK(is_freed_id(touch_id));
+    CHECK(touch_test_fingers_down() == 0);
+
+    CHECK(drive(ISWS_TOUCH_DOWN, 0, 540, 1200) == 0);
+    CHECK(drive(ISWS_TOUCH_UP, 0, 540, 1200) == 0);
+    CHECK(g_sendevent_calls == 3);
+    CHECK(g_overrelease == 0);
+    teardown_free_all();
+}
+
 int main(void) {
     test_fallback_nsset_dangle();
     test_touch_alloc_balance();
     test_hid_cfretain_balance();
+    test_uikit_finished_touch(4 /* UITouchPhaseCancelled */, 0, ISWS_TOUCH_UP);
+    test_uikit_finished_touch(3 /* UITouchPhaseEnded */, 1, ISWS_TOUCH_CANCEL);
     printf("heap067_objc_test: %d checks, %d failures\n",
            g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

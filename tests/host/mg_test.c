@@ -1,6 +1,6 @@
-/* mg_test.c: host test for MobileGestalt.
+/* mg_test.c: host test for the task 009 S3 lane (MobileGestalt).
  *
- * What it covers:
+ * Cases covered:
  *   1. Obfuscation unit test: base64(md5("MGCopyAnswer" + question))
  *      minus trailing "==" reproduces 49 known question/key pairs,
  *      plus the two keys computed for this delivery (MetalCapability,
@@ -46,19 +46,17 @@
  * 0x100000cc). The lsk_* file functions (declared in mg.h, defined
  * in the tree's bsd.c) are stubbed here with libc calls, translating
  * Darwin open flags to Linux flags the same way bsd.c does. The
- * The container_* functions come from the real src/container.c,
- * linked in the build below. Groups are pre-registered
+ * The container_* functions come from the real src/container.c
+ * (S5 lane), linked in the build below. Groups are pre-registered
  * by the launcher with container_set_group(); the test plays the
  * launcher and registers the MobileGestalt system group under the
  * temp home before mg_init() runs, exactly as the real launcher
  * must do before daemons_init() (see mg.h). The temp dir is
  * created with mkdtemp and removed at the end.
  *
- * The expected values in this file are independent literals,
- * NOT from mg_names.h, so the test independently verifies the
- * service's table.
+ * The expected values are pinned literals independent of mg_names.h.
  *
- * Build (run from the daemons directory). The target linux.h
+ * Build (run from ~/workspace/ioswine/daemons). The target linux.h
  * is aarch64-only, so the build needs the host shim first on the
  * -I path (tests/host/host-shim/linux.h). (An earlier revision
  * staged svchost.c and bsxpc.c from /tmp copies because a tree
@@ -103,7 +101,8 @@
 #include "container.h"
 
 /* ------------------------------------------------------------------ */
-/* Test-side wire keys (independent of mg_names.h).                   */
+/* Test-side wire keys (literals from the research doc, independent   */
+/* of mg_names.h).                                                     */
 /* ------------------------------------------------------------------ */
 
 #define TEST_ERROR_KEY "error"
@@ -704,6 +703,26 @@ static const obf_pair_t g_obf_pairs[] = {
     /* Computed for this delivery with the same formula. */
     { "MetalCapability", "/8aKho3RQEvq1PxPnN2ziQ" },
     { "BluetoothAddress", "k5lVWbXuiZHLA17KGiVUAA" },
+    /* Wave 6 iPhone 16 identity, display, battery capability, and storage keys. */
+    { "UserAssignedDeviceName", "ghpAuGJlPoauWijdtPi7sQ" },
+    { "MarketingProductName", "j9Th5smJpdztHwc+i39zIg" },
+    { "MarketingName", "aS/S7hCcobxbRgwdTuv4bw" },
+    { "PhysicalHardwareNameString", "bbtR9jQx50Fv5Af/affNtA" },
+    { "HardwarePlatform", "5pYKlGnYYBzGvAlIU8RjEQ" },
+    { "ComputerName", "v5YVEwERRin1v+reUNjJ5w" },
+    { "LocalizedDeviceNameString", "Lfx1lF4WO7V2u7mKQTQXGA" },
+    { "HasBattery", "pX2TxZTxWKS7QSXZDC/Z6A" },
+    { "DeviceSupportsBattery", "sJXb/4+W221dxy+60XsOnA" },
+    { "MainScreenWidth", "yAP29WFvj9TYheRKoEJDIw" },
+    { "MainScreenHeight", "x7jCqsR180Lcm6rYguygmg" },
+    { "MainScreenScale", "O3i4ewDkn5ARnjq2xIm/Sg" },
+    { "MainScreenPitch", "5Xri+ec5Inj/4XBalFenVQ" },
+    { "DiskUsage", "uyejyEdaxNWSRQQwHmXz1A" },
+    { "TotalDiskCapacity", "VGgUE8ENLhWPEjtVcwVzaA" },
+    { "TotalDataCapacity", "IsJ70crbx4EbG+9YFNxTUA" },
+    { "TotalDataAvailable", "IaoIYQwaTm3iGrdqziGl/Q" },
+    { "TotalSystemCapacity", "l4o5cnEilhg/c2HTRFvD5g" },
+    { "TotalSystemAvailable", "1zVvaH6bAIZwSxGQXE3vyg" },
 };
 
 #define OBF_PAIR_COUNT (sizeof(g_obf_pairs) / sizeof(g_obf_pairs[0]))
@@ -803,10 +822,10 @@ static const exp_scalar_t g_exp_scalars[] = {
     { "OBqqs000I0SR+EbJ7VO8UQ", EXP_BOOL, NULL, 0, 0.0, 1 },
     { "JhEU414EIaDvAz8ki5DSqw", EXP_STR, "#e1ccb5", 0, 0.0, 0 },
     { "mumHZHMLEfAuTkkd28fHlQ", EXP_STR, "#e1e4e3", 0, 0.0, 0 },
-    { "g7YQ1Djxh4YiKlEeaoGhzg", EXP_INT, NULL, 1440, 0.0, 0 },
-    { "OjzOua0LkOegX7pQdgMksw", EXP_INT, NULL, 3200, 0.0, 0 },
-    { "SNfDJgQFV2Xj7+WnozcJPw", EXP_REAL, NULL, 0, 4.0, 0 },
-    { "0l4wqBtWEAK1tOkeBHkU6Q", EXP_INT, NULL, 521, 0.0, 0 },
+    { "g7YQ1Djxh4YiKlEeaoGhzg", EXP_INT, NULL, 1179, 0.0, 0 },
+    { "OjzOua0LkOegX7pQdgMksw", EXP_INT, NULL, 2556, 0.0, 0 },
+    { "SNfDJgQFV2Xj7+WnozcJPw", EXP_REAL, NULL, 0, 3.0, 0 },
+    { "0l4wqBtWEAK1tOkeBHkU6Q", EXP_INT, NULL, 460, 0.0, 0 },
     { "fdh+s6j3VijuyrK7xLjd7g", EXP_INT, NULL, 8, 0.0, 0 },
     { "1h6a0FG2nwMsUDVnYfaxxA", EXP_REAL, NULL, 0, 0.0, 0 },
 };
@@ -932,10 +951,10 @@ static void scen_2_cache_roundtrip(void) {
         CHECK(v != NULL && v->type == BP_STRING && v->s != NULL &&
               strcmp((const char *)v->s, g_exp_dups[i].value) == 0);
     }
-    /* MainScreenStaticInfo: 24 bytes, pinned by the doc's base64. */
+    /* MainScreenStaticInfo: 24 bytes, 1179x2556 @ 460 ppi @ 3.0, class 8. */
     {
         uint8_t expect[24];
-        int n = test_b64_decode("oAUAAIAMAAAJAgAAAACAQAAAAAAIAAAA",
+        int n = test_b64_decode("mwQAAPwJAADMAQAAAABAQAAAAAAIAAAA",
                                 expect, sizeof(expect));
         CHECK(n == 24);
         v = bp_dict_get(extra, "oBbtJ8x+s1q0OkaiocPuog");
@@ -943,10 +962,10 @@ static void scen_2_cache_roundtrip(void) {
         if (v != NULL && v->type == BP_DATA && v->len == 24 && n == 24)
             CHECK(memcmp(v->s, expect, 24) == 0);
     }
-    /* MainScreenCanvasSizes: one CGSize {1440.0, 3200.0}, float64 LE. */
+    /* MainScreenCanvasSizes: one CGSize {1179.0, 2556.0}, float64 LE. */
     {
         uint8_t expect[16];
-        double w = 1440.0, h = 3200.0;
+        double w = 1179.0, h = 2556.0;
         memcpy(expect, &w, 8);
         memcpy(expect + 8, &h, 8);
         v = bp_dict_get(extra, "ybGkijAwLTwevankfVzsDQ");
@@ -983,7 +1002,7 @@ static void scen_2_cache_roundtrip(void) {
         CHECK(a != NULL && a->type == BP_STRING &&
               strcmp((const char *)a->s, "phone") == 0);
         a = bp_dict_get(v, "ArtworkDeviceSubType");
-        CHECK(a != NULL && a->type == BP_INT && a->i == 2778);
+        CHECK(a != NULL && a->type == BP_INT && a->i == 2556);
         a = bp_dict_get(v, "ArtworkDeviceScaleFactor");
         CHECK(a != NULL && a->type == BP_INT && a->i == 3);
         a = bp_dict_get(v, "ArtworkDisplayGamut");
@@ -1239,9 +1258,9 @@ static void scen_4_helper_queries(void) {
     check_answer_string("RegionCode", "LL");
     check_answer_string("MarketingNameString", "iPhone 16");
     check_answer_int("DeviceClassNumber", 1);
-    check_answer_int("main-screen-width", 1440);
-    check_answer_int("main-screen-height", 3200);
-    check_answer_int("main-screen-pitch", 521);
+    check_answer_int("main-screen-width", 1179);
+    check_answer_int("main-screen-height", 2556);
+    check_answer_int("main-screen-pitch", 460);
     check_answer_int("main-screen-class", 8);
     check_answer_int("MainDisplayRotation", 0);
     check_answer_bool("IsSimulator", 0);
@@ -1250,7 +1269,7 @@ static void scen_4_helper_queries(void) {
     check_answer_bool("AppleInternalInstallCapability", 0);
     check_answer_bool("HasExtendedColorDisplay", 1);
     check_answer_bool("SupportsForceTouch", 0);
-    check_answer_double("main-screen-scale", 4.0);
+    check_answer_double("main-screen-scale", 3.0);
     check_answer_double("DeviceCornerRadius", 0.0);
     check_answer_double("MainScreenOrientation", 0.0);
     /* Data answer: MainScreenStaticInfo, 24 bytes. */
@@ -1271,7 +1290,7 @@ static void scen_4_helper_queries(void) {
         CHECK(xw_dict_find(&rd, TEST_ANSWER_KEY, &v) == XW_OK);
         CHECK(xw_as_data(&v, &ptr, &len, &desc) == XW_OK);
         CHECK(ptr != NULL && len == 24 && desc == XW_NO_DESC);
-        n = test_b64_decode("oAUAAIAMAAAJAgAAAACAQAAAAAAIAAAA",
+        n = test_b64_decode("mwQAAPwJAADMAQAAAABAQAAAAAAIAAAA",
                             expect, sizeof(expect));
         CHECK(n == 24);
         if (ptr != NULL && len == 24 && n == 24)
@@ -1287,7 +1306,7 @@ static void scen_4_helper_queries(void) {
         uint32_t len = 0;
         uint32_t desc = 0;
         uint8_t expect[16];
-        double w = 1440.0, h = 3200.0;
+        double w = 1179.0, h = 2556.0;
         int64_t err = -1;
         memcpy(expect, &w, 8);
         memcpy(expect + 8, &h, 8);
@@ -1965,6 +1984,95 @@ static void scen_11_reply_size(void) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Scenario 12: AIDA64 identity, IOSWINE_SCREEN, and statfs storage.  */
+/* ------------------------------------------------------------------ */
+
+static void scen_12_aida64_identity_display_storage(void) {
+    SCEN_BEGIN(12, "AIDA64 identity, IOSWINE_SCREEN geometry, and statfs storage");
+
+    /* 1. Identity & battery capability keys via XPC helper. */
+    check_answer_string("UserAssignedDeviceName", "iPhone");
+    check_answer_string("MarketingProductName", "iPhone 16");
+    check_answer_string("MarketingName", "iPhone 16");
+    check_answer_string("PhysicalHardwareNameString", "iPhone 16");
+    check_answer_string("HardwarePlatform", "t8140");
+    check_answer_string("ComputerName", "iPhone");
+    check_answer_string("LocalizedDeviceNameString", "iPhone");
+    check_answer_bool("HasBattery", 1);
+    check_answer_bool("DeviceSupportsBattery", 1);
+
+    /* 2. NSXPC getServerAnswerForQuestion:reply: for UserAssignedDeviceName. */
+    {
+        uint8_t body[1024], reply[2048];
+        uint32_t body_len = 0, reply_size = 0;
+        CHECK_RC(build_nsxpc_request(body, sizeof(body), 120, "v@?@",
+                                     "getServerAnswerForQuestion:reply:",
+                                     "UserAssignedDeviceName", &body_len));
+        CHECK(deliver(g_mg_port, SIM_REPLY_PORT, body, body_len,
+                      reply, sizeof(reply), &reply_size) == 1);
+        check_nsxpc_reply(reply, reply_size, "v@?@", 0x56, "iPhone");
+    }
+
+    /* 3. Dynamic IOSWINE_SCREEN geometry + cache invalidation/rebuild. */
+    /* The 1440x3200@4 launcher preset keeps its scale on the iPhone's
+     * 393x852 pt screen. */
+    CHECK(setenv("IOSWINE_SCREEN", "1440x3200@4", 1) == 0);
+    check_answer_int("main-screen-width", 1572);
+    check_answer_int("main-screen-height", 3408);
+    check_answer_double("main-screen-scale", 4.0);
+    check_answer_int("main-screen-pitch", 521);
+    check_answer_int("MainScreenWidth", 1572);
+    check_answer_int("MainScreenHeight", 3408);
+    check_answer_double("MainScreenScale", 4.0);
+    check_answer_int("MainScreenPitch", 521);
+    /* Cache written for 1179x2556 is stale under 1572x3408@4; ensure_cache rebuilds. */
+    CHECK(mg_cache_valid() == 0);
+    CHECK_RC(mg_ensure_cache());
+    CHECK(mg_cache_valid() == 1);
+    unsetenv("IOSWINE_SCREEN");
+    CHECK(mg_cache_valid() == 0);
+    CHECK_RC(mg_ensure_cache());
+    CHECK(mg_cache_valid() == 1);
+
+    /* 4. Real statfs-backed storage keys via XPC helper and CacheExtra. */
+    {
+        uint8_t reply[SVCHOST_MAX_REPLY];
+        uint32_t reply_size = 0;
+        xw_reader rd;
+        xw_value v, sub;
+        int64_t err = -1, total = 0, avail = 0, d_total = 0, d_avail = 0;
+        CHECK(ask("TotalDiskCapacity", reply, sizeof(reply), &reply_size, &rd) == XW_OK);
+        CHECK(reply_error(&rd, &err) == XW_OK && err == 0);
+        CHECK(reply_int64(&rd, &total) == XW_OK && total > 0);
+
+        CHECK(ask("TotalDataAvailable", reply, sizeof(reply), &reply_size, &rd) == XW_OK);
+        CHECK(reply_error(&rd, &err) == XW_OK && err == 0);
+        CHECK(reply_int64(&rd, &avail) == XW_OK && avail >= 0 && avail <= total);
+
+        CHECK(ask("DiskUsage", reply, sizeof(reply), &reply_size, &rd) == XW_OK);
+        CHECK(reply_error(&rd, &err) == XW_OK && err == 0);
+        CHECK(xw_dict_find(&rd, TEST_ANSWER_KEY, &v) == XW_OK);
+        CHECK(v.type == XW_TYPE_DICTIONARY);
+        CHECK(xw_dict_find_v(&v, "TotalDiskCapacity", &sub) == XW_OK &&
+              xw_as_int64(&sub, &d_total) == XW_OK && d_total > 0);
+        CHECK(xw_dict_find_v(&v, "TotalDataAvailable", &sub) == XW_OK &&
+              xw_as_int64(&sub, &d_avail) == XW_OK && d_avail >= 0 && d_avail <= d_total);
+
+        /* NSXPC DiskUsage must safely return nil (no error/crash). */
+        uint8_t body[1024], ns_reply[2048];
+        uint32_t body_len = 0, ns_reply_size = 0;
+        CHECK_RC(build_nsxpc_request(body, sizeof(body), 121, "v@?@",
+                                     "getServerAnswerForQuestion:reply:",
+                                     "DiskUsage", &body_len));
+        CHECK(deliver(g_mg_port, SIM_REPLY_PORT, body, body_len,
+                      ns_reply, sizeof(ns_reply), &ns_reply_size) == 1);
+        check_nsxpc_reply(ns_reply, ns_reply_size, "v@?@", 0xe0, NULL);
+    }
+
+    SCEN_END(12);
+}
+
+/* ------------------------------------------------------------------ */
 /* main.                                                               */
 /* ------------------------------------------------------------------ */
 
@@ -1982,6 +2090,27 @@ int main(void) {
     strncpy(g_tmpdir, tmp, sizeof(g_tmpdir) - 1);
     g_tmpdir[sizeof(g_tmpdir) - 1] = '\0';
     CHECK_RC(container_set_home(g_tmpdir));
+    /* Without a launcher registration mg uses the directory
+     * containermanager returns for the system group. */
+    {
+        char got[MG_CACHE_PATH_CAP], want[MG_CACHE_PATH_CAP];
+        CHECK(container_group("systemgroup.com.apple.mobilegestaltcache", got, sizeof(got)) != XW_OK);
+        CHECK_RC(mg_register_default_group());
+        snprintf(want, sizeof(want),
+                 "%s/Library/SharedResources/SystemGroups/systemgroup.com.apple.mobilegestaltcache", g_tmpdir);
+        CHECK_RC(container_group("systemgroup.com.apple.mobilegestaltcache", got, sizeof(got)));
+        CHECK(strcmp(got, want) == 0);
+        CHECK_RC(mg_ensure_cache());
+        snprintf(want, sizeof(want),
+                 "%s/Library/SharedResources/SystemGroups/systemgroup.com.apple.mobilegestaltcache/"
+                 "Library/Caches/com.apple.MobileGestalt.plist", g_tmpdir);
+        CHECK(access(want, R_OK) == 0);
+        /* An explicit registration is kept. */
+        CHECK_RC(container_set_group("systemgroup.com.apple.mobilegestaltcache", "/nonexistent-explicit"));
+        CHECK_RC(mg_register_default_group());
+        CHECK_RC(container_group("systemgroup.com.apple.mobilegestaltcache", got, sizeof(got)));
+        CHECK(strcmp(got, "/nonexistent-explicit") == 0);
+    }
     /* Play the launcher: pre-register the MobileGestalt system
      * group under the temp home (see mg.h for the real-launcher
      * requirement). Without this, container_group() returns
@@ -2012,6 +2141,7 @@ int main(void) {
     scen_9_fuzz_ipc();
     scen_10_fuzz_bplist();
     scen_11_reply_size();
+    scen_12_aida64_identity_display_storage();
 
     /* Clean up the temp dir. */
     snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf %s", g_tmpdir);

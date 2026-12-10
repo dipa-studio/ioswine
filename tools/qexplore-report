@@ -181,6 +181,26 @@ def md_escape(s):
     return s.replace("|", "\\|").replace("\n", " ").strip()
 
 
+def polled_activity(polls, frame_ends, window_ends):
+    if not polls:  # Older logs or launches with no sampled guest output file.
+        return None
+    last_byte, through_ms = polls[-1]
+    result = {"through_ms": through_ms}
+    for name, ends in (("frame", frame_ends), ("window", window_ends)):
+        count = bisect.bisect_right(ends, last_byte)
+        result[name + "_records"] = count
+        # Find the earliest poll containing the entire record. Guest output
+        # written after the last live poll still counts in the run totals.
+        first_ms = quiet_ms = None
+        if count:
+            first_ms = polls[bisect.bisect_left(polls, (ends[0],))][1]
+            last_ms = polls[bisect.bisect_left(polls, (ends[count - 1],))][1]
+            quiet_ms = through_ms - last_ms
+        result["first_" + name + "_ms"] = first_ms
+        result[name + "_quiet_ms"] = quiet_ms
+    return result
+
+
 def parse_log(path):
     rel = os.path.relpath(path, REPO) if path.startswith(REPO) else path
     base = os.path.basename(path)
@@ -188,36 +208,85 @@ def parse_log(path):
     seed = m_fn.group(1) if m_fn else "?"
     run_no = m_fn.group(2) if m_fn else "?"
 
-    frames = 0
+    polls = []
+    frame_ends = []
+    window_ends = []
+    frame_records = 0
+    failed_presents = 0
     actions = []
+    ctl_failures = 0
+    guest_downs = 0
+    ui_events = 0
     crashes = []
+    saw_crash_header = False
+    header_signal = ""
+    qemu_signal = ""
     reasons = []
     nsexceptions = []
     fatals = []
     meta = {}
 
-    re_crash = re.compile(
-        r"\[lsk CRASH\]\s+sig=(0x[0-9a-fA-F]+)\s+pc=(0x[0-9a-fA-F]+)\s+lr=(0x[0-9a-fA-F]+)"
+    re_crash_regs = re.compile(
+        r"(0x[0-9a-fA-F]+)\s+pc=(0x[0-9a-fA-F]+)\s+lr=(0x[0-9a-fA-F]+)"
     )
+    in_crash_header = False
     re_meta = re.compile(
         r"\[qexplore\]\s+seed=(\S+)\s+run=(\S+)\s+reason=(\S+)\s+rc=(\S+)\s+elapsed=(\S+)\s+frames=(\S+)"
+        r"(?:\s+stall_phase=(boot|ui|none))?"
     )
 
-    with open(path, "r", encoding="utf-8", errors="replace") as f:
-        for line in f:
-            line = line.rstrip("\r\n")
-            if "[snapshot] frame " in line or "[carender] frame " in line:
-                frames += 1
+    offset = 0
+    with open(path, "rb") as f:
+        for raw in f:
+            offset += len(raw)
+            line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+            if line.startswith("[qexplore-poll]"):
+                poll = re.fullmatch(r"\[qexplore-poll\] bytes=(\d+) elapsed_ms=(\d+)", line)
+                if poll:
+                    polls.append((int(poll[1]), int(poll[2])))
+                continue
+            frame = re.search(r"\[(snapshot|carender)\] frame [0-9]+(?=\s|$)([^\[\]]*)", line)
+            if frame:
+                frame_records += 1
+                # carender logs after a successful forward. Snapshot logs its
+                # presentation rc on *every* attempt, even when disconnected.
+                present_rc = re.search(r"\brc=(-?\d+)(?:\s|$)", frame[2])
+                if frame[1] == "carender" or (present_rc and present_rc[1] == "0"):
+                    frame_ends.append(offset)
+                elif present_rc:
+                    failed_presents += 1
             if line.startswith("[monkey] "):
                 actions.append(line[len("[monkey] "):])
-            mc = re_crash.search(line)
+            elif line.startswith("[monkey-failed] "):
+                ctl_failures += 1
+            if "[touch] down x=" in line:
+                guest_downs += 1
+            if re.search(r"\[touch\] sendEvent: reached with touch count [1-9]\d*\b", line):
+                ui_events += 1
+            if "[touch] window sendEvent:" in line:
+                window_ends.append(offset)
+            # The guest writes the crash header in pieces. Another thread can
+            # finish a log line between 'sig=' and the signal/PC/LR values.
+            if "[lsk CRASH]" in line:
+                saw_crash_header = True
+                in_crash_header = True
+                partial = re.search(r"\[lsk CRASH\]\s+sig=(0x[0-9a-fA-F]+)", line)
+                if partial:
+                    header_signal = partial[1]
+            elif "[lsk REGS]" in line or "[qexplore]" in line:
+                in_crash_header = False
+            mc = re_crash_regs.search(line) if in_crash_header else None
             if mc:
+                in_crash_header = False
                 crashes.append({
                     "sig": mc.group(1),
                     "pc": mc.group(2),
                     "lr": mc.group(3),
                     "line": line,
                 })
+            qs = re.search(r"uncaught target signal (\d+)\b", line)
+            if qs:
+                qemu_signal = hex(int(qs[1]))
             if "[nsexception]" in line:
                 nsexceptions.append(line.strip())
             elif "Terminating app due to uncaught exception" in line:
@@ -235,6 +304,7 @@ def parse_log(path):
                     "rc": mm.group(4),
                     "elapsed": mm.group(5),
                     "frames": mm.group(6),
+                    "stall_phase": mm.group(7),
                 }
 
     if meta:
@@ -254,42 +324,58 @@ def parse_log(path):
     elif fatals:
         reason_text = fatals[0]
 
-    if crashes:
-        c = crashes[0]
+    frames = len(frame_ends)
+    window_events = len(window_ends)
+    if frames == 0:
+        if failed_presents:
+            coverage = "frame forwarding failed"
+        elif frame_records:
+            coverage = "no confirmed presentation"
+        else:
+            coverage = "inactive: no frames"
+    elif not actions:
+        coverage = "control write failed" if ctl_failures else "inactive: no recorded actions"
+    elif not guest_downs:
+        coverage = "touch forwarding unconfirmed"
+    elif not ui_events:
+        coverage = "no UIKit touch observed"
+    elif not window_events:
+        coverage = "window forwarding unconfirmed"
+    else:
+        coverage = "exercised"
+
+    sig_hex = pc_hex = lr_hex = ""
+    if saw_crash_header or qemu_signal:
         outcome = "fault"
         kind = "crash"
-        sig_hex = c["sig"]
-        pc_hex = f"0x{int(c['pc'], 16):x}"
-        lr_hex = f"0x{int(c['lr'], 16):x}"
+        sig_hex = header_signal or qemu_signal
+        if crashes:
+            c = crashes[0]
+            sig_hex = c["sig"]
+            pc_hex = f"0x{int(c['pc'], 16):x}"
+            lr_hex = f"0x{int(c['lr'], 16):x}"
+        elif saw_crash_header and not reason_text:
+            reason_text = "incomplete lsk crash header"
     elif reason_text:
         outcome = "fault"
         kind = "nsexception" if nsexceptions or reasons else "fatal"
-        sig_hex = ""
-        pc_hex = ""
-        lr_hex = ""
     elif end_reason == "stall":
         outcome = "fault"
         kind = "stall"
-        sig_hex = ""
-        pc_hex = ""
-        lr_hex = ""
-        reason_text = (
-            f"no new frame for 30s (at {frames} frames)"
-            if frames > 0
-            else "boot stall (0 frames in 90s)"
-        )
-    elif end_reason == "budget" or (end_reason == "exit" and rc == "0"):
-        outcome = "survived"
-        kind = end_reason
-        sig_hex = ""
-        pc_hex = ""
-        lr_hex = ""
+        phase = meta.get("stall_phase") or ("ui" if frame_records else "boot")
+        reason_text = "boot stall (90s waiting for first frame)" if phase == "boot" else "no new frame for 30s"
+    elif end_reason == "budget" and rc in ("?", "0"):
+        outcome = "survived" if coverage == "exercised" else "incomplete"
+        kind = "budget"
+    elif end_reason == "exit" and rc == "0":
+        outcome = "incomplete"
+        kind = "early clean exit"
+    elif end_reason in ("interrupted", "unknown"):
+        outcome = "incomplete"
+        kind = "interrupted" if end_reason == "interrupted" else "missing footer"
     else:
         outcome = "fault"
         kind = "exit"
-        sig_hex = ""
-        pc_hex = ""
-        lr_hex = ""
         reason_text = f"process exited reason={end_reason} rc={rc}"
 
     return {
@@ -297,6 +383,14 @@ def parse_log(path):
         "seed": seed,
         "run": run_no,
         "frames": frames,
+        "frame_records": frame_records,
+        "actions": len(actions),
+        "ctl_failures": ctl_failures,
+        "guest_downs": guest_downs,
+        "ui_events": ui_events,
+        "window_events": window_events,
+        "polled_activity": polled_activity(polls, frame_ends, window_ends),
+        "coverage": coverage,
         "elapsed": elapsed,
         "end_reason": end_reason,
         "rc": rc,
@@ -311,16 +405,17 @@ def parse_log(path):
 
 
 def main():
-    ap = argparse.ArgumentParser
-    ap.add_argument("--logs", default=os.path.join(REPO, "build/qexplore"), help="Directory containing SEED-N.log files")
-    ap.add_argument("--out", default=os.path.join, help="Output markdown path")
+    ap = argparse.ArgumentParser(description="Symbolize qexplore logs and emit host-fault-census.md")
+    ap.add_argument("--logs", default=os.getenv("QEXPLORE_OUTDIR") or os.path.join(REPO, "build/qexplore"),
+                    help="Directory containing SEED-N.log files (default: QEXPLORE_OUTDIR or build/qexplore)")
+    ap.add_argument("--out", default=os.path.join(REPO, "build/host-fault-census.md"), help="Output markdown path")
     ap.add_argument("files", nargs="*", help="Optional explicit log files")
     args = ap.parse_args()
 
     if args.files:
         log_files = sorted(args.files, key=natural_log_key)
     else:
-        log_files = sorted(glob.glob(os.path.join(args.logs, "*.log")), key=natural_log_key)
+        log_files = sorted(glob.glob(os.path.join(glob.escape(args.logs), "*.log")), key=natural_log_key)
 
     if not log_files:
         print(f"qexplore-report: no log files found in {args.logs}", file=sys.stderr)
@@ -349,10 +444,8 @@ def main():
         if r["kind"] == "crash":
             pc_sym = addr_syms.get(r["pc_hex"], r["pc_hex"])
             lr_sym = addr_syms.get(r["lr_hex"], r["lr_hex"])
-            sig_key = ("crash", fmt_sig(r["sig_hex"]), pc_sym, lr_sym, r["reason"] or "-")
-        elif r["kind"] == "stall":
-            sub = "boot stall (0 frames)" if r["frames"] == 0 else "no new frame for 30s"
-            sig_key = ("stall", "stall", "-", "-", sub)
+            sig_disp = fmt_sig(r["sig_hex"]) if r["sig_hex"] else "crash (signal unavailable)"
+            sig_key = ("crash", sig_disp, pc_sym, lr_sym, r["reason"] or "-")
         else:
             sig_key = (r["kind"], r["kind"], "-", "-", r["reason"] or "-")
         fault_groups[sig_key].append(r)
@@ -367,22 +460,24 @@ def main():
     total_frames = sum(r["frames"] for r in records)
     survived_runs = sum(1 for r in records if r["outcome"] == "survived")
     fault_runs = sum(1 for r in records if r["outcome"] == "fault")
+    incomplete_runs = total_runs - fault_runs - survived_runs
     crash_runs = sum(1 for r in records if r["kind"] == "crash")
     stall_runs = sum(1 for r in records if r["kind"] == "stall")
     other_fault_runs = fault_runs - crash_runs - stall_runs
 
-    os.makedirs(os.path.dirname(args.out), exist_ok=True)
+    os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
     now_str = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
 
     lines = []
     lines.append("# Aidoku Host (QEMU) Fault Census")
     lines.append("")
     lines.append(f"- **Generated:** {now_str}")
-    lines.append(f"- **Seeds:** {', '.join(seeds)} ({len(seeds)} parallel sessions)")
+    lines.append(f"- **Seeds:** {', '.join(seeds)}")
     lines.append(f"- **Total Runs Accounted For:** {total_runs} / {total_runs}")
     lines.append(f"- **Faulted Runs:** {fault_runs} ({crash_runs} crashes, {stall_runs} stalls, {other_fault_runs} other faults)")
     lines.append(f"- **Survived Budget Runs:** {survived_runs}")
-    lines.append(f"- **Total Rendered Frames:** {total_frames}")
+    lines.append(f"- **Incomplete Runs:** {incomplete_runs}")
+    lines.append(f"- **Presented Frames / Frame Records:** {total_frames} / {sum(r['frame_records'] for r in records)}")
     lines.append("")
     lines.append("## Fault Signatures (Sorted by Count)")
     lines.append("")
@@ -414,28 +509,40 @@ def main():
 
     lines.append("## All Runs Accounted For")
     lines.append("")
-    lines.append("| Seed | Run | Outcome | Kind / Signal | Elapsed | Frames | Last Actions | Log Path |")
-    lines.append("|:---:|:---:|:---|:---|:---:|:---:|:---|:---|")
+    lines.append("Exercised requires a presented frame, a successful control write, a guest touch-down, "
+                 "a nonempty UIApplication `sendEvent:` and a UIWindow `sendEvent:` in the run. "
+                 "Missing touch traces leave delivery unconfirmed. Older logs do not record failed control writes. "
+                 "Event counts do not measure distinct gestures or screen changes.")
+    lines.append("Poll times are host-monotonic milliseconds since this launch. First and quiet times refer to "
+                 "complete successful-frame / UIWindow records visible at watchdog polls before the deadline. "
+                 "Quiet time ends at the last such poll, excluding teardown. A dash means unobserved or unmeasured.")
+    lines.append("")
+    lines.append("| Seed | Run | Outcome | Kind / Signal | End (rc) | Elapsed | Frames OK/seen | Actions sent/failed | Guest downs / app / window events | Last poll (ms) | First frame/window (ms) | Quiet frame/window (ms) | Coverage | Last Actions | Log Path |")
+    lines.append("|:---:|:---:|:---|:---|:---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---|:---|:---|")
     for r in records:
-        kind_disp = fmt_sig(r["sig_hex"]) if r["kind"] == "crash" else r["kind"]
-        if r["outcome"] == "survived":
-            kind_disp = f"survived ({r['end_reason']}, rc={r['rc']})"
-        elif r["kind"] == "stall":
+        kind_disp = fmt_sig(r["sig_hex"]) if r["sig_hex"] else r["kind"]
+        if r["kind"] == "stall":
             kind_disp = f"stall ({r['reason']})"
         acts = ", ".join(r["last_actions"]) if r["last_actions"] else "(none)"
+        timing = {k: v for k, v in (r["polled_activity"] or {}).items() if v is not None}
         lines.append(
             f"| {md_escape(r['seed'])} | {md_escape(r['run'])} | {r['outcome']} | "
-            f"{md_escape(kind_disp)} | {md_escape(r['elapsed'])} | {r['frames']} | "
+            f"{md_escape(kind_disp)} | {md_escape(r['end_reason'])} ({md_escape(r['rc'])}) | {md_escape(r['elapsed'])} | "
+            f"{r['frames']}/{r['frame_records']} | {r['actions']}/{r['ctl_failures']} | "
+            f"{r['guest_downs']}/{r['ui_events']}/{r['window_events']} | {timing.get('through_ms', '-')} | "
+            f"{timing.get('first_frame_ms', '-')}/{timing.get('first_window_ms', '-')} | "
+            f"{timing.get('frame_quiet_ms', '-')}/{timing.get('window_quiet_ms', '-')} | {r['coverage']} | "
             f"`{md_escape(acts)}` | `{r['path']}` |"
         )
     lines.append("")
 
+    os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
     with open(args.out, "w", encoding="utf-8") as f:
         f.write("\n".join(lines))
 
     print(
         f"qexplore-report: {total_runs} runs ({fault_runs} faults: {crash_runs} crash, "
-        f"{stall_runs} stall, {other_fault_runs} other; {survived_runs} survived), "
+        f"{stall_runs} stall, {other_fault_runs} other; {survived_runs} survived, {incomplete_runs} incomplete), "
         f"{len(sorted_groups)} distinct fault signatures -> {args.out}"
     )
     return 0

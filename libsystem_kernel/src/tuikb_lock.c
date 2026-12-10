@@ -1,17 +1,11 @@
 /* tuikb_lock.c - serialize TUIKBGraphSerialization's decoded-object
- * cache.
+ * cache (task 067 lane 05-dict).
  *
- * Root cause summary: the
- * _deserializationCache NSMutableDictionary (ivar +80 of
- * TUIKBGraphSerialization) is read and written by
- * -[TUIKBGraphSerialization objectForOffset:] with no lock anywhere
- * in the method and no lock ivar in the class. Two threads decoding
- * the same keyboard layout graph at once corrupt the dictionary,
- * which then hands out garbage objects (the 0x220
- * -[__NSArrayM insertObject:atIndex:] fault and the objectForKey:
- * bucket-garbage fault in the device crashes).
+ * objectForOffset: reads and writes the _deserializationCache
+ * NSMutableDictionary (ivar +80) while decoding nested offsets.
+ * This guard is independent of task 067's MADV_ZERO fix.
  *
- * The fix swizzles objectForOffset: to a wrapper that takes a
+ * The guard swizzles objectForOffset: to a wrapper that takes a
  * recursive lock around the original IMP. Recursive, because the
  * decode is a deep recursion: objectForOffset: calls itself (and
  * the ref/array helpers that call it) for nested offsets, so the
@@ -62,13 +56,15 @@ static void *(*tuikb_p_method_getImplementation)(void *);
  * wrapper calls through it. Signature: (self, _cmd, cursor) -> id,
  * where cursor is a pointer to the graph reader state (the offset
  * int lives at [cursor]). */
-static void *(*tuikb_orig_objectForOffset)(void *, void *, void *);
+typedef void *(*tuikb_decode_imp)(void *, void *, void *);
+static tuikb_decode_imp tuikb_orig_objectForOffset;
 
-static int g_tuikb_hooks_installed;
+enum { TUIKB_IDLE, TUIKB_INSTALLING, TUIKB_INSTALLED };
+static int g_tuikb_install_state;
+static const char *g_tuikb_last_issue; /* Only accessed by the installer. */
 static void *g_tuikb_class;
 
 /* Statistics. */
-static uint64_t g_tuikb_installs;
 static uint64_t g_tuikb_calls;
 static uint64_t g_tuikb_recursive;
 static uint64_t g_tuikb_contended;
@@ -102,36 +98,6 @@ static void tuikb_log(const char *s) {
     /* Plain host build: the module is never exercised on host
      * outside the host test. */
 #endif
-}
-
-static void tuikb_log_u64(const char *prefix, uint64_t v) {
-    char buf[128];
-    char num[24];
-    size_t pos = 0;
-    size_t n = 0;
-    uint64_t t = v;
-    size_t i;
-    if (v == 0) {
-        num[n++] = '0';
-    } else {
-        char rev[24];
-        size_t rn = 0;
-        while (t > 0 && rn < sizeof(rev)) {
-            rev[rn++] = (char)('0' + (t % 10));
-            t /= 10;
-        }
-        while (rn > 0) num[n++] = rev[--rn];
-    }
-    while (prefix[pos] && pos < sizeof(buf) - 32) {
-        buf[pos] = prefix[pos];
-        pos++;
-    }
-    buf[pos++] = '0';
-    buf[pos++] = 'x';
-    for (i = 0; i < n && pos < sizeof(buf) - 2; i++) buf[pos++] = num[i];
-    buf[pos++] = '\n';
-    buf[pos] = '\0';
-    tuikb_log(buf);
 }
 
 /* ------------------------------------------------------------------ */
@@ -218,23 +184,22 @@ static const char *tuikb_getenv(const char *name) {
 /* ------------------------------------------------------------------ */
 /* Recursive lock                                                       */
 /*                                                                      */
-/* A tiny recursive mutex: one owner thread id, a recursion count,    */
-/* and a futex word for sleeping contenders. The lock is taken only   */
-/* at depth 0; nested entries on the same thread just bump the       */
-/* count. This is not a pthread mutex (our psynch mutex is not        */
-/* recursive, and the wrapper must re-enter on the same thread), so  */
-/* the recursion is tracked here, in this module, with the thread    */
-/* id as the owner tag.                                                */
+/* A tiny recursive mutex built on a single atomic 32-bit futex word:  */
+/*   0                   = free                                         */
+/*   tid                 = held by tid, no sleeping waiters             */
+/*   tid | WAITERS_BIT   = held by tid, one or more waiters may sleep   */
 /*                                                                      */
-/* The futex word mirrors the owner: 0 means free, 1 means held.      */
-/* A contender that finds it held spins briefly (the decode of one   */
-/* graph is short), then sleeps on the futex until the holder        */
-/* releases. The holder wakes one waiter on release.                 */
+/* Keeping owner TID and waiter state in one atomic word eliminates    */
+/* the split-word race where a releasing thread's store to a separate  */
+/* futex word could clobber a new owner's state. Recursion depth is    */
+/* touched only by the current owner.                                  */
 /* ------------------------------------------------------------------ */
 
-static volatile long g_tuikb_lock_owner;   /* 0 = free, else thread id */
-static volatile int g_tuikb_lock_depth;    /* recursion depth, owner only */
-static volatile int g_tuikb_lock_word;     /* futex word: 0 free, 1 held */
+#define TUIKB_FUTEX_WAITERS  0x80000000u
+#define TUIKB_FUTEX_TID_MASK 0x7fffffffu
+
+static volatile int g_tuikb_lock_state;    /* 0 = free, else tid | waiters */
+static int g_tuikb_lock_depth;             /* recursion depth, owner only */
 
 static long tuikb_tid(void) {
 #ifdef TUIKB_LOCK_HOST_TEST
@@ -245,6 +210,11 @@ static long tuikb_tid(void) {
 #else
     return 0;
 #endif
+}
+
+static uint32_t tuikb_tid_u32(void) {
+    uint32_t tid = (uint32_t)tuikb_tid() & TUIKB_FUTEX_TID_MASK;
+    return tid ? tid : 1u;
 }
 
 static void tuikb_futex_wait(volatile int *addr, int val) {
@@ -270,48 +240,70 @@ static void tuikb_futex_wake(volatile int *addr, int count) {
 }
 
 static int tuikb_lock_acquire(void) {
-    long tid = tuikb_tid();
-    long owner;
+    uint32_t tid = tuikb_tid_u32();
+    uint32_t cur;
+    int expected;
     int spins;
+    int waited = 0;
+
     /* Fast path: we already own it (recursion). Returns 1 so the
      * caller can count the re-entry. */
-    owner = __atomic_load_n(&g_tuikb_lock_owner, __ATOMIC_ACQUIRE);
-    if (owner == tid && tid != 0) {
+    cur = (uint32_t)__atomic_load_n(&g_tuikb_lock_state, __ATOMIC_RELAXED);
+    if ((cur & TUIKB_FUTEX_TID_MASK) == tid) {
         g_tuikb_lock_depth++;
         return 1;
     }
-    /* Slow path: take ownership. Spin briefly, then futex-sleep. */
+
+    /* Uncontended fast path: 0 -> tid. */
+    expected = 0;
+    if (__atomic_compare_exchange_n(&g_tuikb_lock_state, &expected, (int)tid,
+                                    0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+        g_tuikb_lock_depth = 1;
+        return 0;
+    }
+
+    /* Contended path: brief spin, then set WAITERS bit and futex-sleep. */
     spins = 0;
     for (;;) {
-        long prev = 0;
-        if (__atomic_compare_exchange_n(&g_tuikb_lock_owner, &prev, tid,
-                                        0 /* weak */, __ATOMIC_ACQ_REL,
-                                        __ATOMIC_RELAXED)) {
-            g_tuikb_lock_depth = 1;
-            __atomic_store_n(&g_tuikb_lock_word, 1, __ATOMIC_RELEASE);
-            return 0;
+        cur = (uint32_t)__atomic_load_n(&g_tuikb_lock_state, __ATOMIC_RELAXED);
+        if (cur == 0u) {
+            uint32_t desired = waited ? (tid | TUIKB_FUTEX_WAITERS) : tid;
+            expected = 0;
+            if (__atomic_compare_exchange_n(&g_tuikb_lock_state, &expected, (int)desired,
+                                            0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+                g_tuikb_lock_depth = 1;
+                return 0;
+            }
+            continue;
         }
-        /* Lost the race, or another thread holds it. */
-        spins++;
         if (spins < 100) {
             /* Brief spin: the holder is decoding one graph, which
              * is short. No pause instruction is available in
              * freestanding C; the loop itself is the backoff. */
+            spins++;
             continue;
         }
-        /* Sleep until the holder releases. The futex word is 1
-         * while held, 0 when free; re-check the owner after
-         * waking, because another waiter may have taken it. */
-        g_tuikb_contended++;
-        tuikb_futex_wait(&g_tuikb_lock_word, 1);
+        uint32_t with_waiters = cur | TUIKB_FUTEX_WAITERS;
+        if (cur != with_waiters) {
+            expected = (int)cur;
+            if (!__atomic_compare_exchange_n(&g_tuikb_lock_state, &expected,
+                                             (int)with_waiters, 0,
+                                             __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+                continue;
+            }
+        }
+        __atomic_fetch_add(&g_tuikb_contended, 1, __ATOMIC_RELAXED);
+        waited = 1;
+        tuikb_futex_wait(&g_tuikb_lock_state, (int)with_waiters);
         spins = 0;
     }
 }
 
 static void tuikb_lock_release(void) {
-    long tid = tuikb_tid();
-    long owner = __atomic_load_n(&g_tuikb_lock_owner, __ATOMIC_ACQUIRE);
-    if (owner != tid) {
+    uint32_t tid = tuikb_tid_u32();
+    uint32_t cur = (uint32_t)__atomic_load_n(&g_tuikb_lock_state, __ATOMIC_RELAXED);
+    int expected;
+    if ((cur & TUIKB_FUTEX_TID_MASK) != tid) {
         /* Not the owner: a release without an acquire. Never
          * happens in the wrapper; log and ignore rather than
          * corrupting the lock. */
@@ -320,11 +312,16 @@ static void tuikb_lock_release(void) {
     }
     g_tuikb_lock_depth--;
     if (g_tuikb_lock_depth > 0) return;
-    /* Outermost release: hand the lock over. */
+    /* Outermost release: fast path when no waiters bit is set. */
     g_tuikb_lock_depth = 0;
-    __atomic_store_n(&g_tuikb_lock_owner, 0, __ATOMIC_RELEASE);
-    __atomic_store_n(&g_tuikb_lock_word, 0, __ATOMIC_RELEASE);
-    tuikb_futex_wake(&g_tuikb_lock_word, 1);
+    expected = (int)tid;
+    if (__atomic_compare_exchange_n(&g_tuikb_lock_state, &expected, 0,
+                                    0, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+        return;
+    }
+    /* Waiters bit was set: release to 0 and wake one sleeper. */
+    __atomic_store_n(&g_tuikb_lock_state, 0, __ATOMIC_RELEASE);
+    tuikb_futex_wake(&g_tuikb_lock_state, 1);
 }
 
 /* ------------------------------------------------------------------ */
@@ -339,19 +336,17 @@ static void tuikb_lock_release(void) {
 static void *tuikb_hook_objectForOffset(void *self, void *sel, void *cursor) {
     void *result;
     int reentered;
+    tuikb_decode_imp original = __atomic_load_n(&tuikb_orig_objectForOffset, __ATOMIC_ACQUIRE);
+    if (!original) return NULL;
 #ifdef TUIKB_LOCK_HOST_TEST
-    if (!g_tuikb_enabled) {
-        if (!tuikb_orig_objectForOffset) return NULL;
-        return tuikb_orig_objectForOffset(self, sel, cursor);
-    }
+    if (!g_tuikb_enabled) return original(self, sel, cursor);
 #endif
-    if (!tuikb_orig_objectForOffset) return NULL;
     reentered = tuikb_lock_acquire();
     g_tuikb_calls++;
     if (reentered) g_tuikb_recursive++;
     if ((uint64_t)g_tuikb_lock_depth > g_tuikb_max_depth)
         g_tuikb_max_depth = (uint64_t)g_tuikb_lock_depth;
-    result = tuikb_orig_objectForOffset(self, sel, cursor);
+    result = original(self, sel, cursor);
     tuikb_lock_release();
     return result;
 }
@@ -360,67 +355,81 @@ static void *tuikb_hook_objectForOffset(void *self, void *sel, void *cursor) {
 /* Install                                                              */
 /* ------------------------------------------------------------------ */
 
-int tuikb_lock_install_hooks(void) {
+static int tuikb_defer_install(const char *issue) {
+    if (g_tuikb_last_issue != issue) {
+        g_tuikb_last_issue = issue;
+        tuikb_log(issue);
+    }
+    return -1;
+}
+
+static int tuikb_try_install(void) {
     const char *off;
     void *cls;
     void *sel;
     void *m;
     void *orig;
-    tuikb_log("[tuikb] install hooks\n");
-    if (g_tuikb_hooks_installed) return 0;
+    void *wrapper;
     off = tuikb_getenv("IOSWINE_NO_TUIKB_LOCK");
-    if (off && off[0] == '1' && off[1] == '\0') {
-        tuikb_log("[tuikb] hooks disabled by IOSWINE_NO_TUIKB_LOCK=1\n");
-        return -1;
-    }
-    /* Resolve everything first: the install is all-or-nothing. */
-    tuikb_p_objc_getClass = (void *(*)(const char *))tuikb_sign_fn(tuikb_dlsym("objc_getClass"));
+    if (off && off[0] == '1' && off[1] == '\0')
+        return tuikb_defer_install("[tuikb] hooks disabled by IOSWINE_NO_TUIKB_LOCK=1\n");
+
+    /* Until TextInputUI is loaded, a retry only needs the class lookup. */
+    if (!tuikb_p_objc_getClass)
+        tuikb_p_objc_getClass = (void *(*)(const char *))tuikb_sign_fn(tuikb_dlsym("objc_getClass"));
+    if (!tuikb_p_objc_getClass)
+        return tuikb_defer_install("[tuikb] objc_getClass unavailable\n");
+    cls = tuikb_p_objc_getClass("TUIKBGraphSerialization");
+    if (!cls) return tuikb_defer_install("[tuikb] waiting for TUIKBGraphSerialization\n");
+
     tuikb_p_sel_registerName = (void *(*)(const char *))tuikb_sign_fn(tuikb_dlsym("sel_registerName"));
     tuikb_p_class_getInstanceMethod = (void *(*)(void *, void *))tuikb_sign_fn(tuikb_dlsym("class_getInstanceMethod"));
     tuikb_p_method_setImplementation = (void *(*)(void *, void *))tuikb_sign_fn(tuikb_dlsym("method_setImplementation"));
     tuikb_p_method_getImplementation = (void *(*)(void *))tuikb_sign_fn(tuikb_dlsym("method_getImplementation"));
-    if (!tuikb_p_objc_getClass || !tuikb_p_sel_registerName ||
-        !tuikb_p_class_getInstanceMethod || !tuikb_p_method_setImplementation ||
-        !tuikb_p_method_getImplementation) {
-        tuikb_log("[tuikb] hooks unavailable (missing runtime symbols)\n");
-        return -1;
-    }
-    cls = tuikb_p_objc_getClass("TUIKBGraphSerialization");
-    if (!cls) {
-        tuikb_log("[tuikb] TUIKBGraphSerialization class not found, hooks off\n");
-        return -1;
-    }
-    g_tuikb_class = cls;
+    if (!tuikb_p_sel_registerName || !tuikb_p_class_getInstanceMethod ||
+        !tuikb_p_method_setImplementation || !tuikb_p_method_getImplementation)
+        return tuikb_defer_install("[tuikb] hooks unavailable (missing runtime symbols)\n");
     sel = tuikb_p_sel_registerName("objectForOffset:");
-    if (!sel) {
-        tuikb_log("[tuikb] objectForOffset: selector missing\n");
-        return -1;
-    }
+    if (!sel) return tuikb_defer_install("[tuikb] objectForOffset: selector missing\n");
     m = tuikb_p_class_getInstanceMethod(cls, sel);
-    if (!m) {
-        tuikb_log("[tuikb] objectForOffset: method missing\n");
-        return -1;
-    }
-    orig = tuikb_p_method_getImplementation(m);
-    if (!orig) {
-        tuikb_log("[tuikb] objectForOffset: no original IMP\n");
-        return -1;
-    }
-    tuikb_orig_objectForOffset = (void *(*)(void *, void *, void *))tuikb_sign_fn(orig);
-    tuikb_p_method_setImplementation(m, tuikb_sign_fn((void *)tuikb_hook_objectForOffset));
-    g_tuikb_hooks_installed = 1;
-    g_tuikb_installs++;
+    if (!m) return tuikb_defer_install("[tuikb] objectForOffset: method missing\n");
+    orig = tuikb_sign_fn(tuikb_p_method_getImplementation(m));
+    wrapper = tuikb_sign_fn((void *)tuikb_hook_objectForOffset);
+    if (!orig || orig == wrapper)
+        return tuikb_defer_install("[tuikb] objectForOffset: no original IMP\n");
+
+    /* Dispatch can reach the wrapper before the setter returns. */
+    __atomic_store_n(&tuikb_orig_objectForOffset, (tuikb_decode_imp)orig, __ATOMIC_RELEASE);
+    /* If another hook won the interval between lookup and swap, keep
+     * the IMP we actually displaced in the chain. */
+    void *previous = tuikb_sign_fn(tuikb_p_method_setImplementation(m, wrapper));
+    if (previous && previous != orig && previous != wrapper)
+        __atomic_store_n(&tuikb_orig_objectForOffset, (tuikb_decode_imp)previous, __ATOMIC_RELEASE);
+    g_tuikb_class = cls;
     tuikb_log("[tuikb] objectForOffset: hooks installed\n");
-    tuikb_log_u64("[tuikb] class=", (uint64_t)cls);
     return 0;
+}
+
+int tuikb_lock_install_hooks(void) {
+    /* Runtime lookups and the swizzle itself can re-enter IPC. Never wait
+     * for an installer: it might be us or need a lock the caller holds. */
+    int state = TUIKB_IDLE;
+    if (!__atomic_compare_exchange_n(&g_tuikb_install_state, &state, TUIKB_INSTALLING,
+                                     0, __ATOMIC_ACQUIRE, __ATOMIC_ACQUIRE))
+        return state == TUIKB_INSTALLED ? 0 : -1;
+
+    int result = tuikb_try_install();
+    __atomic_store_n(&g_tuikb_install_state, result == 0 ? TUIKB_INSTALLED : TUIKB_IDLE,
+                     __ATOMIC_RELEASE);
+    return result;
 }
 
 void tuikb_lock_stats(tuikb_lock_stats_t *out) {
     if (!out) return;
-    out->installs = g_tuikb_installs;
+    out->installs = __atomic_load_n(&g_tuikb_install_state, __ATOMIC_ACQUIRE) == TUIKB_INSTALLED;
     out->calls = g_tuikb_calls;
     out->recursive = g_tuikb_recursive;
-    out->contended = g_tuikb_contended;
+    out->contended = __atomic_load_n(&g_tuikb_contended, __ATOMIC_RELAXED);
     out->max_depth = g_tuikb_max_depth;
 }
 
@@ -428,17 +437,16 @@ void tuikb_lock_stats(tuikb_lock_stats_t *out) {
 void tuikb_lock_test_configure(const tuikb_ops_t *ops) {
     g_tuikb_ops = ops;
     g_tuikb_enabled = 1;
-    g_tuikb_hooks_installed = 0;
+    g_tuikb_install_state = TUIKB_IDLE;
+    g_tuikb_last_issue = NULL;
     g_tuikb_class = NULL;
     tuikb_orig_objectForOffset = NULL;
-    g_tuikb_installs = 0;
     g_tuikb_calls = 0;
     g_tuikb_recursive = 0;
     g_tuikb_contended = 0;
     g_tuikb_max_depth = 0;
-    g_tuikb_lock_owner = 0;
+    g_tuikb_lock_state = 0;
     g_tuikb_lock_depth = 0;
-    g_tuikb_lock_word = 0;
     tuikb_p_objc_getClass = NULL;
     tuikb_p_sel_registerName = NULL;
     tuikb_p_class_getInstanceMethod = NULL;
@@ -453,7 +461,7 @@ void tuikb_lock_test_reset(void) {
 void *tuikb_lock_test_imp(void) {
     void *sel;
     void *m;
-    if (!g_tuikb_hooks_installed) return NULL;
+    if (__atomic_load_n(&g_tuikb_install_state, __ATOMIC_ACQUIRE) != TUIKB_INSTALLED) return NULL;
     if (!tuikb_p_sel_registerName) return NULL;
     sel = tuikb_p_sel_registerName("objectForOffset:");
     if (!sel || !g_tuikb_class) return NULL;

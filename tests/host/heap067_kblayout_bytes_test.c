@@ -1,8 +1,8 @@
 /*
  * heap067_kblayout_bytes_test.c -- host test for the file-bytes-to-
- * NSData path (Solarium lead).
+ * NSData path (task 067 lane 09, third round / Solarium lead).
  *
- * Isolation: with FEATUREFLAGS_DISABLED=SwiftUI/Solarium the
+ * With FEATUREFLAGS_DISABLED=SwiftUI/Solarium the
  * tap does not crash; with Solarium on it crashes every time in the
  * TUIKBGraphSerialization decode of a keyboard layout. The decode
  * is pure Apple code over the KBLayouts .dat file bytes, so the
@@ -14,8 +14,9 @@
  * be zero, not garbage) and a non-page-aligned mmap offset
  * (which Linux must reject).
  *
- * The .dat files live in the sysroot:
- *   System/Library/PrivateFrameworks/TextInputUI.framework/KBLayouts_{iPhone,Dynamic}.dat
+ * The .dat files live in the qemu sysroot:
+ *   ~/workspace/ioswine/qemu/sysroot/System/Library/
+ *     PrivateFrameworks/TextInputUI.framework/KBLayouts_{iPhone,Dynamic}.dat
  * Override with KB_LAYOUTS_DIR. The files are byte-identical to
  * the IPSW (sha256 checked on device); their sizes are NOT page
  * aligned (iPhone 2,488,416 B, Dynamic 2,099,925 B), so the
@@ -30,12 +31,13 @@
  * exactly). A failure is RED: the mapped bytes differ from the
  * file, and the first mismatch offset is printed.
  *
- * Step 7 deallocates a 4K-offset file mapping with mach_vm_deallocate
- * and checks the neighbouring ref buffer survives. This is the
- * regression test for the munmap round-down defect: the 16K
- * round-down in munmap/deallocate unmapped up to 12K of the
- * neighbouring mapping, so the next mmap reused those pages and
- * the ref bytes changed underneath the test.
+ * Round 2: step 7 deallocates a 4K-offset file mapping with
+ * mach_vm_deallocate and checks the neighbouring ref buffer
+ * survives. This is the regression test for the munmap round-down
+ * defect found in round-2 integration: the 16K round-down in
+ * munmap/deallocate unmapped up to 12K of the neighbouring
+ * mapping, so the next mmap reused those pages and the ref bytes
+ * changed underneath the test.
  */
 #define _GNU_SOURCE
 #include <stdint.h>
@@ -229,7 +231,7 @@ static void test_one_file(const char *name) {
     }
 
     /* 7. mach_vm_deallocate of a 4K-offset file mapping must free
-     * exactly that mapping. Regression for the munmap round-down
+     * exactly that mapping. Regression for the round-2 munmap
      * defect: the 16K round-down in deallocate used to unmap up to
      * 12K of the neighbouring mapping (here, the ref buffer's
      * first pages, which sit adjacent to the file mapping), and
@@ -302,11 +304,12 @@ static void test_synthetic(void) {
 
 int main(void) {
     g_dir = getenv("KB_LAYOUTS_DIR");
-    if (!g_dir) {
-        g_dir = "/data/local/tmp/ioswine/root/System/Library/PrivateFrameworks/TextInputUI.framework";
+    if (g_dir && *g_dir) {
+        test_one_file("KBLayouts_iPhone.dat");
+        test_one_file("KBLayouts_Dynamic.dat");
+    } else {
+        puts("SKIP: set KB_LAYOUTS_DIR to test user-supplied keyboard data");
     }
-    test_one_file("KBLayouts_iPhone.dat");
-    test_one_file("KBLayouts_Dynamic.dat");
     test_synthetic();
     printf("heap067_kblayout_bytes_test: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures ? 1 : 0;

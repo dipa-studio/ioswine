@@ -1,5 +1,5 @@
 /*
- * svchost.h: in-process XPC service host for ioswine.
+ * svchost.h: in-process XPC service host for ioswine (task 003, Part B).
  *
  * A service registry for fake system services that speak XPC over Mach
  * messages. A service registers a name and a handler; the name is
@@ -20,7 +20,7 @@
 /* PORT_KOBJECT_SVCHOST is new in ipc.h (value 7, after
  * PORT_KOBJECT_BKS_DISPLAY 6). The guard keeps this header working
  * until ipc.h gains it; the ipc.c dispatch branch and
- * ipc_svchost_port_create() are required ipc.c additions. */
+ * ipc_svchost_port_create() are implemented in ipc.c. */
 #ifndef PORT_KOBJECT_SVCHOST
 #define PORT_KOBJECT_SVCHOST 7
 #endif
@@ -33,9 +33,19 @@
  * needs a rep_buf of at least SVCHOST_MAX_REPLY. */
 #define SVCHOST_MAX_REPLY       1024
 #define SVCHOST_MAX_REPLY_BODY  (SVCHOST_MAX_REPLY - sizeof(mach_msg_header_t))
+#define SECITEM_SERVICE_NAME "com.apple.securityd"
+/* Security's status XPC_DATA: 20 CPX dictionary bytes, 8 padded key
+ * bytes and 8 type/length bytes around a 4-byte-aligned DER value. */
+#define SECITEM_INLINE_DATA_MAX 16384u
+#define SECITEM_INLINE_REPLY_MAX (sizeof(mach_msg_header_t) + 36u + SECITEM_INLINE_DATA_MAX)
+#define CFPREFSD_AGENT_SERVICE  "com.apple.cfprefsd.agent"
+#define CFPREFSD_DAEMON_SERVICE "com.apple.cfprefsd.daemon"
+/* Allow inline CFPreferences plists up to the 16 KiB XPC data threshold plus
+ * shmem cache metadata and Op 5 array framing (e.g. 12.6 KiB SpeedTest plist). */
+#define CFPREFSD_INLINE_REPLY_MAX (sizeof(mach_msg_header_t) + 512u + 16384u)
 
 /* XPC reply message id. libxpc's xpc_pipe_routine wrapper requires the
- * reply id to be exactly this. */
+ * reply id to be exactly this (verified in the bootstrap register trace). */
 #define SVCHOST_REPLY_MSGH_ID   0x20000000U
 /* XPC request message id family (pipe routines and connections). */
 #define SVCHOST_REQUEST_MSGH_ID 0x10000000U
@@ -48,7 +58,7 @@
  * to build its reply must return non-zero, never 0 with a half-built
  * builder. The reader is passed non-const because xw_dict_find takes
  * a non-const xw_reader; the reader never mutates the buffer, it is
- * zero-copy read-only. */
+ * zero-copy read-only.  */
 typedef int (*svchost_handler_t)(xw_reader *msg, xw_builder *reply,
                                  void *ctx);
 
@@ -56,6 +66,9 @@ typedef int (*svchost_handler_t)(xw_reader *msg, xw_builder *reply,
 #define SVCHOST_ERR_UNKNOWN_MESSAGE  1  /* not a message this service answers */
 #define SVCHOST_ERR_BAD_MESSAGE      22 /* malformed XPC payload (EINVAL) */
 #define SVCHOST_ERR_NO_MEMORY        12 /* reply did not fit (ENOMEM) */
+/* Handler result: answer with a send-once notification instead of a body,
+ * so a synchronous libxpc caller gets an XPC error (connection interrupted). */
+#define SVCHOST_NO_REPLY             3
 
 /* The example service. */
 #define SVCHOST_PING_SERVICE "com.apple.ioswine.ping"
@@ -90,7 +103,7 @@ int svchost_init(void);
 int svchost_register(const char *name, svchost_handler_t handler,
                      void *ctx, mach_port_name_t *out_port);
 
-/* Convenience service_register(name, handler) spelling, for callers
+/* The task's service_register(name, handler) spelling, for callers
  * that do not need a context or the port name. */
 static inline int service_register(const char *name,
                                    svchost_handler_t handler) {

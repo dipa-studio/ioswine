@@ -1,37 +1,38 @@
 /*
- * cfprefsd.h: fake CFPreferences daemon (XPC service) for ioswine.
+ * cfprefsd.h: fake CFPreferences daemon (XPC service) for ioswine (task 009, S1).
  *
  * Registers both Mach service names with one handler (svchost):
  * com.apple.cfprefsd.agent (per-user) and com.apple.cfprefsd.daemon
  * (privileged). Storage is one bplist00 file per domain under
  * container_preferences(), written temp-file plus rename, never in
- * place. Every claim is [src: ...] or [guess].
+ * place.
  *
  * Operation dispatch (one place, cfprefsd.c): only ops 1 and 5 are
  * verified in public sources. Op 8 (set-multiple) and ops 4 / 20
  * (no-reply handlers, treated here as synchronize no-ops) are
  * [guess]. Get, copy-values, copy-multiple, synchronize, list-keys
- * and list-applications have NO known operation number yet
- *: CFP_OP_GET and friends are -1 until the first
+ * and list-applications have NO known operation number yet:
+ * CFP_OP_GET and friends are -1 until the first
  * device trace supplies the numbers, and the dispatcher answers
  * SVCHOST_ERR_UNKNOWN_MESSAGE (1) for them. The placeholder reply
  * shape for a future get is: the requested values inline in the
  * reply dict when the reply fits SVCHOST_MAX_REPLY_BODY, else
- * SVCHOST_ERR_NO_MEMORY (12), never truncated; the fd fallback is
- * unresolved until the trace shows the reply key.
+ * SVCHOST_ERR_NO_MEMORY (12), never truncated (the preferences protocol
+ * option (a)); the fd fallback (option (b)) is unresolved until the
+ * trace shows the reply key.
  *
- * Sane defaults (correct from the first device trace):
+ * Sane defaults picked by this lane (correct from the first device trace):
  * - A set reply is an empty dict [guess].
- * - The Value of an op 1 set is stored as-is as a bplist DATA node
- *   [guess: the client library serializes the plist value to data
- *   before sending; the daemon stores the bytes as-is].
+ * - String and Boolean Values retain their types. A data Value beginning with
+ *   bplist00 contains the serialized property list object; preserve the
+ *   decoded type. Legacy unframed inline data is stored as data.
  * - A set for a domain whose file does not exist yet, with the
  *   Preferences directory present, succeeds without an access
  *   token (there is nothing to protect yet; the file is created
- *   fresh). A set for an existing domain file always requires a
- *   valid CFPreferencesAccessToken fd (F_GETFL O_RDWR and F_GETPATH
- *   equal to the plist path); without it the set fails with
- *   SVCHOST_ERR_BAD_MESSAGE (22).
+ *   fresh). For an existing file a tokenless app write requires the
+ *   published main bundle identity and explicit ordinary current-user
+ *   application scope. All other existing-file writes require a valid
+ *   writable token for that path. A supplied invalid token is rejected.
  * - A missing Preferences (or ByHost) directory fails the set with
  *   22: the fake never creates directories.
  * - A domain string containing '/' is rejected with 22: the domain
@@ -52,9 +53,8 @@
  *   the descriptor carries a fileport port, and converting it needs
  *   an ipc.c fileport_makefd step that does not exist yet. Until
  *   then a set with a token fails closed with 22 on target (fcntl
- *   on a port name fails), and only the no-file first-write path
- *   above can succeed there. This is a known limitation, not a
- *   silent bypass.
+ *   on a port name fails). This is separate from identity-scoped
+ *   writes to the running app's own domain.
  * - The F_GETPATH comparison strips a trailing " (deleted)":
  *   Linux /proc readlink appends it when the file has been replaced
  *   since the fd was opened, which the temp-file plus rename does
@@ -62,14 +62,11 @@
  *   such suffix, so the strip keeps per-sub-message validation
  *   working the way the real daemon's does.
  * - A failed write may leave the "<name>.cfptmp" temp file behind;
- *   the next write to the same domain overwrites it.
+ *   the next write removes the stale name and exclusively creates a file.
  *
- * File I/O goes through the CFP_* macros, which default to the
- * plain Darwin names bsd.c provides on target (openat, read, write,
- * close, renameat, fcntl, with Darwin flag values). The host test
- * redirects them with -D to its own translators
- * (cfp_host_openat etc.), which translate the Darwin flags to Linux
- * flags and call libc. See the test header comment.
+ * File I/O uses raw Linux syscalls under ipc_lock. The daemon's private
+ * fds never enter the guest close/kevent path. The host syscall shim
+ * translates arm64 numbers and exercises the same service code.
  *
  * No em dashes are used in this file.
  */

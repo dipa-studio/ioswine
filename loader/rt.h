@@ -1,4 +1,4 @@
-/* Freestanding runtime for the loader (implemented in loader/rt.c). */
+/* Freestanding runtime for the loader (implemented in loader/rt.c). Orchestrator-owned interface. */
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
@@ -20,5 +20,11 @@ int ldprintf(int fd, const char *fmt, ...) __attribute__((format(printf, 2, 3)))
 /* stderr with "[loader] " prefix when LOG is enabled (env IOSWINE_LOG=1 sets rt_log_enabled). */
 extern int rt_log_enabled;
 #define LOG(...) do { if (rt_log_enabled) ldprintf(2, "[loader] " __VA_ARGS__); } while (0)
+/* Normal app launch only. The final boundary is entry handoff, not frame presentation. */
+extern int rt_boot_timing;
+void rt_boot_stage(const char *next);
+/* Consume the supervisor-only environment entry before constructing guest envp. */
+int loader_take_ready_fd(char **envp);
+void loader_wait_ready(int fd);
 /* Print "[loader] FATAL: <msg>\n" to stderr and exit_group(127). */
 __attribute__((noreturn, format(printf, 1, 2))) void die(const char *fmt, ...);

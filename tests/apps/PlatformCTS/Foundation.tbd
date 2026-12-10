@@ -1,0 +1,9 @@
+--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-ios ]
+install-name: '/System/Library/Frameworks/Foundation.framework/Foundation'
+exports:
+  - targets: [ arm64-ios ]
+    objc-classes: [ NSString, NSUUID, NSData, NSDictionary, NSBundle, NSRunLoop, NSTimer ]
+    symbols: [ _NSRunLoopCommonModes ]
+...

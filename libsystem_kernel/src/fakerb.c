@@ -1,13 +1,15 @@
 /*
- * fakerb.c: fake RunningBoard service for ioswine.
+ * fakerb.c: fake RunningBoard service for ioswine (task 014 rework
+ * of the task 004 service).
  *
  * Answers the RBSConnection side of the launch handshake for the app
  * process itself. The fake owns no daemon and no separate process:
  * the app process is the only process, so every handle, assertion
  * and state report describes it.
  *
- * Dispatch is keyed by bsxpc_SEL (see bsxpc_message_parse in bsxpc.h),
- * and every reply echoes the request CID with CIDr=true when
+ * Task 014 (real BSXPC wire): the dispatch is keyed by bsxpc_SEL
+ * (see bsxpc_message_parse in bsxpc.h), not by the old "message"
+ * key, and every reply echoes the request CID with CIDr=true when
  * the request carried one (see bsxpc_reply_build, via
  * rb_reply_begin). Arguments are looked up in bsxpc_context first,
  * then at the message root: the parameters moved into the context
@@ -57,6 +59,7 @@
  * fakerb.h) or from bsxpc.h.
  */
 #include "fakerb.h"
+#include "lsd.h"
 #include "svchost.h"
 #include "bsxpc.h"
 #include "linux.h"
@@ -75,14 +78,22 @@ static int rb_strcmp(const char *s1, const char *s2) {
 /* ------------------------------------------------------------------ */
 
 static uint32_t g_rb_self_pid = 0;
-static char g_rb_self_bundle_id[FAKERB_BUNDLE_ID_MAX] =
-    FAKERB_DEFAULT_BUNDLE_ID;
+static char g_rb_bundle_override[FAKERB_BUNDLE_ID_MAX];
 static uint32_t g_rb_next_id = 1; /* monotonic id counter, never 0 */
 static uint32_t g_rb_assertions[FAKERB_MAX_ASSERTIONS];
 static uint32_t g_rb_assertion_count = 0;
 static uint32_t g_rb_monitors[FAKERB_MAX_MONITORS];
 static uint32_t g_rb_monitor_count = 0;
 static int g_rb_inited = 0;
+
+/* 082: helper launches. The hook pointer is set at runtime, never in
+ * static data initializers. */
+static fakerb_spawn_hook_fn g_rb_spawn_hook;
+static void *g_rb_spawn_ctx;
+static uint32_t g_rb_launch_seq;
+static uint32_t g_rb_child_pid[FAKERB_LAUNCH_MAX_CHILDREN];
+static uint32_t g_rb_child_assertion[FAKERB_LAUNCH_MAX_CHILDREN];
+static int g_rb_child_count;
 
 /* The BSXPC envelope keys, in bsxpc_envelope_keys field order. */
 static const bsxpc_envelope_keys rb_env_keys = {
@@ -166,7 +177,7 @@ static int rb_build_error_body(uint8_t *body, size_t cap, int64_t code,
     return 0;
 }
 
-/* Reply header: msgh_id
+/* Reply header (Lane A): msgh_id
  * 0x20000000, bits remote MOVE_SEND_ONCE / local 0 / voucher NULL,
  * remote = the request's reply port. The trailer (CTX msgh_context,
  * seqno, audit pid 1 / euid 0) is ipc.c's domain when it enqueues
@@ -186,11 +197,17 @@ static void rb_fill_reply_header(uint8_t *reply_buf, uint32_t body_len,
 /* Handle and state builders.                                          */
 /* ------------------------------------------------------------------ */
 
+static const char *rb_self_bundle_id(void) {
+    if (g_rb_bundle_override[0]) return g_rb_bundle_override;
+    const char *bundle_id = lsd_main_bundle_id();
+    return bundle_id ? bundle_id : FAKERB_DEFAULT_BUNDLE_ID;
+}
+
 /* Fill a bsxpc_process_handle for the app process itself. */
 static void rb_fill_self_handle(bsxpc_process_handle *h) {
     bsxpc_audit_token_forge(&h->audit, g_rb_self_pid);
     h->pid = g_rb_self_pid;
-    h->bundle_id = g_rb_self_bundle_id;
+    h->bundle_id = rb_self_bundle_id();
     h->is_running = 1;
     h->is_foreground = 1;
     h->is_valid = 1;
@@ -475,7 +492,7 @@ static int rb_dispatch(xw_reader *msg, xw_builder *reply, rb_req_ctx *ctx) {
     int pr = bsxpc_message_parse(msg, &rb_env_keys, &parsed);
     if (pr != XW_OK) return SVCHOST_ERR_BAD_MESSAGE;
 
-    /* THE "connect" REPLY RULE (see
+    /* THE "connect" REPLY RULE (task 014; Lane A confirms it, see
      * fakerb.h). The incoming msgh_id is the reply-expectation
      * signal: 0x40000000 means a reply is expected, 0x10000000 means
      * the message is one-way and NO reply may be sent, even when it
@@ -521,12 +538,357 @@ static int rb_dispatch(xw_reader *msg, xw_builder *reply, rb_req_ctx *ctx) {
     return SVCHOST_ERR_UNKNOWN_MESSAGE;
 }
 
+/* ------------------------------------------------------------------ */
+/* Native RBS wire (iOS 26.6.2): {"rbs_selector": sel,                 */
+/* "rbs_argument_N": obj}, reply {"return-value": obj} decoded by      */
+/* -[RBSXPCMessage ...] 0x18f00e8ac; error under "__RBSXPCError__"     */
+/* 0x18f00e868. Objects are dicts with "bsx_class" (RBSXPC secure      */
+/* coding); NSString is a plain xpc string, NSDictionary a plain xpc   */
+/* dictionary of encoded values (_RBSXPCEncodeObjectForKey 0x18f0024e0).*/
+/* ------------------------------------------------------------------ */
+
+static void rb_log(const char *s) {
+    size_t n = 0;
+    while (s[n]) n++;
+    (void)sys_write(2, s, n);
+}
+
+static void rb_log_uint(uint64_t v) {
+    char buf[24];
+    int i = (int)sizeof(buf);
+    buf[--i] = 0;
+    do {
+        buf[--i] = (char)('0' + v % 10);
+        v /= 10;
+    } while (v && i > 0);
+    rb_log(&buf[i]);
+}
+
+/* Re-encode one plain value (no ports, no OOL data) under key, or as
+ * an array element when key is NULL. Used to echo the client's own
+ * RBSProcessIdentity back in the handle it receives. */
+static int rb_copy_value(xw_builder *b, const char *key, const xw_value *v, int depth) {
+    int r;
+    if (depth > 8) return XW_ERR_OVERFLOW;
+    switch (v->type) {
+    case XW_TYPE_NULL:
+        return key ? xw_dict_add_null(b, key) : xw_add_null(b);
+    case XW_TYPE_BOOL:
+        return key ? xw_dict_add_bool(b, key, v->boolean) : xw_add_bool(b, v->boolean);
+    case XW_TYPE_INT64:
+        return key ? xw_dict_add_int64(b, key, v->i64) : xw_add_int64(b, v->i64);
+    case XW_TYPE_UINT64:
+        return key ? xw_dict_add_uint64(b, key, v->u64) : xw_add_uint64(b, v->u64);
+    case XW_TYPE_DOUBLE:
+        return key ? xw_dict_add_double(b, key, v->dbl) : xw_add_double(b, v->dbl);
+    case XW_TYPE_DATE:
+        return key ? xw_dict_add_date(b, key, v->i64) : xw_add_date(b, v->i64);
+    case XW_TYPE_STRING:
+        if (!v->ptr) return XW_ERR_BAD_TYPE;
+        return key ? xw_dict_add_string(b, key, (const char *)v->ptr)
+                   : xw_add_string(b, (const char *)v->ptr);
+    case XW_TYPE_DATA:
+        if (!v->ptr && v->len) return XW_ERR_BAD_TYPE;
+        return key ? xw_dict_add_data(b, key, v->ptr, v->len) : xw_add_data(b, v->ptr, v->len);
+    case XW_TYPE_UUID:
+        if (!v->ptr) return XW_ERR_BAD_TYPE;
+        return key ? xw_dict_add_uuid(b, key, v->ptr) : xw_add_uuid(b, v->ptr);
+    case XW_TYPE_DICTIONARY: {
+        xw_dict_iter it;
+        const char *k = NULL;
+        xw_value child;
+        int n = 0;
+        r = key ? xw_dict_add_dict_begin(b, key) : xw_dict_begin(b);
+        if (r == XW_OK) r = xw_dict_iter_init_v(v, &it);
+        while (r == XW_OK && (n = xw_dict_next(&it, &k, &child)) > 0)
+            r = rb_copy_value(b, k, &child, depth + 1);
+        if (r == XW_OK && n < 0) r = n;
+        if (r == XW_OK) r = xw_dict_end(b);
+        return r;
+    }
+    case XW_TYPE_ARRAY: {
+        uint32_t count = 0;
+        xw_value child;
+        r = key ? xw_dict_add_array_begin(b, key) : xw_array_begin(b);
+        if (r == XW_OK) r = xw_array_len_v(v, &count);
+        for (uint32_t i = 0; r == XW_OK && i < count; i++) {
+            r = xw_array_at_v(v, i, &child);
+            if (r == XW_OK) r = rb_copy_value(b, NULL, &child, depth + 1);
+        }
+        if (r == XW_OK) r = xw_array_end(b);
+        return r;
+    }
+    default:
+        return XW_ERR_BAD_TYPE;
+    }
+}
+
+static int rb_find_string_v(const xw_value *dict, const char *key, const char **out) {
+    xw_value v;
+    uint32_t len = 0;
+    *out = NULL;
+    if (xw_dict_find_v(dict, key, &v) != XW_OK) return XW_ERR_NOT_FOUND;
+    return xw_as_string(&v, out, &len);
+}
+
+static int rb_is_class(const xw_value *dict, const char *cls) {
+    const char *s = NULL;
+    if (dict->type != XW_TYPE_DICTIONARY) return 0;
+    return rb_find_string_v(dict, FAKERB_RBS_KEY_CLASS, &s) == XW_OK && s &&
+           rb_strcmp(s, cls) == 0;
+}
+
+/* The decoded parts of one RBSLaunchRequest. */
+typedef struct {
+    xw_value identity;           /* _context._identity (dict) */
+    fakerb_launch_spec spec;
+} rb_launch_req;
+
+static const char rb_not_webkit[] = "not a WebKit helper";
+
+/* Parse rbs_argument_0. Returns 0, or a log reason for a refusal. */
+static const char *rb_parse_launch(xw_reader *msg, rb_launch_req *lr) {
+    xw_value arg, ctx, v;
+    const char *s = NULL;
+    const lsd_appex_info *h = NULL;
+    uint64_t u = 0;
+    if (xw_dict_find(msg, FAKERB_RBS_KEY_ARG0, &arg) != XW_OK ||
+        !rb_is_class(&arg, "RBSLaunchRequest"))
+        return "argument 0 is not an RBSLaunchRequest";
+    if (xw_dict_find_v(&arg, "_context", &ctx) != XW_OK ||
+        !rb_is_class(&ctx, "RBSLaunchContext"))
+        return "request has no RBSLaunchContext";
+    if (xw_dict_find_v(&ctx, "_identity", &lr->identity) != XW_OK ||
+        lr->identity.type != XW_TYPE_DICTIONARY)
+        return "launch context has no identity";
+    /* RBSLaunchContext.bundleIdentifier when set; otherwise the opaque
+     * identity (RBSExtensionProcessIdentity._extensionIdentity is a
+     * dataRepresentation blob) is scanned for a helper id [unverified]. */
+    if (rb_find_string_v(&ctx, "_bundleIdentifier", &s) == XW_OK && s)
+        h = lsd_webkit_helper_lookup(s);
+    if (!h) h = lsd_webkit_helper_find_in(ctx.body, ctx.body_len);
+    if (!h) return rb_not_webkit;
+    lr->spec.bundle_id = h->bundle_id;
+    lr->spec.extension_point = h->extension_point;
+    lr->spec.executable = h->executable;
+    if (rb_find_string_v(&ctx, "__overrideExecutablePath", &s) == XW_OK)
+        lr->spec.override_executable_path = s;
+    if (xw_dict_find_v(&ctx, "_hostPid", &v) == XW_OK && xw_as_uint64(&v, &u) == XW_OK)
+        lr->spec.host_pid = (uint32_t)u;
+    if (xw_dict_find_v(&ctx, "_managedEndpointLaunchIdentifiers", &v) == XW_OK) {
+        uint32_t count = 0;
+        if (v.type != XW_TYPE_ARRAY || xw_array_len_v(&v, &count) != XW_OK)
+            return "bad managed endpoint identifiers";
+        if (count > FAKERB_LAUNCH_MAX_IDENTIFIERS) return "too many launch identifiers";
+        for (uint32_t i = 0; i < count; i++) {
+            xw_value item;
+            uint32_t len = 0;
+            if (xw_array_at_v(&v, i, &item) != XW_OK ||
+                xw_as_string(&item, &s, &len) != XW_OK || !s || len < 2 ||
+                len > FAKERB_LAUNCH_ID_MAX)
+                return "bad launch identifier";
+            lr->spec.launch_identifiers[lr->spec.n_launch_identifiers++] = s;
+        }
+    }
+    return 0;
+}
+
+/* {"return-value": RBSProcessHandle, "assertion-identifier":
+ *  RBSAssertionIdentifier, "managed-endpoint-by-launch-identifier":
+ *  {id: RBSMachEndpoint}} as -[RBSConnection executeLaunchRequest:]
+ * decodes it. RBSProcessHandle keys from initWithRBSXPCCoder:
+ * (0x18f00e99c), RBSMachEndpoint keys "name"/"nonLaunching"/"port"
+ * from initWithRBSXPCCoder: (0x18f0150a8), the port an xpc mach_send. */
+static int rb_build_launch_reply(xw_builder *b, const rb_launch_req *lr,
+                                 uint32_t pid, uint32_t assertion,
+                                 const fakerb_launch_result *res) {
+    int r = xw_builder_init(b, b->buf, b->cap);
+    if (r == XW_OK) r = xw_dict_begin(b);
+    if (r == XW_OK) r = xw_dict_add_dict_begin(b, FAKERB_RBS_KEY_RETURN_VALUE);
+    if (r == XW_OK) r = xw_dict_add_string(b, FAKERB_RBS_KEY_CLASS, "RBSProcessHandle");
+    if (r == XW_OK) r = rb_copy_value(b, "_identity", &lr->identity, 0);
+    if (r == XW_OK) r = xw_dict_add_uint64(b, "_pid", pid);
+    if (r == XW_OK) r = xw_dict_add_uint64(b, "_data", 0);
+    if (r == XW_OK) r = xw_dict_end(b);
+    if (r == XW_OK) r = xw_dict_add_dict_begin(b, FAKERB_RBS_KEY_ASSERTION_ID);
+    if (r == XW_OK) r = xw_dict_add_string(b, FAKERB_RBS_KEY_CLASS, "RBSAssertionIdentifier");
+    if (r == XW_OK) r = xw_dict_add_int64(b, "serverPid", (int64_t)g_rb_self_pid);
+    if (r == XW_OK) r = xw_dict_add_int64(b, "clientPid", (int64_t)g_rb_self_pid);
+    if (r == XW_OK) r = xw_dict_add_int64(b, "count", (int64_t)assertion);
+    if (r == XW_OK) r = xw_dict_end(b);
+    if (r == XW_OK && lr->spec.n_launch_identifiers) {
+        r = xw_dict_add_dict_begin(b, FAKERB_RBS_KEY_MANAGED_ENDPOINTS);
+        for (uint32_t i = 0; r == XW_OK && i < lr->spec.n_launch_identifiers; i++) {
+            const char *id = lr->spec.launch_identifiers[i];
+            r = xw_dict_add_dict_begin(b, id);
+            if (r == XW_OK) r = xw_dict_add_string(b, FAKERB_RBS_KEY_CLASS, "RBSMachEndpoint");
+            if (r == XW_OK) r = xw_dict_add_string(b, "name", id);
+            if (r == XW_OK) r = xw_dict_add_bool(b, "nonLaunching", 0);
+            if (r == XW_OK) r = xw_dict_add_mach_send(b, "port", res->endpoints[i],
+                                                       res->endpoint_disposition);
+            if (r == XW_OK) r = xw_dict_end(b);
+        }
+        if (r == XW_OK) r = xw_dict_end(b);
+    }
+    if (r == XW_OK) r = xw_dict_end(b);
+    return r;
+}
+
+/* A nil response: RBSLaunchResponse.process stays nil, which is what
+ * every launch got before 082 (an empty reply dict). */
+static int rb_nil_reply(xw_builder *reply) {
+    int r = xw_builder_init(reply, reply->buf, reply->cap);
+    if (r == XW_OK) r = xw_dict_begin(reply);
+    if (r == XW_OK) r = xw_dict_end(reply);
+    return r == XW_OK ? 0 : SVCHOST_ERR_NO_MEMORY;
+}
+
+static int rb_execute_launch(xw_reader *msg, xw_builder *reply) {
+    rb_launch_req lr;
+    fakerb_launch_result res;
+    const char *why;
+    uint32_t assertion;
+    const char *env[4];
+    for (size_t i = 0; i < sizeof(lr); i++) ((uint8_t *)&lr)[i] = 0;
+    for (size_t i = 0; i < sizeof(res); i++) ((uint8_t *)&res)[i] = 0;
+    why = rb_parse_launch(msg, &lr);
+    if (why == rb_not_webkit) {
+        /* Nothing launches other processes (ShareSheet UI, view services,
+         * app extensions). A nil response has neither a handle nor an
+         * error, which -[FBProcess _bootstrapAndExec] treats as a fatal
+         * inconsistency ("must have either a handle or an error"):
+         * UIActivityViewController crashed the app. A dead reply right
+         * makes RBS report a launch error instead. */
+        rb_log("[fakerb] launch of a non-WebKit process refused with an error\n");
+        return SVCHOST_NO_REPLY;
+    }
+    if (!lsd_webkit_helper_enabled()) return rb_nil_reply(reply);
+    if (why) {
+        rb_log("[webkit] fakerb: launch refused: ");
+        rb_log(why);
+        rb_log("\n");
+        return rb_nil_reply(reply);
+    }
+    if (!g_rb_spawn_hook) {
+        rb_log("[webkit] fakerb: no spawn hook for \"");
+        rb_log(lr.spec.bundle_id);
+        rb_log("\"\n");
+        return rb_nil_reply(reply);
+    }
+    if (g_rb_child_count >= FAKERB_LAUNCH_MAX_CHILDREN ||
+        g_rb_assertion_count >= FAKERB_MAX_ASSERTIONS) {
+        rb_log("[webkit] fakerb: launch table full\n");
+        return rb_nil_reply(reply);
+    }
+    /* Dry run with placeholder values: never start a child whose reply
+     * cannot be delivered. */
+    res.endpoint_disposition = XW_MSG_TYPE_MOVE_SEND;
+    for (uint32_t i = 0; i < FAKERB_LAUNCH_MAX_IDENTIFIERS; i++) res.endpoints[i] = ~0ull;
+    if (rb_build_launch_reply(reply, &lr, 0xffffffffu, 0xffffffffu, &res) != XW_OK) {
+        rb_log("[webkit] fakerb: launch reply does not fit\n");
+        return rb_nil_reply(reply);
+    }
+    for (size_t i = 0; i < sizeof(res); i++) ((uint8_t *)&res)[i] = 0;
+    env[0] = "JavaScriptCoreUseJIT=0";
+    env[1] = "JSC_useJIT=0";
+    env[2] = "GIGACAGE_ENABLED=0";
+    env[3] = 0;
+    lr.spec.env = env;
+    lr.spec.launch_seq = ++g_rb_launch_seq;
+    if (g_rb_spawn_hook(g_rb_spawn_ctx, &lr.spec, &res) != 0 || res.pid == 0) {
+        rb_log("[webkit] fakerb: spawn hook failed for \"");
+        rb_log(lr.spec.bundle_id);
+        rb_log("\"\n");
+        return rb_nil_reply(reply);
+    }
+    for (uint32_t i = 0; i < lr.spec.n_launch_identifiers; i++) {
+        if (res.endpoints[i] == 0) {
+            rb_log("[webkit] fakerb: spawn hook returned no endpoint\n");
+            return rb_nil_reply(reply);
+        }
+    }
+    if (res.endpoint_disposition != XW_MSG_TYPE_COPY_SEND)
+        res.endpoint_disposition = XW_MSG_TYPE_MOVE_SEND;
+    assertion = rb_next_id();
+    if (rb_build_launch_reply(reply, &lr, res.pid, assertion, &res) != XW_OK)
+        return rb_nil_reply(reply); /* unreachable after the dry run */
+    g_rb_assertions[g_rb_assertion_count++] = assertion;
+    g_rb_child_pid[g_rb_child_count] = res.pid;
+    g_rb_child_assertion[g_rb_child_count] = assertion;
+    g_rb_child_count++;
+    rb_log("[webkit] fakerb: launched \"");
+    rb_log(lr.spec.bundle_id);
+    rb_log("\" pid ");
+    rb_log_uint(res.pid);
+    rb_log("\n");
+    return 0;
+}
+
+/* Answer a native rbs_selector message. *handled is 0 when the message
+ * is not native RBS (the BSXPC dispatch then runs). */
+static int rb_native_dispatch(xw_reader *msg, xw_builder *reply, int *handled) {
+    xw_value v;
+    const char *sel = 0;
+    uint32_t sl = 0;
+    int r;
+    *handled = 0;
+    if (xw_dict_find(msg, FAKERB_RBS_KEY_SELECTOR, &v) != XW_OK ||
+        xw_as_string(&v, &sel, &sl) != XW_OK || !sel)
+        return 0;
+    *handled = 1;
+    if (rb_strcmp(sel, FAKERB_RBS_SEL_EXECUTE_LAUNCH) == 0) {
+        r = rb_execute_launch(msg, reply);
+        if (bsxpc_trace_enabled()) {
+            (void)sys_write(2, "[fakerb] native rbs reply: ", 27);
+            (void)sys_write(2, sel, sl);
+            (void)sys_write(2, "\n", 1);
+        }
+        return r;
+    }
+    r = xw_dict_begin(reply);
+    if (rb_strcmp(sel, FAKERB_MSG_HANDSHAKE) == 0) {
+        /* RBSHandshakeResponse initWithRBSXPCCoder 0x18f01d334: "_handle"
+         * (RBSProcessHandle), success-/fail- keys/values optional. Handle fields
+         * from -[RBSProcessHandle _fullEncode] 0x18f007cb8: _pid, _data, ... */
+        if (r == XW_OK) r = xw_dict_add_dict_begin(reply, "return-value");
+        if (r == XW_OK) r = xw_dict_add_string(reply, "bsx_class", "RBSHandshakeResponse");
+        if (r == XW_OK) r = xw_dict_add_dict_begin(reply, "_handle");
+        if (r == XW_OK) r = xw_dict_add_string(reply, "bsx_class", "RBSProcessHandle");
+        if (r == XW_OK) r = xw_dict_add_dict_begin(reply, "_identity");
+        /* -[RBSEmbeddedAppProcessIdentity initWithRBSXPCCoder:] 0x18f004e08 */
+        if (r == XW_OK) r = xw_dict_add_string(reply, "bsx_class", "RBSEmbeddedAppProcessIdentity");
+        if (r == XW_OK) r = xw_dict_add_string(reply, "_embeddedApplicationIdentifier", rb_self_bundle_id());
+        if (r == XW_OK) r = xw_dict_end(reply);
+        if (r == XW_OK) r = xw_dict_add_uint64(reply, "_pid", g_rb_self_pid);
+        if (r == XW_OK) r = xw_dict_add_uint64(reply, "_data", 0);
+        if (r == XW_OK) r = xw_dict_end(reply);
+        if (r == XW_OK) r = xw_dict_end(reply);
+    }
+    else if (rb_strcmp(sel, "acquireAssertionWithDescriptor:error:") == 0) {
+        /* -[RBSAssertionIdentifier initWithRBSXPCCoder:] 0x18f00e0a4: serverPid, clientPid, count */
+        if (r == XW_OK) r = xw_dict_add_dict_begin(reply, "return-value");
+        if (r == XW_OK) r = xw_dict_add_string(reply, "bsx_class", "RBSAssertionIdentifier");
+        if (r == XW_OK) r = xw_dict_add_int64(reply, "serverPid", (int64_t)g_rb_self_pid);
+        if (r == XW_OK) r = xw_dict_add_int64(reply, "clientPid", (int64_t)g_rb_self_pid);
+        if (r == XW_OK) r = xw_dict_add_int64(reply, "count", (int64_t)rb_next_id());
+        if (r == XW_OK) r = xw_dict_end(reply);
+    }
+    if (r == XW_OK) r = xw_dict_end(reply);
+    if (bsxpc_trace_enabled()) {
+        (void)sys_write(2, "[fakerb] native rbs reply: ", 27);
+        (void)sys_write(2, sel, sl);
+        (void)sys_write(2, "\n", 1);
+    }
+    return (r == XW_OK) ? 0 : SVCHOST_ERR_NO_MEMORY;
+}
+
 /* svchost handler adapter: svchost_process_msg owns the reply header
  * and the never-drop-a-reply rule on this path; all this adapter
  * does is log and dispatch. */
 static int rb_svchost_handler(xw_reader *msg, xw_builder *reply,
                               void *ctx) {
     rb_req_ctx rctx;
+    int handled = 0, r;
     (void)ctx;
     if (bsxpc_trace_enabled())
         (void)bsxpc_log_dict(msg, FAKERB_LOG_PREFIX);
@@ -538,52 +900,8 @@ static int rb_svchost_handler(xw_reader *msg, xw_builder *reply,
     rctx.msgh_id = 0;
     rctx.have_msgh_id = 0;
     rctx.no_reply = 0;
-    {
-        /* Native RBS wire (iOS 26.6.2): {"rbs_selector": sel, "rbs_argument_N": obj}, reply
-         * {"return-value": obj} decoded by -[RBSXPCMessage ...] 0x18f00e8ac; error under
-         * "__RBSXPCError__" 0x18f00e868. Objects are dicts with "bsx_class". */
-        xw_value v;
-        const char *sel = 0;
-        uint32_t sl = 0;
-        if (xw_dict_find(msg, "rbs_selector", &v) == XW_OK &&
-            xw_as_string(&v, &sel, &sl) == XW_OK && sel) {
-            int r = xw_dict_begin(reply);
-            if (rb_strcmp(sel, FAKERB_MSG_HANDSHAKE) == 0) {
-                /* RBSHandshakeResponse initWithRBSXPCCoder 0x18f01d334: "_handle"
-                 * (RBSProcessHandle), success-/fail- keys/values optional. Handle fields
-                 * from -[RBSProcessHandle _fullEncode] 0x18f007cb8: _pid, _data, ... */
-                if (r == XW_OK) r = xw_dict_add_dict_begin(reply, "return-value");
-                if (r == XW_OK) r = xw_dict_add_string(reply, "bsx_class", "RBSHandshakeResponse");
-                if (r == XW_OK) r = xw_dict_add_dict_begin(reply, "_handle");
-                if (r == XW_OK) r = xw_dict_add_string(reply, "bsx_class", "RBSProcessHandle");
-                if (r == XW_OK) r = xw_dict_add_dict_begin(reply, "_identity");
-                /* -[RBSEmbeddedAppProcessIdentity initWithRBSXPCCoder:] 0x18f004e08 */
-                if (r == XW_OK) r = xw_dict_add_string(reply, "bsx_class", "RBSEmbeddedAppProcessIdentity");
-                if (r == XW_OK) r = xw_dict_add_string(reply, "_embeddedApplicationIdentifier", g_rb_self_bundle_id);
-                if (r == XW_OK) r = xw_dict_end(reply);
-                if (r == XW_OK) r = xw_dict_add_uint64(reply, "_pid", g_rb_self_pid);
-                if (r == XW_OK) r = xw_dict_add_uint64(reply, "_data", 0);
-                if (r == XW_OK) r = xw_dict_end(reply);
-                if (r == XW_OK) r = xw_dict_end(reply);
-            }
-            else if (rb_strcmp(sel, "acquireAssertionWithDescriptor:error:") == 0) {
-                /* -[RBSAssertionIdentifier initWithRBSXPCCoder:] 0x18f00e0a4: serverPid, clientPid, count */
-                if (r == XW_OK) r = xw_dict_add_dict_begin(reply, "return-value");
-                if (r == XW_OK) r = xw_dict_add_string(reply, "bsx_class", "RBSAssertionIdentifier");
-                if (r == XW_OK) r = xw_dict_add_int64(reply, "serverPid", (int64_t)g_rb_self_pid);
-                if (r == XW_OK) r = xw_dict_add_int64(reply, "clientPid", (int64_t)g_rb_self_pid);
-                if (r == XW_OK) r = xw_dict_add_int64(reply, "count", (int64_t)rb_next_id());
-                if (r == XW_OK) r = xw_dict_end(reply);
-            }
-            if (r == XW_OK) r = xw_dict_end(reply);
-            if (bsxpc_trace_enabled()) {
-                (void)sys_write(2, "[fakerb] native rbs reply: ", 27);
-                (void)sys_write(2, sel, sl);
-                (void)sys_write(2, "\n", 1);
-            }
-            return (r == XW_OK) ? 0 : SVCHOST_ERR_NO_MEMORY;
-        }
-    }
+    r = rb_native_dispatch(msg, reply, &handled);
+    if (handled) return r;
     return rb_dispatch(msg, reply, &rctx);
 }
 
@@ -611,6 +929,8 @@ int fakerb_process_msg(const mach_msg_header_t *hdr, uint32_t send_size,
     int one_way;
     int64_t err_code = 0;
     uint32_t body_len = 0;
+    xw_desc descs[XW_MAX_DESCS];
+    uint32_t ndescs = 0;
     if (!hdr || send_size < sizeof(mach_msg_header_t) || !reply_buf ||
         !out_reply_size) {
         return 0;
@@ -641,13 +961,14 @@ int fakerb_process_msg(const mach_msg_header_t *hdr, uint32_t send_size,
                     err_code = SVCHOST_ERR_NO_MEMORY;
                 } else {
                     rb_req_ctx ctx;
-                    int hr;
+                    int hr, native = 0;
                     /* Pass the msgh_id so rb_dispatch can enforce
                      * the "connect" reply rule (see there). */
                     ctx.msgh_id = hdr->msgh_id;
                     ctx.have_msgh_id = 1;
                     ctx.no_reply = 0;
-                    hr = rb_dispatch(&rd, &b, &ctx);
+                    hr = rb_native_dispatch(&rd, &b, &native);
+                    if (!native) hr = rb_dispatch(&rd, &b, &ctx);
                     if (ctx.no_reply) {
                         /* The msgh_id rule fired: this message is
                          * one-way, so no Mach reply is sent at all,
@@ -659,6 +980,8 @@ int fakerb_process_msg(const mach_msg_header_t *hdr, uint32_t send_size,
                     }
                     if (hr == 0) {
                         body_len = (uint32_t)xw_builder_len(&b);
+                        ndescs = b.ndescs;
+                        for (uint32_t i = 0; i < ndescs; i++) descs[i] = b.descs[i];
                     } else {
                         err_code = hr;
                     }
@@ -679,6 +1002,13 @@ int fakerb_process_msg(const mach_msg_header_t *hdr, uint32_t send_size,
         *out_reply_size = 0;
         return 1;
     }
+    if (err_code == SVCHOST_NO_REPLY && !one_way) {
+        /* Same as svchost: a bare send-once notification, no body. */
+        rb_fill_reply_header(reply_buf, 0, reply_port);
+        ((mach_msg_header_t *)reply_buf)->msgh_id = MACH_NOTIFY_SEND_ONCE;
+        *out_reply_size = sizeof(mach_msg_header_t);
+        return 1;
+    }
     if (err_code != 0) {
         /* Handler error, malformed payload, or unknown message:
          * answer with {"error": code}. This path must not fail for a
@@ -687,6 +1017,7 @@ int fakerb_process_msg(const mach_msg_header_t *hdr, uint32_t send_size,
         if (rb_build_error_body(body, body_cap, err_code, &body_len) != 0) {
             return 0;
         }
+        ndescs = 0;
     }
 
     if (one_way) {
@@ -694,11 +1025,15 @@ int fakerb_process_msg(const mach_msg_header_t *hdr, uint32_t send_size,
         return 1;
     }
 
-    /* v1 replies never carry port descriptors: handlers must not add
-     * mach_send / mach_recv / mach_send_once values. The builder
-     * records such values in b.descs, but this reply path does not
-     * emit them, so a port value would be written without its
-     * descriptor and the client would misparse the reply. */
+    /* Port values (082: the launch reply's RBSMachEndpoint "port") are
+     * emitted as real port descriptors ahead of the body. */
+    if (ndescs > 0) {
+        if (xw_envelope_finish_reply(reply_port, reply_buf, max_reply_size, body_len,
+                                     descs, ndescs, out_reply_size) == XW_OK)
+            return 1;
+        if (rb_build_error_body(body, body_cap, SVCHOST_ERR_NO_MEMORY, &body_len) != 0)
+            return 0;
+    }
     rb_fill_reply_header(reply_buf, body_len, reply_port);
 
     *out_reply_size = sizeof(mach_msg_header_t) + body_len;
@@ -712,11 +1047,11 @@ void fakerb_set_self_pid(uint32_t pid) {
 void fakerb_set_self_bundle_id(const char *bundle_id) {
     size_t i = 0;
     if (!bundle_id || !*bundle_id) return;
-    while (bundle_id[i] && i + 1 < sizeof(g_rb_self_bundle_id)) {
-        g_rb_self_bundle_id[i] = bundle_id[i];
+    while (bundle_id[i] && i + 1 < sizeof(g_rb_bundle_override)) {
+        g_rb_bundle_override[i] = bundle_id[i];
         i++;
     }
-    g_rb_self_bundle_id[i] = '\0';
+    g_rb_bundle_override[i] = '\0';
 }
 
 int fakerb_assertion_count(void) {
@@ -729,4 +1064,21 @@ int fakerb_assertion_valid(uint32_t id) {
         if (g_rb_assertions[i] == id) return 1;
     }
     return 0;
+}
+
+void fakerb_set_spawn_hook(fakerb_spawn_hook_fn hook, void *ctx) {
+    g_rb_spawn_hook = hook;
+    g_rb_spawn_ctx = hook ? ctx : NULL;
+}
+
+int fakerb_launched_count(void) {
+    return g_rb_child_count;
+}
+
+uint32_t fakerb_launched_pid(int idx) {
+    return (idx >= 0 && idx < g_rb_child_count) ? g_rb_child_pid[idx] : 0;
+}
+
+uint32_t fakerb_launched_assertion(int idx) {
+    return (idx >= 0 && idx < g_rb_child_count) ? g_rb_child_assertion[idx] : 0;
 }

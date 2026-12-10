@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AuthSessionProbe cookie check</title>
+<p id="status">Checking the test cookie…</p>
+<a id="finish">Return to AuthSessionProbe</a>
+<script>
+// Serve over HTTPS. Only this fixture's synthetic visit counter is reported.
+function visits() {
+    const match = document.cookie.match(/(?:^|;\s*)ioswine_auth_visits=(\d+)(?:;|$)/);
+    return match ? Number(match[1]) : 0;
+}
+const before = visits();
+document.cookie = `ioswine_auth_visits=${before + 1}; Path=/; Max-Age=86400; SameSite=Lax; Secure`;
+const stored = visits() === before + 1;
+document.getElementById('status').textContent = stored
+    ? `Previous visits: ${before}. Test cookie written.` : 'Test cookie could not be written.';
+document.getElementById('finish').href = `ioswauth://done?before=${before}&stored=${Number(stored)}`;
+</script>
+</html>

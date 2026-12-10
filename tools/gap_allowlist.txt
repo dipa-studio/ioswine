@@ -1,0 +1,21 @@
+# Harmless [gap] keys hidden by tools/gap_report.py (one regex per line,
+# matched against "kind name detail"). Keep in sync with g_gap_quiet in
+# libsystem_kernel/src/gap_log.c, which already suppresses these lines in
+# new runs; this file also cleans up logs from older builds.
+^allowlisted harmless
+^syscall ioctl\.0x4004667a
+^syscall ioctl\.0x40487413
+^syscall sysctl\.vm\.malloc_ranges
+^syscall sysctl\.kern\.osvariant_status
+^syscall sysctl\.kern\.osbuildconfig
+^syscall sysctl\.security\.mac\.sandbox\.sentinel
+^syscall sysctl\.security\.mac\.amfi\.(qa_root_certs_allowed|developer_mode_status)
+^syscall sysctl\.sysctl\.proc_translated
+^syscall mach\.task_get_special_port flavor:10$
+^syscall mach\.task_register_hardened_exception_handler
+^dlsym (NSConcreteGlobalBlock|dispatch_get_main_queue) 
+^dlsym _mh_execute_header RTLD_MAIN_ONLY
+^mach-service com\.apple\.(logd|analyticsd|hangtracermonitor|hangtelemetryd|metrickit\.xpc|powerlog\.plxpclogger\.xpc|uiintelligencesupport\.agent|inputanalyticsd|usymptomsd|audio\.toolbox\.reporting\.service|securityuploadd|fontservicesd) $
+^iokit (AGXAccelerator|AppleCLCD|AppleM2ScalerCSCDriver|AppleM2ScalerParavirtDriver) no-match
+# Fixed in this branch (kept hidden when reading older logs):
+^syscall (kern\.hv_vmm_present|sysctl\.kern\.hv_vmm_present)

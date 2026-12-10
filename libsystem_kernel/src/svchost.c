@@ -1,5 +1,5 @@
 /*
- * svchost.c: in-process XPC service host for ioswine.
+ * svchost.c: in-process XPC service host for ioswine (task 003, Part B).
  *
  * Services register a name and a handler. The name is published through
  * the existing bootstrap_register2 path (routine 0xcc on the bootstrap
@@ -20,8 +20,21 @@
  * Style: freestanding C, same as launchd.c / bks.c. No libc.
  */
 #include "svchost.h"
+#include "lsk_klock.h"
+#include "audiosession.h"
+#include "nsxpc.h"
 #include "linux.h"
 #include "launchd.h"
+#include "gap_log.h"
+
+/* ipc.c, under ipc_lock; host fixtures linking svchost.c alone omit it. */
+#if defined(__APPLE__)
+extern long ipc_mem_entry_peek_locked(mach_port_name_t name, void *buf, uint32_t len);
+#define SH_HAVE_PEEK 1
+#else
+extern long ipc_mem_entry_peek_locked(mach_port_name_t name, void *buf, uint32_t len) __attribute__((weak));
+#define SH_HAVE_PEEK (ipc_mem_entry_peek_locked != 0)
+#endif
 
 extern int g_ipc_trace;
 
@@ -117,6 +130,7 @@ struct svchost_lock {
 static struct svchost_lock g_svc_lock = {0};
 
 static void svc_lock_acquire(void) {
+    lsk_kenter();
     while (__atomic_exchange_n(&g_svc_lock.val, 1, __ATOMIC_ACQUIRE)) {
         sys4(SYS_futex, (long)&g_svc_lock.val, FUTEX_WAIT_PRIVATE, 1, 0);
     }
@@ -125,6 +139,7 @@ static void svc_lock_acquire(void) {
 static void svc_lock_release(void) {
     __atomic_store_n(&g_svc_lock.val, 0, __ATOMIC_RELEASE);
     sys3(SYS_futex, (long)&g_svc_lock.val, FUTEX_WAKE_PRIVATE, 1);
+    lsk_kexit();
 }
 
 /* Build the minimal {"error": code} reply body with the xpcwire
@@ -144,6 +159,19 @@ static int sh_build_error_body(uint8_t *body, size_t cap, int64_t code,
  * The reply goes to the request's msgh_local_port with MOVE_SEND_ONCE
  * and msgh_id 0x20000000, which xpc_pipe_routine requires. The body
  * bytes themselves are the caller's responsibility. */
+#define SVCHOST_SBUSERNOTIFICATION_SERVICE "com.apple.SBUserNotification"
+#define SVCHOST_SBUSERNOTIFICATION_CANCEL 3 /* kCFUserNotificationCancelResponse */
+int svchost_sbusernotification_handler(xw_reader *msg, xw_builder *reply, void *ctx);
+int svchost_register_sbusernotification(void);
+
+/* CFUserNotification bodies are XML (or binary) property lists. */
+static int sh_is_cf_plist_request(const mach_msg_header_t *hdr, uint32_t send_size) {
+    if (hdr->msgh_bits & MACH_MSGH_BITS_COMPLEX) return 0;
+    if (send_size < sizeof(mach_msg_header_t) + 6) return 0;
+    const uint8_t *b = (const uint8_t *)(hdr + 1);
+    return sh_memeq(b, "<?xml", 5) || sh_memeq(b, "bplist", 6);
+}
+
 static void sh_fill_reply_header(uint8_t *reply_buf, uint32_t body_len,
                                  mach_port_name_t reply_port) {
     mach_msg_header_t *rep = (mach_msg_header_t *)reply_buf;
@@ -165,7 +193,7 @@ static void sh_fill_reply_header(uint8_t *reply_buf, uint32_t body_len,
  *
  * This relies on synchronous kobject dispatch: the reply is already
  * queued on the reply port when ipc_msg moves from its send phase to
- * its receive phase. */
+ * its receive phase.  */
 static int sh_bootstrap_register(const char *name,
                                  mach_port_name_t port_name) {
     /* Request buffer: header (24) + body (4) + one port descriptor
@@ -369,7 +397,9 @@ int svchost_ping_handler(xw_reader *msg, xw_builder *reply,
         const char *s = NULL;
         uint32_t slen = 0;
         /* Length includes the NUL (xw_as_string), so "ping" arrives
-         * with slen 5, not 4. */
+         * with slen 5, not 4. The old slen == 4 check never matched
+         * (task-003 defect, fixed in this deliverable's copy
+         * 2026-11-12; the tree keeps the original). */
         if (xw_as_string(&v, &s, &slen) == XW_OK && s != NULL &&
             slen == 5 && sh_memeq(s, "ping", 4)) {
             is_ping = 1;
@@ -398,6 +428,17 @@ int svchost_ping_handler(xw_reader *msg, xw_builder *reply,
     return 0;
 }
 
+int svchost_sbusernotification_handler(xw_reader *msg, xw_builder *reply,
+                                       void *ctx) {
+    (void)msg; (void)reply; (void)ctx;
+    return SVCHOST_ERR_UNKNOWN_MESSAGE;
+}
+
+int svchost_register_sbusernotification(void) {
+    return svchost_register(SVCHOST_SBUSERNOTIFICATION_SERVICE,
+                            svchost_sbusernotification_handler, NULL, NULL);
+}
+
 int svchost_register_ping(void) {
     return svchost_register(SVCHOST_PING_SERVICE, svchost_ping_handler,
                             NULL, NULL);
@@ -408,6 +449,128 @@ int svchost_init(void) {
     sh_memset(g_svchost_services, 0, sizeof(g_svchost_services));
     g_svchost_inited = 1;
     return svchost_register_ping();
+}
+
+/* [gap] detail for a message a served service did not answer: the
+ * selector of an NSXPC invocation, else the first operation-like key
+ * ("CFPreferencesOperation:7", "operation:5", "message:foo"), else the
+ * first few key names. */
+static int sh_gap_lower(int c) { return c >= 'A' && c <= 'Z' ? c + 32 : c; }
+
+static int sh_gap_opkey(const char *k) {
+    static const char *const keys[] = { "operation", "op", "type", "message", "msg", "selector",
+                                        "command", "cmd", "routine", "request", "action", "method" };
+    for (unsigned i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+        const char *w = keys[i];
+        size_t wl = sh_strlen(w), kl = sh_strlen(k);
+        /* Whole key, or a camel-case suffix (CFPreferencesOperation). */
+        if (kl < wl) continue;
+        const char *t = k + kl - wl;
+        size_t j = 0;
+        while (j < wl && sh_gap_lower((unsigned char)t[j]) == w[j]) j++;
+        if (j == wl && (t == k || (t[0] >= 'A' && t[0] <= 'Z'))) return 1;
+    }
+    return 0;
+}
+
+static size_t sh_gap_cat(char *out, size_t pos, size_t cap, const char *s, size_t n) {
+    for (size_t i = 0; i < n && s[i] && pos + 1 < cap; i++) out[pos++] = s[i];
+    out[pos] = '\0';
+    return pos;
+}
+
+/* BoardServices' BSNSXPCTransport carries a whole NSXPC message as a
+ * dictionary value of a BSXPC message (key "BSNSXPCMessage", 23G90
+ * 0x1f05eedb0, -[BSNSXPCTransport sendMessageWithReply:onQueue:
+ * replyHandler:] 0x19bada718). Its completion (block_invoke_4,
+ * 0x19badb0e4) hands [reply message], the raw reply dictionary, to
+ * NSXPCDecoder, and maps a transport error to XPC_ERROR_CONNECTION_INVALID.
+ * So such a request needs a top-level "root" in the reply or a failed
+ * transaction; a plain {"error": N} makes Foundation throw "encoded data
+ * has been corrupted, there is no payload". Any nested dictionary with a
+ * Foundation root counts, not only the one key. */
+static int sh_nested_nsxpc(xw_reader *rd, xw_value *root) {
+    xw_dict_iter it;
+    const char *k = NULL;
+    xw_value v;
+    if (xw_dict_iter_init(rd, &it) != XW_OK) return 0;
+    while (xw_dict_next(&it, &k, &v) == 1) {
+        xw_value r;
+        if (v.type != XW_TYPE_DICTIONARY || xw_dict_find_v(&v, "root", &r) != XW_OK ||
+            r.type != XW_TYPE_DATA || r.len < NSXPC_MAGIC_LEN) continue;
+        if (r.ptr ? __builtin_memcmp(r.ptr, NSXPC_MAGIC, NSXPC_MAGIC_LEN) != 0 : r.desc == XW_NO_DESC)
+            continue;
+        if (root) *root = r;
+        return 1;
+    }
+    return 0;
+}
+
+static const char *sh_gap_hint(xw_reader *rd, char *out, size_t cap) {
+    xw_value v;
+    out[0] = '\0';
+    int nested = xw_dict_find(rd, "root", &v) != XW_OK && sh_nested_nsxpc(rd, &v);
+    if (nested || (xw_dict_find(rd, "root", &v) == XW_OK && v.type == XW_TYPE_DATA)) {
+        size_t pos = nested ? sh_gap_cat(out, 0, cap, "bsnsxpc", 7) : sh_gap_cat(out, 0, cap, "nsxpc", 5);
+        /* A root over 16 KiB travels as a memory entry: peek its head. */
+        uint8_t ool[2048];
+        if (!v.ptr && v.desc != XW_NO_DESC && v.desc < rd->ndescs && SH_HAVE_PEEK) {
+            long got = ipc_mem_entry_peek_locked((mach_port_name_t)rd->descs[v.desc].obj, ool,
+                                                 v.len < sizeof(ool) ? v.len : (uint32_t)sizeof(ool));
+            pos = sh_gap_cat(out, pos, cap, "-ool", 4);
+            if (got > 0) {
+                v.ptr = ool;
+                v.len = (uint32_t)got;
+            }
+        }
+        /* bplist17 keeps the selector as a plain ASCII run. */
+        for (uint32_t i = 0; v.ptr && i < v.len; i++) {
+            uint32_t j = i;
+            int colon = 0;
+            while (j < v.len && ((v.ptr[j] >= 'a' && v.ptr[j] <= 'z') || (v.ptr[j] >= 'A' && v.ptr[j] <= 'Z') ||
+                                 (v.ptr[j] >= '0' && v.ptr[j] <= '9') || v.ptr[j] == '_' || v.ptr[j] == ':')) {
+                colon |= v.ptr[j] == ':';
+                j++;
+            }
+            if (colon && j - i >= 4 && v.ptr[i] >= 'a' && v.ptr[i] <= 'z') {
+                pos = sh_gap_cat(out, pos, cap, ":", 1);
+                sh_gap_cat(out, pos, cap, (const char *)v.ptr + i, j - i);
+                return out;
+            }
+            i = j;
+        }
+        {
+            char num[24];
+            sh_gap_cat(out, pos, cap, iosw_gap_num(num, sizeof(num), ":len", v.len, 0), 24);
+        }
+        return out;
+    }
+    xw_dict_iter it;
+    const char *k = NULL;
+    size_t pos = 0;
+    if (xw_dict_iter_init(rd, &it) == XW_OK) {
+        while (xw_dict_next(&it, &k, &v) == 1) {
+            if (!k || !sh_gap_opkey(k)) continue;
+            pos = sh_gap_cat(out, 0, cap, k, 40);
+            pos = sh_gap_cat(out, pos, cap, ":", 1);
+            char num[24];
+            if (v.type == XW_TYPE_INT64 && v.i64 >= 0) sh_gap_cat(out, pos, cap, iosw_gap_num(num, sizeof(num), "", (uint64_t)v.i64, 0), 24);
+            else if (v.type == XW_TYPE_INT64) sh_gap_cat(out, pos, cap, iosw_gap_snum(num, sizeof(num), "", v.i64), 24);
+            else if (v.type == XW_TYPE_UINT64) sh_gap_cat(out, pos, cap, iosw_gap_num(num, sizeof(num), "", v.u64, 0), 24);
+            else if (v.type == XW_TYPE_STRING && v.ptr) sh_gap_cat(out, pos, cap, (const char *)v.ptr, 48);
+            else sh_gap_cat(out, pos, cap, "?", 1);
+            return out;
+        }
+    }
+    pos = sh_gap_cat(out, 0, cap, "keys:", 5);
+    int nk = 0;
+    if (xw_dict_iter_init(rd, &it) == XW_OK) {
+        while (nk < 3 && xw_dict_next(&it, &k, &v) == 1 && k) {
+            if (nk++) pos = sh_gap_cat(out, pos, cap, ",", 1);
+            pos = sh_gap_cat(out, pos, cap, k, 24);
+        }
+    }
+    return out;
 }
 
 int svchost_process_msg(const mach_msg_header_t *hdr, uint32_t send_size,
@@ -435,6 +598,7 @@ int svchost_process_msg(const mach_msg_header_t *hdr, uint32_t send_size,
      * (order ipc_lock -> svchost lock) and never blocks on IPC. */
     svchost_handler_t handler = NULL;
     void *ctx = NULL;
+    const char *service_name = "(unregistered)";
     int found = 0;
     svc_lock_acquire();
     for (int i = 0; i < SVCHOST_MAX_SERVICES; i++) {
@@ -443,14 +607,55 @@ int svchost_process_msg(const mach_msg_header_t *hdr, uint32_t send_size,
             g_svchost_services[i].port_name == hdr->msgh_remote_port) {
             handler = g_svchost_services[i].handler;
             ctx = g_svchost_services[i].ctx;
+            service_name = g_svchost_services[i].name;
             found = 1;
             break;
         }
     }
     svc_lock_release();
 
+    /* CFUserNotification speaks raw Mach, not XPC: it sends the alert plist
+     * and later receives on its reply port, taking msgh_id as the response
+     * flags. Answer every request at once with a cancel so nothing blocks on
+     * an alert we cannot show. */
+    if (found && handler == svchost_sbusernotification_handler &&
+        sh_is_cf_plist_request(hdr, send_size)) {
+        if (one_way) {
+            *out_reply_size = 0;
+            return 1;
+        }
+        unsigned local = MACH_MSGH_BITS_LOCAL(hdr->msgh_bits);
+        sh_fill_reply_header(reply_buf, 0, reply_port);
+        mach_msg_header_t *rep = (mach_msg_header_t *)reply_buf;
+        rep->msgh_bits = MACH_MSGH_BITS(local == MACH_MSG_TYPE_MAKE_SEND
+                                            ? MACH_MSG_TYPE_MOVE_SEND
+                                            : MACH_MSG_TYPE_MOVE_SEND_ONCE, 0);
+        rep->msgh_id = SVCHOST_SBUSERNOTIFICATION_CANCEL;
+        *out_reply_size = sizeof(mach_msg_header_t);
+        return 1;
+    }
+
     int64_t err_code = 0;
+    int gap_done = 0;
     uint32_t body_len = 0;
+    xw_desc descs[XW_MAX_DESCS];
+    uint32_t ndescs = 0;
+    xw_envelope env;
+    xw_reader rd;
+    int parsed = xw_envelope_parse(hdr, send_size, &env) == XW_OK &&
+                 xw_reader_init(&rd, env.payload, env.payload_len, env.descs, env.ndescs) == XW_OK;
+    /* This service has only an invocation protocol. Even when the reader
+     * cannot inspect the payload, a raw XPC error cannot complete a call. */
+    if (!one_way && !parsed && !sh_strcmp(service_name, AUDIOSESSION_SERVICE_NAME)) goto no_invocation_reply;
+    /* A reply block still expects an invocation if the serializer could not
+     * supply a recognizable root. Sequence alone also occurs in control
+     * messages; require the Foundation block signature and proxy metadata. */
+    xw_value sig, proxy, sequence;
+    int nsxpc_reply = !one_way && parsed && (nsxpc_has_root(&rd, 1) ||
+        (xw_dict_find(&rd, "replysig", &sig) == XW_OK && sig.type == XW_TYPE_STRING &&
+         xw_dict_find(&rd, "proxynum", &proxy) == XW_OK && proxy.type == XW_TYPE_UINT64 &&
+         xw_dict_find(&rd, "sequence", &sequence) == XW_OK && sequence.type == XW_TYPE_UINT64) ||
+        sh_nested_nsxpc(&rd, NULL));
 
     if (!found) {
         /* Unreachable in v1 (there is no unregister), but a stale
@@ -458,12 +663,11 @@ int svchost_process_msg(const mach_msg_header_t *hdr, uint32_t send_size,
          * same code launchd uses for an unknown service. */
         err_code = 124;
     } else {
-        xw_envelope env;
-        xw_reader rd;
-        if (xw_envelope_parse(hdr, send_size, &env) != XW_OK ||
-            xw_reader_init(&rd, env.payload, env.payload_len,
-                           env.descs, env.ndescs) != XW_OK) {
+        if (!parsed) {
             err_code = SVCHOST_ERR_BAD_MESSAGE;
+            char detail[40];
+            iosw_gap("xpc-msg", service_name, iosw_gap_num(detail, sizeof(detail), "unparsed-id:", hdr->msgh_id, 1), 0);
+            gap_done = 1;
             if (g_ipc_trace) {
                 const uint8_t *pb = (const uint8_t *)hdr;
                 sh_print_str("[svchost] bad payload id=0x"); sh_print_hex(hdr->msgh_id);
@@ -485,13 +689,30 @@ int svchost_process_msg(const mach_msg_header_t *hdr, uint32_t send_size,
                 int hr = handler(&rd, &b, ctx);
                 if (hr == 0) {
                     body_len = (uint32_t)xw_builder_len(&b);
+                    ndescs = b.ndescs;
+                    for (uint32_t i = 0; i < ndescs; i++) descs[i] = b.descs[i];
+                } else if (hr == SVCHOST_NO_REPLY) {
+                    gap_done = 1;
+                    goto no_invocation_reply;
                 } else {
                     err_code = hr;
+                    if (hr == SVCHOST_ERR_UNKNOWN_MESSAGE) {
+                        char detail[96];
+                        iosw_gap("xpc-msg", service_name, sh_gap_hint(&rd, detail, sizeof(detail)), 0);
+                        gap_done = 1;
+                    }
                 }
             }
         }
     }
 
+    if (nsxpc_reply) {
+        /* An ordinary XPC error or successful raw dict cannot supply a
+         * typed reply block. Report the unused Mach reply right instead. */
+        xw_reader response;
+        if (err_code || xw_reader_init(&response, body, body_len, descs, ndescs) != XW_OK ||
+            !nsxpc_has_root(&response, 0)) goto no_invocation_reply;
+    }
     if (err_code != 0) {
         /* Handler error, malformed payload, or unknown service: answer
          * with {"error": code}. This path must not fail for a reply
@@ -500,6 +721,7 @@ int svchost_process_msg(const mach_msg_header_t *hdr, uint32_t send_size,
         if (sh_build_error_body(body, body_cap, err_code, &body_len) != 0) {
             return 0;
         }
+        ndescs = 0;
     }
 
     if (one_way) {
@@ -507,11 +729,19 @@ int svchost_process_msg(const mach_msg_header_t *hdr, uint32_t send_size,
         return 1;
     }
 
-    /* v1 replies never carry port descriptors: handlers must not add
-     * mach_send / mach_recv / mach_send_once values. The builder
-     * records such values in b.descs, but this reply path does not
-     * emit them, so a port value would be written without its
-     * descriptor and the client would misparse the reply. */
+    /* Port values a handler added (082: the RunningBoard launch reply's
+     * RBSMachEndpoint) become port descriptors ahead of the body. obj
+     * is the 8-byte token ipc.c reads (ipc_desc_store_port format).
+     * If descriptor framing does not fit, dropping the descriptors would
+     * make the otherwise successful reply impossible for libxpc to decode. */
+    if (ndescs) {
+        int rc = xw_envelope_finish_reply(reply_port, reply_buf, max_reply_size, body_len,
+                                          descs, ndescs, out_reply_size);
+        if (!rc) return 1;
+        if (nsxpc_reply) goto no_invocation_reply;
+        err_code = rc == XW_ERR_NOSPACE ? SVCHOST_ERR_NO_MEMORY : SVCHOST_ERR_BAD_MESSAGE;
+        if (sh_build_error_body(body, body_cap, err_code, &body_len)) return 0;
+    }
     sh_fill_reply_header(reply_buf, body_len, reply_port);
 
     if (g_ipc_trace) {
@@ -527,5 +757,21 @@ int svchost_process_msg(const mach_msg_header_t *hdr, uint32_t send_size,
     }
 
     *out_reply_size = sizeof(mach_msg_header_t) + body_len;
+    return 1;
+
+no_invocation_reply:
+    /* The client waits for a typed NSXPC reply block we cannot build. */
+    if (!gap_done) {
+        char detail[96];
+        iosw_gap("xpc-msg", service_name, parsed ? sh_gap_hint(&rd, detail, sizeof(detail)) : "no-invocation-reply", 0);
+    }
+    if (g_ipc_trace) {
+        sh_print_str("[svchost] no invocation reply service="); sh_print_str(service_name);
+        sh_print_str(" reply-port=0x"); sh_print_hex(reply_port);
+        sh_print_str(" parsed="); sh_print_uint(parsed); sh_print_str("\n");
+    }
+    sh_fill_reply_header(reply_buf, 0, reply_port);
+    ((mach_msg_header_t *)reply_buf)->msgh_id = MACH_NOTIFY_SEND_ONCE;
+    *out_reply_size = sizeof(mach_msg_header_t);
     return 1;
 }

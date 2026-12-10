@@ -8,7 +8,7 @@
  * followed by one child IOHIDDigitizerEventData per finger that must
  * appear in this event.
  *
- * Byte format summary, all fields little-endian:
+ * Summary of the format, all fields little-endian:
  *   - Every event struct is 104 bytes (sizeof(IOHIDDigitizerEventData)).
  *   - Common header (16 bytes): u32 size, u32 type (11 = Digitizer),
  *     u32 options, u8 depth (0 parent, 1 child), u8 reserved[3].
@@ -17,8 +17,7 @@
  *   - Coordinates are normalized [0,1] IOFixed (16.16); the CALLER
  *     must divide presenter client pixels by the client size before
  *     calling. hidevent.c only clamps to [0,1].
- *   - No timestamp and no sender ID live in the blob; the consumer
- *     supplies both out of band.
+ *   - No timestamp or sender ID lives in the blob; the consumer supplies both out of band.
  *
  * Freestanding: C11, no libc. Uses only the little-endian helpers
  * from protocol.h. No function-pointer tables in static data.
@@ -28,7 +27,7 @@
 #include <float.h>
 
 /* ------------------------------------------------------------------ */
-/* Format constants                    */
+/* HID wire format constants. */
 /* ------------------------------------------------------------------ */
 
 #define HID_DIGITIZER_SIZE 104u
@@ -102,7 +101,7 @@ static float clamp_unit(float v)
 
 /*
  * Write one IOHIDDigitizerEventData at p (104 bytes). All fields per
- * hid-touch.md §1.3. `is_parent` selects the Hand collection parent
+ * the HID wire layout. `is_parent` selects the Hand collection parent
  * (position 0, identity 0, radii 3.0, quality fields 0); a child gets
  * the Finger values (identity 2, radii 5.0, quality/density/
  * irregularity 1.0). `total_size` is the size field value: the total
@@ -323,7 +322,7 @@ int hidevent_touch(const isws_touch_t *t, uint8_t *out, size_t cap)
     /* Parent: Hand collection, position (0,0), identity 0. The
      * parent is always in range (range 1, touch 0), giving the
      * options word 0x90003 that matches a real hardware event
-     *. */
+     * in the device trace. */
     write_digitizer(out, total_size, HID_OPT_PARENT_BASE, 0,
                     0.0f, 0.0f, 0, HID_TRANSDUCER_HAND, 0,
                     mask_or, mask_or, 1, 0, 0);

@@ -1,5 +1,6 @@
 /*
- * harness_smoke.c - smoke test for the ipc.c host harness.
+ * harness_smoke.c - smoke test for the ipc.c host harness
+ * (task 011, Wave 1, Lane C).
  *
  * Proves the harness works end to end on the host:
  *  1. round_trip: a receiver thread blocks in ipc_msg on a plain

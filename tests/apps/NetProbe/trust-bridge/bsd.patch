@@ -1,0 +1,16 @@
+--- libsystem_kernel/src/bsd.c
++++ build/trust-bridge/bsd.c
+@@ -2544,9 +2544,13 @@
+ int lsk_csops(int pid, uint32_t ops, void *useraddr, size_t usersize) __asm__("_csops");
+ int lsk_csops(int pid, uint32_t ops, void *useraddr, size_t usersize) {
++    if (pid != 0 && pid != (int)sys0(SYS_getpid)) { set_errno(3); return -1; }
+     return lsk_csops_common(pid, ops, useraddr, usersize, NULL);
+ }
+ 
+ int lsk_csops_audittoken(int pid, uint32_t ops, void *useraddr, size_t usersize, void *token) __asm__("_csops_audittoken");
+ int lsk_csops_audittoken(int pid, uint32_t ops, void *useraddr, size_t usersize, void *token) {
++    if (!token || ((const uint32_t *)token)[5] != (uint32_t)sys0(SYS_getpid)) {
++        set_errno(3); return -1; /* no code-signing information for the remote principal */
++    }
+     return lsk_csops_common(pid, ops, useraddr, usersize, token);
+ }

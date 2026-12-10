@@ -1,4 +1,5 @@
-/* tuikb_validate.h - bisect the TUIKB deserializationCache corruption.
+/* tuikb_validate.h - bisect the TUIKB deserializationCache corruption
+ * (task 067 lane 09-wildwrite, second round).
  *
  * The deterministic repro (tap the Library "Find in Library" search
  * field at 320,560) crashes every time in
@@ -26,7 +27,7 @@
  * lookup per recorded offset per objectForOffset: call (16 at
  * most), which is negligible against a keyboard-layout decode.
  * It does not lock anything and does not change the decode; it
- * only observes. It composes with tuikb_lock (which
+ * only observes. It composes with lane 05's tuikb_lock (which
  * serializes the decode); install both and the validation runs
  * inside the lock.
  *

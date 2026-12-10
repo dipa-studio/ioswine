@@ -2,7 +2,7 @@
  * hidevent.h - build IOHIDEvent serializations from presenter touch
  * messages.
  *
- * hidevent.c maintains the finger table: the
+ * Fixed API contract. hidevent.c maintains the finger table: the
  * presenter protocol sends one TOUCH message per pointer per motion
  * event, while one IOHIDEvent digitizer event carries all currently
  * down fingers as child events. So each call updates the finger table

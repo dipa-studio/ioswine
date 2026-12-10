@@ -1,4 +1,4 @@
-# turnip vkshim integration
+# turnip vkshim integration (ioswine task 013, Lane C)
 
 Connects vkshim to real Vulkan entry points. The Vulkan
 implementation lives in a separate helper process; the lsk-side
@@ -149,13 +149,13 @@ the stubs.
 - No device test. The host test proves the round-trip
   (vkshim to stub to socket to helper to real Vulkan) with a
   real driver, but on llvmpipe, not on Turnip/Adreno 730.
-  Device mode has never run; the first run on the test phone is the
+  Device mode has never run; the first run on the zeus is the
   acceptance test.
 - No dma-buf export. The render target image is created
   through vkCreateImage like any other image; there is no path
   yet that hands its dma-buf fd to the presenter or IOSurface.
 - No swapchain. The 38-entry set deliberately excludes it;
-  presentation is handled separately and the render target
+  presentation is task 010's problem and the render target
   here is an IOSurface-backed memfd image, not a swapchain
   image.
 - No vkDestroyInstance / vkDestroyDevice. They are not in the

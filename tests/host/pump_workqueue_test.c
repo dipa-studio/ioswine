@@ -1,9 +1,9 @@
 /*
- * pump_workqueue_test.c - Thread/workqueue tests.
+ * pump_workqueue_test.c - Thread/workqueue tests for ioswine 019.
  *
  * Two parts:
  *   Part 1 drives the REAL libsystem_kernel/src/thread.c
- *   (THREAD_HOST_TEST), the registry built for the
+ *   (THREAD_HOST_TEST), the registry task 048 built for the
  *   workqueue/workloop spawn path:
  *     - lsk_wq_thread_on_spawn_wlh registers workqueue threads and
  *       logs "[thread] wq-create ..." when tracing is on.
@@ -11,7 +11,7 @@
  *       under concurrent add/remove/dump from host pthreads.
  *     - Table-full (128 records) fails silent, never crashes.
  *   Part 2 models the contract the display-link pump replacement
- * must satisfy, in test-local code: commits arriving
+ *   (lane 03) must satisfy, in test-local code: commits arriving
  *   from producer threads while the consumer renders must be neither
  *   lost nor applied twice, the consumer must never deadlock, and
  *   damage rects must coalesce and clip to the frame. The real
@@ -247,7 +247,7 @@ static void test_registry_concurrent(void) {
 /* ------------------------------------------------------------------ */
 /* Part 2: display-link pump contract (test-local model)               */
 /*                                                                     */
-/* The pump replacement must satisfy this contract: a bounded         */
+/* The 019 pump replacement must satisfy this contract: a bounded     */
 /* commit queue; producers (CA commits) enqueue while the consumer    */
 /* (display link) renders; no commit is lost or applied twice; the    */
 /* consumer drains the queue before exiting; damage rects coalesce   */

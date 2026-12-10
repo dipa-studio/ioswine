@@ -3,7 +3,7 @@
  *
  * See carender.h for the
  * design. The engine thread keeps its own tick boundary at the
- * configured rate (self-clocked, because FRAME_DONE
+ * configured rate (021 lane 06: self-clocked, because FRAME_DONE
  * is only ever sent as the ack of a PRESENT, so waiting for an
  * ack before the first tick deadlocks) and only produces a frame
  * when something changed: either the CA display surface seed
@@ -35,6 +35,7 @@
 #include "present.h"
 #include "cadisplay.h"
 #include "snapshot.h"
+#include "fakeboard_names.h"
 extern const char *lsk_getenv(const char *name);
 #endif
 
@@ -72,12 +73,12 @@ typedef struct {
     uint32_t fast_streak;
     int send_damage;
     carender_stats_t st;
-    /* [fps] log window: start time of the
+    /* [fps] log window (019 lane 10 contract): start time of the
      * current one-second window and the frame count at its start.
      * fps_window_start_ns == 0 means no window is open yet. */
     int64_t fps_window_start_ns;
     uint64_t fps_window_frames;
-    /* Self-clocked tick: the next tick boundary on
+    /* Self-clocked tick (021 lane 06): the next tick boundary on
      * the engine clock. 0 = unprimed: the first tick is immediate,
      * so the first render also bootstraps the presenter session
      * through present_init, which is lazy on the first present. */
@@ -184,7 +185,7 @@ static int ca_ops_forward_surface(uint32_t surface_id, const void *damage,
 
 static int64_t ca_now_ns(void);
 
-/* Coalesced snapshot render. Request one tick
+/* Coalesced snapshot render (020 lane 09). Request one tick
  * through the snapshot coalescer and wait (bounded, 100 ms) for
  * the frame counter to advance. The coalescer caps queued ticks
  * at one pending plus one running, so this can never stack ticks
@@ -333,7 +334,7 @@ static void ca_log_frame(uint64_t frame_no, uint32_t surface, uint32_t seed) {
     ca_ops_log(buf, pos);
 }
 
-/* [fps] log line: "[fps] frames=<N> fps=<F>"
+/* [fps] log line (019 lane 10 contract): "[fps] frames=<N> fps=<F>"
  * once per second while the engine runs, where N is the frames
  * forwarded or rendered in the last second. A 0 line is meaningful:
  * it proves the engine is alive but idle, and the acceptance check
@@ -452,7 +453,7 @@ int carender_step(void) {
     if (g_e.ops == NULL || g_e.ops->wait_vsync == NULL) return 0;
 #endif
 
-    /* Self-clocked tick. The old code waited for a
+    /* Self-clocked tick (021 lane 06). The old code waited for a
      * FRAME_DONE ack and did nothing on timeout. That deadlocks
      * with the snapshot pump deferred: FRAME_DONE is only ever
      * sent as the ack of a PRESENT (server.c), and no PRESENT is
@@ -532,13 +533,13 @@ int carender_step(void) {
         }
         /* One on_vsync per acted tick: the ack timestamp when the
          * tick rode an ack, the engine clock otherwise. This is
-         * also the display-link tick: the link
+         * also the display-link tick (lane 02 contract): the link
          * fires at the acted-tick rate, never faster. */
         ca_ops_on_vsync(tick_ns);
         g_e.st.vsyncs++;
     }
 
-    /* [fps] window: once per second, log the
+    /* [fps] window (019 lane 10 contract): once per second, log the
      * frames forwarded or rendered in the last second. The window
      * opens on the first acted tick and closes on the first acted
      * tick at or past one second later; a window with 0 frames
@@ -808,13 +809,15 @@ static int ca_dev_wait_vsync(int64_t *vsync_ns_out, int timeout_ms) {
     return present_wait_vsync(vsync_ns_out, timeout_ms);
 }
 
-/* lsk_cadisplay_vsync_tick() is declared in cadisplay.h, which
+/* Lane 02 (021) contract, reconciled by the integrator:
+ * lsk_cadisplay_vsync_tick() is declared in cadisplay.h, which
  * this file already includes above (non-host branch); there is
- * no local extern anymore. */
+ * no local extern anymore. A missing lane 02 symbol still fails
+ * loudly at link time instead of silently. */
 
 static void ca_dev_on_vsync(int64_t vsync_ns) {
     (void)cadisplay_on_vsync(vsync_ns);
-    /* One display-link tick per acted engine tick:
+    /* One display-link tick per acted engine tick (021 lane 06):
      * the engine is self-clocked, so the link fires at the
      * acted-tick rate whether the tick rode a FRAME_DONE ack or
      * the local timer. */
@@ -831,14 +834,15 @@ static int ca_dev_surface_seed(uint32_t surface_id, uint32_t *seed_out) {
 
 static int ca_dev_forward_surface(uint32_t surface_id, const void *damage,
                                   uint32_t damage_count) {
-    /* cadisplay_on_frame_damage is declared in cadisplay.h.
-     * The damage pointer is isws_rect_t layout. */
+    /* cadisplay_on_frame_damage is the additive function from the
+     * cadisplay patch shipped with this lane (declared in
+     * cadisplay.h). The damage pointer is isws_rect_t layout. */
     return cadisplay_on_frame_damage(surface_id,
                                      (const isws_rect_t *)damage,
                                      damage_count);
 }
 
-/* Snapshot fallback on the main thread. The engine
+/* Snapshot fallback on the main thread (020 lane 09). The engine
  * requests one tick through the snapshot coalescer
  * (snapshot_request_frame_ca) and waits (bounded, 100 ms) for the
  * frame counter to advance. The old code dispatched its own
@@ -935,7 +939,7 @@ static void ca_install_hooks(void) {
 /* ------------------------------------------------------------------ */
 /* Optional experiment: start the local render server thread.        */
 /*                                                                     */
-/* ca-local-server-loop.md hypothesis 1:                               */
+/* Local CA server loop hypothesis 1:                               */
 /* CA_FORCE_LOCAL_SERVER=1 creates the server port and port set but   */
 /* nothing ever calls _CARenderServerStart, so no thread receives     */
 /* on the server port and _CASGetDisplays hangs. Calling the          */
@@ -967,7 +971,7 @@ static void ca_maybe_start_server(void) {
 /* ------------------------------------------------------------------ */
 /* Optional experiment: CALocalDisplay registration.                  */
 /*                                                                     */
-/* ca-local.md section 2: with CA_ENABLE_LOCAL_DISPLAY=1,             */
+/* the local CA renderer: with CA_ENABLE_LOCAL_DISPLAY=1,             */
 /* +[CALocalDisplay displayWithDisplayId:name:deviceName:update:      */
 /* timings:] registers a local display whose update block fires on    */
 /* every composite. The block signature is unverified, so the block  */
@@ -1072,7 +1076,7 @@ void carender_init(void) {
     en = lsk_getenv("IOSWINE_CARENDER");
     if (!en || en[0] != '1') return;
 
-    /* Once only: the ipc lazy arm (ipc.c) and
+    /* Once only (024 lane 08): the ipc lazy arm (ipc.c) and
      * __libkernel_init_late (init.c) are both call sites, and a
      * second call would spawn a second engine thread and re-swizzle
      * the hooks, losing the real original IMPs. init_late never runs
@@ -1089,17 +1093,18 @@ void carender_init(void) {
     dmg_s = lsk_getenv("IOSWINE_CARENDER_DAMAGE");
     if (dmg_s && dmg_s[0] == '1') send_damage = 1;
 
-    /* Frame geometry comes from the BKS display values, 1440x3200
-     * @4, the same values cadisplay_init uses. The damage tracker
+    /* Frame geometry comes from the BKS display defaults (iPhone 16,
+     * 1179x2556 @3), the same values cadisplay_init uses. The damage tracker
      * is re-sized on the first forwarded frame if they disagree;
      * until then these are the documented display values.
      * Device backends are the ca_dev_* functions, reached through
      * the if-chain dispatch; the ops pointer is NULL on device
      * (it carries the host-test ops table only). The snapshot
-     * fallback needs no main-queue handle of its own:
-     * it requests a coalesced tick through snapshot.c, which
+     * fallback needs no main-queue handle of its own (020 lane
+     * 09): it requests a coalesced tick through snapshot.c, which
      * owns the main-queue dispatch. */
-    carender_configure(NULL, 1440, 3200, 4.0, hz, send_damage);
+    carender_configure(NULL, (uint32_t)FB_DISPLAY_WIDTH_PX, (uint32_t)FB_DISPLAY_HEIGHT_PX,
+                       FB_DISPLAY_SCALE, hz, send_damage);
 
     ca_install_hooks();
 
