@@ -10,9 +10,9 @@ Root is required; there is no non-root mode. This release works with KernelSU on
 
 <!-- Demo video (Aidoku, AIDA64 and Reddit scrolling) goes here. -->
 
-<img src="docs/screens/aidoku-first-frame-20261116.png" width="240" alt="Aidoku's Library tab drawn by Apple's UIKit on an Android phone">
+<img src="docs/screens/aida64-20261210.png" width="240" alt="The iOS AIDA64 app running on an Android phone through ioswine"> <img src="docs/screens/reddit-20261210.png" width="240" alt="The iOS Reddit app running on an Android phone through ioswine">
 
-The first frame an iOS app drew on the phone: Aidoku's Library tab, November 2026, before the GPU renderer existed.
+AIDA64 and Reddit, both iOS apps, running on an Android phone in December 2026.
 
 ## How it works
 
